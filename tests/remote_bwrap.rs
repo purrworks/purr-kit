@@ -26,7 +26,7 @@ use purr_kit::sandbox::host::remote::{Remote, RemoteTarget};
 use purr_kit::sandbox::proto::Credential;
 use purr_kit::sandbox::serve::Endpoint;
 use purr_kit::sandbox::{
-    Backend, Confine, ExitReason, Files, NetMode, NetPolicy, Sandbox, SessionSpec,
+    Backend, Confine, ExitReason, Files, NetMode, NetPolicy, Sandbox, Session, SessionSpec,
 };
 use tokio::net::TcpListener;
 
@@ -68,6 +68,102 @@ fn confined() -> Confine {
         },
         ..Confine::default()
     }
+}
+
+#[tokio::test]
+async fn one_endpoint_serves_boundaries_that_do_not_agree() {
+    // The reason a boundary is a resource rather than a setting on a session: one endpoint holds a
+    // sealed boundary and a writable one at the same time, and a session in each gets what its own
+    // boundary promised.
+    let Some(bwrap) = find_program("bwrap") else {
+        println!("skipping: `bwrap` was not found, so this test cannot run");
+        return;
+    };
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = Arc::new(Endpoint::new(Sandbox::new(Bwrap::new())));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let endpoint = Arc::clone(&endpoint);
+                tokio::spawn(async move {
+                    let _ = endpoint.serve(stream).await;
+                });
+            }
+        });
+
+        let remote = Remote::connect(
+            RemoteTarget::tcp(&format!("http://{address}/")).unwrap(),
+            Credential::None,
+        )
+        .await
+        .unwrap();
+        let sandbox = Sandbox::new(remote);
+        let sealed = sandbox.open(&confined()).await.unwrap();
+        let open = sandbox.open(&Confine::default()).await.unwrap();
+
+        let script = |path: &str| {
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                format!(
+                    "if printf x > {path} 2>/dev/null; then echo wrote; rm -f {path}; else echo refused; fi"
+                ),
+            ]
+        };
+        // Both sessions exist before either is read, so the two boundaries really are open together.
+        let denied = sealed
+            .start(SessionSpec {
+                argv: script("/tmp/purr-kit-sealed-$$"),
+                ..SessionSpec::default()
+            })
+            .await
+            .unwrap();
+        let allowed = open
+            .start(SessionSpec {
+                argv: script("/tmp/purr-kit-open-$$"),
+                ..SessionSpec::default()
+            })
+            .await
+            .unwrap();
+
+        let denied_out = read_stdout(denied.as_ref()).await;
+        let allowed_out = read_stdout(allowed.as_ref()).await;
+        assert!(
+            denied_out.contains("refused"),
+            "a read-only boundary let a session write: {denied_out}"
+        );
+        assert!(
+            allowed_out.contains("wrote"),
+            "the writable boundary refused a session that its neighbour allowed: {allowed_out}"
+        );
+
+        denied.close().await.unwrap();
+        allowed.close().await.unwrap();
+        sealed.close().await.unwrap();
+        open.close().await.unwrap();
+        println!("ran two boundaries from one endpoint with {}", bwrap.display());
+    })
+    .await
+    .unwrap();
+}
+
+/// Everything a session wrote to stdout, until it ends.
+async fn read_stdout(session: &dyn Session) -> String {
+    let mut after = 0;
+    let mut stdout = String::new();
+    loop {
+        let page = session.read(after, 64 * 1024).await.unwrap();
+        for chunk in &page.chunks {
+            stdout.push_str(&String::from_utf8_lossy(&chunk.bytes));
+        }
+        if page.eof {
+            break;
+        }
+        after = page.next_seq;
+    }
+    session.wait().await.unwrap();
+    stdout
 }
 
 #[tokio::test]
