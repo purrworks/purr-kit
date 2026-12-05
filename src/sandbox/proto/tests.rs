@@ -185,9 +185,11 @@ fn a_page_larger_than_one_answer_is_refused_at_encode() {
 }
 
 #[test]
-fn a_page_larger_than_one_answer_is_refused_before_it_is_decoded() {
-    // An endpoint that answers with more than a page has either a bug or a caller to exhaust; the
-    // size is read before any of it is decoded, so the refusal costs no allocation of its own.
+fn a_page_larger_than_one_answer_is_refused_while_it_is_decoded() {
+    // An endpoint that answers with more than a page has either a bug or a caller to exhaust. The
+    // count of chunks is the endpoint's to choose, so what is bounded is the bytes they decode to:
+    // three bytes of padding per chunk mean a page of small chunks carries more than its characters
+    // say, and a bound on the characters would let it through.
     let envelope: OutputPage = serde_json::from_value(serde_json::json!({
         "next_seq": 1,
         "chunks": [
@@ -199,6 +201,22 @@ fn a_page_larger_than_one_answer_is_refused_before_it_is_decoded() {
     let error = envelope.decode().unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unusable);
     assert_eq!(error.field.as_deref(), Some("chunks"));
+
+    let split: OutputPage = serde_json::from_value(serde_json::json!({
+        "next_seq": 1,
+        "chunks": (0..=PAGE_BYTES)
+            .map(|seq| serde_json::json!({"seq": seq, "stream": "stdout", "bytes": "eA=="}))
+            .collect::<Vec<_>>(),
+        "eof": false,
+    }))
+    .unwrap();
+    let error = split.decode().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(
+        error.field.as_deref(),
+        Some("chunks"),
+        "one byte a chunk still adds up to more than a page"
+    );
 
     // A page that is exactly what may be sent still decodes.
     let exact: OutputPage = serde_json::from_value(serde_json::json!({

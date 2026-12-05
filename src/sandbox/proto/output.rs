@@ -6,9 +6,6 @@ use super::super::backend::PAGE_BYTES;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{OutputChunk, SessionOutput, SessionStream};
 
-/// The most base64 a page of [`PAGE_BYTES`] becomes: four characters per three bytes, rounded up.
-const MAX_ENCODED: usize = (PAGE_BYTES / 3 + 1) * 4;
-
 /// Which stream a chunk came from, named for the wire.
 ///
 /// Separate from [`SessionStream`] so the protocol's spelling is its own decision: a variant added to
@@ -108,26 +105,27 @@ impl OutputPage {
 
     /// The output this page names, with every invariant it carried.
     ///
-    /// Bounded before anything is decoded: a page is refused on the way out when it holds more than
-    /// one answer may carry, so a page that arrives larger is the endpoint's fault, and decoding it
-    /// first would make its size this process's memory.
+    /// Bounded as it is decoded: a page is refused on the way out when it holds more than one answer
+    /// may carry, so a page that arrives larger is the endpoint's fault, and the count of chunks it is
+    /// split into is the endpoint's to choose. So the running total is what is checked — a bound on the
+    /// base64 characters alone would be arithmetic about padding rather than about bytes, and a page of
+    /// many small chunks would pass it while carrying more than a page.
     pub fn decode(self) -> Result<SessionOutput> {
-        let encoded: usize = self.chunks.iter().map(|chunk| chunk.bytes.len()).sum();
-        if encoded > MAX_ENCODED {
-            return Err(Error::new(
-                ErrorKind::Unusable,
-                format!(
-                    "a session page carried {encoded} characters of bytes, more than the {MAX_ENCODED} one answer may hold"
-                ),
-            )
-            .at("chunks"));
-        }
-        let mut chunks = Vec::with_capacity(self.chunks.len());
+        let mut chunks = Vec::new();
+        let mut total = 0;
         for (index, chunk) in self.chunks.into_iter().enumerate() {
             let bytes = STANDARD.decode(&chunk.bytes).map_err(|_| {
                 Error::new(ErrorKind::Unusable, "a chunk's bytes are not base64")
                     .at(format!("chunks[{index}].bytes"))
             })?;
+            total += bytes.len();
+            if total > PAGE_BYTES {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    format!("a session page carried {total} bytes, more than the {PAGE_BYTES} one answer may hold"),
+                )
+                .at("chunks"));
+            }
             chunks.push(OutputChunk {
                 seq: chunk.seq,
                 stream: chunk.stream.into(),
