@@ -11,6 +11,10 @@ use crate::sandbox::proto::SessionRequest;
 use crate::sandbox::{Session, SessionInfo, SessionManager, SessionSpec};
 
 /// The sessions started through one boundary, kept by the id the endpoint gave the boundary.
+///
+/// The boundary lives on the endpoint until it is closed, so a client that drops this handle
+/// without [`SessionManager::close`] leaves the far side holding a boundary whose process and
+/// socket outlive the connection that opened them. Closing is the call that ends them.
 pub(super) struct Manager {
     wire: Arc<Wire>,
     boundary: String,

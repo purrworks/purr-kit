@@ -66,6 +66,10 @@ impl Session for ClientSession {
     /// endpoint reports, and this handle has nothing to subscribe to. So the state is polled with a
     /// short backoff: the first answers come fast enough that a short-lived command is seen as short,
     /// and the delay doubles to a ceiling so an idle session costs a handful of requests a second.
+    ///
+    /// It has no deadline, because a session has none: waiting is the seam's word for "until it
+    /// ends", and a caller that wants a bound puts one around the call. Each request is bounded on its
+    /// own, so a stalled connection is an error rather than a wait that never returns.
     async fn wait(&self) -> Result<SessionExit> {
         let mut delay = WAIT_FIRST;
         loop {

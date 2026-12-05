@@ -183,3 +183,31 @@ fn a_page_larger_than_one_answer_is_refused_at_encode() {
     let exact = vec![b'x'; PAGE_BYTES];
     assert!(OutputPage::encode(output(&[&exact[..]])).is_ok());
 }
+
+#[test]
+fn a_page_larger_than_one_answer_is_refused_before_it_is_decoded() {
+    // An endpoint that answers with more than a page has either a bug or a caller to exhaust; the
+    // size is read before any of it is decoded, so the refusal costs no allocation of its own.
+    let envelope: OutputPage = serde_json::from_value(serde_json::json!({
+        "next_seq": 1,
+        "chunks": [
+            {"seq": 0, "stream": "stdout", "bytes": "eA".repeat(PAGE_BYTES)},
+        ],
+        "eof": false,
+    }))
+    .unwrap();
+    let error = envelope.decode().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("chunks"));
+
+    // A page that is exactly what may be sent still decodes.
+    let exact: OutputPage = serde_json::from_value(serde_json::json!({
+        "next_seq": 1,
+        "chunks": [
+            {"seq": 0, "stream": "stdout", "bytes": "eA=="},
+        ],
+        "eof": false,
+    }))
+    .unwrap();
+    assert_eq!(exact.decode().unwrap().chunks.len(), 1);
+}

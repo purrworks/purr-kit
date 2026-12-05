@@ -6,6 +6,9 @@ use super::super::backend::PAGE_BYTES;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{OutputChunk, SessionOutput, SessionStream};
 
+/// The most base64 a page of [`PAGE_BYTES`] becomes: four characters per three bytes, rounded up.
+const MAX_ENCODED: usize = (PAGE_BYTES / 3 + 1) * 4;
+
 /// Which stream a chunk came from, named for the wire.
 ///
 /// Separate from [`SessionStream`] so the protocol's spelling is its own decision: a variant added to
@@ -104,7 +107,21 @@ impl OutputPage {
     }
 
     /// The output this page names, with every invariant it carried.
+    ///
+    /// Bounded before anything is decoded: a page is refused on the way out when it holds more than
+    /// one answer may carry, so a page that arrives larger is the endpoint's fault, and decoding it
+    /// first would make its size this process's memory.
     pub fn decode(self) -> Result<SessionOutput> {
+        let encoded: usize = self.chunks.iter().map(|chunk| chunk.bytes.len()).sum();
+        if encoded > MAX_ENCODED {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                format!(
+                    "a session page carried {encoded} characters of bytes, more than the {MAX_ENCODED} one answer may hold"
+                ),
+            )
+            .at("chunks"));
+        }
         let mut chunks = Vec::with_capacity(self.chunks.len());
         for (index, chunk) in self.chunks.into_iter().enumerate() {
             let bytes = STANDARD.decode(&chunk.bytes).map_err(|_| {

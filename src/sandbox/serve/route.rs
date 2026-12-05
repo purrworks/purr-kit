@@ -108,7 +108,7 @@ pub(super) async fn answer<B: Backend + 'static>(
             } else if request.method() == Method::DELETE {
                 close_session(id, state).await
             } else {
-                method_not_allowed(&path, "GET")
+                method_not_allowed(&path, "GET, DELETE")
             }
         }
     }
@@ -186,7 +186,9 @@ fn bearer(headers: &hyper::HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
-/// Compare without an early return, so the time does not say where the first wrong byte is.
+/// Compare the bytes in full, folding the difference rather than leaving early, so the time taken
+/// does not say where the first wrong byte is. Lengths still have to match before there is anything
+/// to compare, which is a fact about the token rather than about the comparison.
 fn same_token(presented: &str, expected: &str) -> bool {
     let (presented, expected) = (presented.as_bytes(), expected.as_bytes());
     if presented.len() != expected.len() {
@@ -440,7 +442,27 @@ async fn close_session<B: Backend + 'static>(
     };
     match session.close().await {
         Ok(()) => {
-            state.sessions.lock().await.remove(id);
+            // Removed only when the id still names this session: closing is awaited, and an id whose
+            // session ended is free again, so a start can have replaced this one while the close was
+            // in flight. Removing by id alone would then drop the newcomer's handle and leave its
+            // process running with nothing that could end it.
+            let mut sessions = state.sessions.lock().await;
+            if sessions
+                .get(id)
+                .is_some_and(|open| Arc::ptr_eq(&open.session, &session))
+            {
+                sessions.remove(id);
+                return empty(StatusCode::NO_CONTENT);
+            }
+            if sessions.contains_key(id) {
+                return failure(
+                    &Error::new(
+                        ErrorKind::Conflict,
+                        format!("session {id:?} was replaced while its close was in flight"),
+                    )
+                    .at("id"),
+                );
+            }
             empty(StatusCode::NO_CONTENT)
         }
         Err(error) => failure(&error),

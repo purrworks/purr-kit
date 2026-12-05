@@ -23,6 +23,7 @@ mod wire;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::Url;
@@ -33,6 +34,13 @@ use crate::sandbox::proto::{BoundaryRequest, Credential, PROTOCOL_VERSION};
 use crate::sandbox::{BackendCapabilities, Confine, SessionManager};
 use manager::Manager;
 use wire::Wire;
+
+/// How long one request to an endpoint may take.
+///
+/// A route answers with a value rather than a stream, so the slowest honest answer is a page to read
+/// or a state to ask; anything past this is a connection that is not there, and a caller should hear
+/// that instead of holding a handle that never answers.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A host reached over a connection.
 ///
@@ -174,19 +182,29 @@ impl Remote {
         };
         #[cfg(not(unix))]
         let builder = reqwest::Client::builder();
-        let client = builder.build().map_err(|error| {
-            Error::new(
-                ErrorKind::Internal,
-                format!("the HTTP client could not be built: {error}"),
-            )
-            .at("target")
-        })?;
+        // A redirect is not part of the protocol: an answer naming another location would carry the
+        // boundary request, and the page it returns, to a host the target never named. The timeout is
+        // the other half — every route answers with one value rather than a stream, so a request that
+        // has not answered by then is a connection that is not there.
+        let client = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|error| {
+                Error::new(
+                    ErrorKind::Internal,
+                    format!("the HTTP client could not be built: {error}"),
+                )
+                .at("target")
+            })?;
         Self::with_client(target, credential, client).await
     }
 
     /// Connect with a client the caller built.
     ///
-    /// The caller owns TLS roots and timeouts; a Unix-socket target still needs a client built with
+    /// The caller owns TLS roots, timeouts and redirects: a client that follows a redirect can carry a
+    /// boundary request to a host the target never named, which is why [`Remote::connect`] asks its
+    /// client not to. A Unix-socket target still needs a client built with
     /// `reqwest::ClientBuilder::unix_socket`, because which socket a client dials is a property of the
     /// client and not of the URL.
     pub async fn with_client(

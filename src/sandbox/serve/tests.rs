@@ -3,11 +3,12 @@
     reason = "a test asserts, so a panic is how it reports the failure"
 )]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::{Duration, timeout};
 
 use super::*;
@@ -17,9 +18,9 @@ use crate::sandbox::proto::{
     SessionAnswer,
 };
 use crate::sandbox::{
-    BackendCapabilities, Confine, Enforcement, ExecOptions, ExitReason, Files, NetMode, NetPolicy,
-    OutputChunk, Resources, Session, SessionExit, SessionFeatures, SessionInfo, SessionManager,
-    SessionOutput, SessionSpec, SessionStream,
+    BackendCapabilities, Confine, Enforcement, ExecOptions, ExecPolicy, ExitReason, Files, NetMode,
+    NetPolicy, OutputChunk, Resources, Session, SessionExit, SessionFeatures, SessionInfo,
+    SessionManager, SessionOutput, SessionSpec, SessionStream,
 };
 
 /// What the fake host was asked to do, so the routes can be read without a process.
@@ -32,6 +33,19 @@ struct Calls {
     terminates: AtomicU32,
     closes: AtomicU32,
     boundary_closes: AtomicU32,
+    /// Set when a test wants a close parked, so another request can run while it is in flight.
+    hold_close: AtomicBool,
+    closing: Notify,
+    released: Gate,
+}
+
+/// A semaphore with no permits, which `Default` does not give and a test wants.
+struct Gate(Semaphore);
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self(Semaphore::new(0))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -47,6 +61,8 @@ impl Backend for Fake {
                 env_allow_list: true,
                 max_output_bytes: true,
                 memory_cap: true,
+                cpu_cap: true,
+                disk_cap: true,
                 ..Enforcement::default()
             },
             features: SessionFeatures {
@@ -163,6 +179,10 @@ impl Session for FakeSession {
 
     async fn close(&self) -> Result<()> {
         self.calls.closes.fetch_add(1, Ordering::Relaxed);
+        if self.calls.hold_close.load(Ordering::Relaxed) {
+            self.calls.closing.notify_waiters();
+            self.calls.released.0.acquire().await.unwrap().forget();
+        }
         Ok(())
     }
 }
@@ -648,4 +668,159 @@ async fn closing_a_boundary_closes_what_lives_in_it() {
 
     let gone = call(&endpoint, &request("GET", "/v1/sessions/first", "")).await;
     assert_eq!(status(&gone), 404);
+}
+
+#[tokio::test]
+async fn a_wrong_method_names_every_method_the_route_answers() {
+    let (endpoint, _) = endpoint();
+    open(&endpoint, "build").await;
+    start(&endpoint, "build", "first").await;
+
+    let response = call(&endpoint, &request("PUT", "/v1/sessions/first", "")).await;
+    assert_eq!(status(&response), 405);
+    // A route that answers two methods must name both, or a client reads the one it sent as the only
+    // one there is and never learns the other.
+    assert_eq!(header(&response, "allow"), Some("GET, DELETE"));
+}
+
+#[tokio::test]
+async fn a_session_that_asks_for_a_wider_resource_is_refused_for_every_resource() {
+    let (endpoint, calls) = endpoint();
+    let resources = Resources {
+        cpu_millicores: 100,
+        memory_bytes: Some(1024),
+        disk_bytes: Some(1 << 20),
+        max_output_bytes: Some(4096),
+    };
+    let options = ExecOptions {
+        timeout_millis: Some(1_000),
+        resources,
+        ..ExecOptions::default()
+    };
+    let narrow = Confine {
+        exec: ExecPolicy {
+            timeout_millis: Some(1_000),
+            ..ExecPolicy::default()
+        },
+        resources,
+        ..boundary()
+    };
+    let body = serde_json::to_string(&crate::sandbox::proto::BoundaryRequest {
+        confine: narrow,
+        id: Some("tight".to_owned()),
+    })
+    .unwrap();
+    let opened = call(&endpoint, &request("POST", "/v1/boundaries", &body)).await;
+    assert_eq!(status(&opened), 200);
+
+    let wider = [
+        ExecOptions {
+            timeout_millis: Some(2_000),
+            ..options.clone()
+        },
+        ExecOptions {
+            resources: Resources {
+                cpu_millicores: 200,
+                ..resources
+            },
+            ..options.clone()
+        },
+        ExecOptions {
+            resources: Resources {
+                disk_bytes: Some(2 << 20),
+                ..resources
+            },
+            ..options.clone()
+        },
+        ExecOptions {
+            resources: Resources {
+                max_output_bytes: Some(8192),
+                ..resources
+            },
+            ..options.clone()
+        },
+    ];
+    for asked in wider {
+        let body = serde_json::to_string(&crate::sandbox::proto::SessionRequest {
+            boundary: "tight".to_owned(),
+            spec: SessionSpec {
+                id: "greedy".to_owned(),
+                argv: vec!["echo".to_owned()],
+                options: asked.clone(),
+                ..SessionSpec::default()
+            },
+        })
+        .unwrap();
+        let refused = call(&endpoint, &request("POST", "/v1/sessions", &body)).await;
+        assert_eq!(
+            status(&refused),
+            409,
+            "a session asking for {asked:?} was not refused"
+        );
+        assert_eq!(failure(&refused).field.as_deref(), Some("spec.options"));
+    }
+    assert!(
+        calls.started.lock().unwrap().is_empty(),
+        "a refused spec still started something"
+    );
+}
+
+#[tokio::test]
+async fn a_close_does_not_remove_the_session_that_replaced_it() {
+    let (endpoint, calls) = endpoint();
+    calls.hold_close.store(true, Ordering::Relaxed);
+    open(&endpoint, "build").await;
+    start(&endpoint, "build", "once").await;
+
+    // The id comes free when the watcher records the exit, not when `start` returns.
+    wait_for_exit(&endpoint, "once").await;
+
+    let closing = calls.closing.notified();
+    tokio::pin!(closing);
+    closing.as_mut().enable();
+    let removing = {
+        let endpoint = Arc::clone(&endpoint);
+        tokio::spawn(
+            async move { call(&endpoint, &request("DELETE", "/v1/sessions/once", "")).await },
+        )
+    };
+    // The close is now parked, holding the handle of the session it looked up.
+    closing.await;
+
+    let started = start(&endpoint, "build", "once").await;
+    assert_eq!(status(&started), 200, "the ended session never came free");
+
+    calls.released.0.add_permits(1);
+    let removed = removing.await.unwrap();
+    assert_eq!(
+        status(&removed),
+        409,
+        "a close of the old session answered for the new one"
+    );
+    assert_eq!(failure(&removed).field.as_deref(), Some("id"));
+
+    let alive = call(&endpoint, &request("GET", "/v1/sessions/once", "")).await;
+    assert_eq!(
+        status(&alive),
+        200,
+        "the session that replaced the closed one was dropped with it"
+    );
+}
+
+/// Wait until the endpoint records an exit for a session, so its id is free again.
+async fn wait_for_exit(endpoint: &Arc<Endpoint<Fake>>, id: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = call(endpoint, &request("GET", &format!("/v1/sessions/{id}"), "")).await;
+        let state: crate::sandbox::proto::SessionState =
+            serde_json::from_str(body(&state)).unwrap();
+        if state.exit.is_some() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a session that ended stayed recorded as running"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

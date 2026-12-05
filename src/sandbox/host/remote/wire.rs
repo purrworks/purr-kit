@@ -10,6 +10,12 @@ use crate::sandbox::proto::{
     PROTOCOL_HEADER, PROTOCOL_VERSION, SessionAnswer, SessionRequest, SessionState,
 };
 
+/// The most one answer may carry: a page's bytes in base64, and room for the envelope around them.
+///
+/// [`Response::bytes`] reads whatever the endpoint sends, and a page is bounded when it is encoded,
+/// so a body past this size is either a bug on the far side or a socket someone is filling.
+const ANSWER_LIMIT: usize = (crate::sandbox::backend::PAGE_BYTES / 3 + 1) * 4 + 8 * 1024;
+
 /// The connection to one endpoint, with the credential every request carries.
 ///
 /// The base URL always ends in a slash, so a target under a path prefix keeps the prefix when a route
@@ -135,13 +141,7 @@ impl Wire {
     async fn decode<T: DeserializeOwned>(&self, response: Response) -> Result<T> {
         let response = self.check(response).await?;
         let status = response.status();
-        let bytes = response.bytes().await.map_err(|error| {
-            Error::new(
-                ErrorKind::Unavailable,
-                format!("the answer to a request ended before it was read: {error}"),
-            )
-            .at("endpoint")
-        })?;
+        let bytes = body(response).await?;
         serde_json::from_slice(&bytes).map_err(|error| {
             Error::new(
                 ErrorKind::Unusable,
@@ -163,7 +163,7 @@ impl Wire {
             return agreed(response);
         }
         let status = response.status();
-        let body = response.bytes().await.unwrap_or_default();
+        let body = body(response).await.unwrap_or_default();
         if let Ok(failure) = serde_json::from_slice::<Failure>(&body) {
             return Err(failure.into_error());
         }
@@ -180,6 +180,34 @@ impl Wire {
         )
         .at("status"))
     }
+}
+
+/// The bytes of an answer, refused once they pass what one answer may carry.
+///
+/// Read chunk by chunk rather than with `Response::bytes`, because the bound has to hold for a body
+/// that declares no length: a page is bounded when it is encoded, so no answer needs more than this,
+/// and a caller that trusted the endpoint's `Content-Length` would be trusting the endpoint.
+async fn body(mut response: Response) -> Result<Vec<u8>> {
+    let mut held = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        Error::new(
+            ErrorKind::Unavailable,
+            format!("the answer to a request ended before it was read: {error}"),
+        )
+        .at("endpoint")
+    })? {
+        if held.len() + chunk.len() > ANSWER_LIMIT {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                format!(
+                    "the endpoint answered with more than the {ANSWER_LIMIT} bytes one answer may carry"
+                ),
+            )
+            .at("body"));
+        }
+        held.extend_from_slice(&chunk);
+    }
+    Ok(held)
 }
 
 /// A success answer must name the version this client reads it with.
@@ -211,6 +239,12 @@ fn agreed(response: Response) -> Result<Response> {
 }
 
 /// What a bodyless failure of this status means, in the crate's vocabulary.
+///
+/// Not the inverse of the endpoint's `status_for` for every kind: a status carries the class a caller
+/// branches on, not the variant — `Cancelled` and `Invalid` share `400`, `UnknownModel` shares `404`
+/// with `NotFound`, `Unsupported` shares `422` with `Unusable`, and `Truncated` shares `502` with a
+/// gateway's own failures. A failure that has a body is read from its `kind` for that reason, and this
+/// is the fallback for one that does not.
 fn kind_for_status(status: reqwest::StatusCode) -> ErrorKind {
     match status.as_u16() {
         400 => ErrorKind::Invalid,

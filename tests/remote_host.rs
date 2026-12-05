@@ -25,7 +25,9 @@ use purr_kit::sandbox::host::local::Local;
 use purr_kit::sandbox::host::remote::{Remote, RemoteTarget};
 use purr_kit::sandbox::proto::Credential;
 use purr_kit::sandbox::serve::Endpoint;
-use purr_kit::sandbox::{Backend, Confine, ExitReason, Sandbox, Session, SessionExit, SessionSpec};
+use purr_kit::sandbox::{
+    Backend, Confine, ExitReason, NetMode, NetPolicy, Sandbox, Session, SessionExit, SessionSpec,
+};
 use tokio::net::TcpListener;
 
 /// One page, as the protocol defines it.
@@ -380,6 +382,141 @@ async fn a_unix_socket_carries_the_same_session() {
         session.close().await.unwrap();
         manager.close().await.unwrap();
         std::fs::remove_file(&path).ok();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_boundary_the_endpoint_cannot_keep_is_refused_before_it_is_asked_for() {
+    within(async {
+        let address = serve(Sandbox::new(Local::new()), Credential::None).await;
+        let remote = Remote::connect(RemoteTarget::tcp(&address).unwrap(), Credential::None)
+            .await
+            .unwrap();
+
+        // The `local` host confines no network, so a boundary that names one is refused against the
+        // capabilities the endpoint reported — before a boundary request is sent, not after it is
+        // opened and found to be impossible.
+        let refused = Sandbox::new(remote)
+            .open(&Confine {
+                net: NetPolicy {
+                    mode: NetMode::DenyAll,
+                    ..NetPolicy::default()
+                },
+                ..Confine::default()
+            })
+            .await;
+        let Err(error) = refused else {
+            panic!("a boundary the endpoint cannot keep was opened anyway");
+        };
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert!(
+            error.message.contains("network mode"),
+            "the refusal did not name the dimension: {}",
+            error.message
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_client_does_not_print_the_token_it_carries() {
+    within(async {
+        let token = "a-token-that-must-not-be-printed";
+        let address = serve(
+            Sandbox::new(Local::new()),
+            Credential::Bearer(token.to_owned()),
+        )
+        .await;
+        let remote = Remote::connect(
+            RemoteTarget::tcp(&address).unwrap(),
+            Credential::Bearer(token.to_owned()),
+        )
+        .await
+        .unwrap();
+
+        let printed = format!("{remote:?}");
+        assert!(
+            !printed.contains(token),
+            "the client's Debug printed its credential: {printed}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_answer_that_redirects_is_refused_rather_than_followed() {
+    // A redirect is not part of the protocol: following one would carry the boundary request — and the
+    // page that answers it — to a host the target never named. The second listener is the proof: it
+    // must never be dialled.
+    within(async {
+        let elsewhere = Arc::new(TcpListener::bind(("127.0.0.1", 0)).await.unwrap());
+        let elsewhere_address = elsewhere.local_addr().unwrap();
+        let dialled = Arc::clone(&elsewhere);
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = dialled.accept().await {
+                use tokio::io::AsyncWriteExt;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            use tokio::io::AsyncWriteExt;
+            let answer = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{elsewhere_address}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(answer.as_bytes()).await;
+        });
+
+        let refused = Remote::connect(
+            RemoteTarget::tcp(&format!("http://{address}/")).unwrap(),
+            Credential::None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::Unusable);
+        assert_eq!(refused.field.as_deref(), Some("status"));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), elsewhere.accept())
+                .await
+                .is_err(),
+            "the client followed a redirect to a host the target never named"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_answer_larger_than_one_page_is_refused_rather_than_held() {
+    // A page is bounded when it is encoded, so an answer past that size is the endpoint's fault, and
+    // the client refuses it while reading rather than holding whatever arrives.
+    within(async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let filler = "x".repeat(2 * PAGE);
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\npurr-sandbox-protocol: 1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{filler}",
+                filler.len()
+            );
+            let _ = stream.write_all(answer.as_bytes()).await;
+        });
+
+        let refused = Remote::connect(
+            RemoteTarget::tcp(&format!("http://{address}/")).unwrap(),
+            Credential::None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::Unusable);
+        assert_eq!(refused.field.as_deref(), Some("body"));
     })
     .await;
 }
