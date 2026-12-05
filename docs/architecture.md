@@ -131,6 +131,7 @@ inference/driver/    Auth              a credential shape: a bearer token, or a 
                      anthropic         one conversation, whole or streamed: prose, tool calls, thinking
 sandbox/proto/       mod               the protocol version and the header both halves carry
                      capability        what an endpoint can enforce, as the endpoint reports it
+                     credential        what a client proves it is, and the two kinds a target may carry
                      boundary          a boundary request, and the id it is answered with
                      session           a session request, its answer and its state
                      output            one page: chunks, the cursor past them, and what was lost

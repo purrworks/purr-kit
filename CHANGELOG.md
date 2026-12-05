@@ -26,8 +26,9 @@ caller has to act on is named with the shape it changed.
   The endpoint checks what the in-process path checks and in the same order: `can_enforce` before a
   boundary is opened, `narrows_to` against that boundary for every session started in it, a spec that
   asks for more a `409` at `spec.options`, a taken id a `409`, an unknown route a `404`, a wrong
-  method a `405` with the method in `Allow`, a malformed body a `400` naming the field. A session
-  needs no tool binding yet, so a request that asks for one is refused rather than ignored.
+  method a `405` naming what `Allow` permits, a malformed body a `400` naming the field. A session
+  needs no tool binding: a capability is granted to a tool by the application, not by the boundary,
+  so the protocol carries none.
 
   `Remote::connect(target, credential)` fetches the endpoint's `CapabilityReport`, refuses a version
   it does not speak, and stores the capabilities — which is why connecting is async while `Backend`'s
@@ -43,8 +44,9 @@ caller has to act on is named with the shape it changed.
   `tail_lost` are carried, and a page larger than the 64 KiB one answer may hold is refused at encode
   rather than split by the transport.
 
-  A transport failure maps to the vocabulary a caller already branches on: a connect error or a
-  timeout is `Unavailable`, a 4xx body is its own `kind`, and a 5xx without one is `Internal`. An
+  A transport failure maps to the vocabulary a caller already branches on: a connect error or a stall
+  is `Unavailable`, a request that ran out of time is `Timeout`, a 4xx body is its own `kind`, and a
+  5xx without one is `Internal`. An
   unknown `kind` string is `Unusable` at `kind` rather than being folded into a neighbouring variant,
   because `ErrorKind` has no catch-all and a failure read as the wrong kind is worse than a refusal.
 
