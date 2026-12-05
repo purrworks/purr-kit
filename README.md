@@ -21,7 +21,7 @@ graph. An implementation lives inside the capability it serves —
 `inference/driver/`, `sandbox/host/`, `skill/index/` — so a driver binds a vendor and a
 sandbox host binds a platform, and neither leaks into the other.
 
-Seven ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
+Eight ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
 files; `openai`, a driver that answers a text turn over the OpenAI responses surface,
 an image over its image endpoints, speech or a transcript over its audio ones, a batch of
 documents into vectors over its embeddings endpoint, and typed questions into verdicts over its
@@ -36,7 +36,10 @@ that is what `Files` says an empty list means; `sandbox-seatbelt`, a macOS host 
 `(deny default)` plus read and write subpaths to `sandbox-exec`, and reaches the same proxy over a
 loopback port the profile allows and a token the boundary draws, because macOS has no `socat` bridge
 to a Unix socket; and `mcp`, an MCP server reached as a source of tools over a child process, a pair
-of streams or a Streamable HTTP endpoint. Every one of them is a feature: an implementation binds
+of streams or a Streamable HTTP endpoint; `sandbox-remote`, a sandbox host whose boundary is on the
+far side of a connection, and `sandbox-serve`, the endpoint that puts one there — the two halves of
+one HTTP/1.1 protocol, so a `Sandbox` opened on this machine and a `Sandbox` opened across a socket
+are driven by the same code. Every one of them is a feature: an implementation binds
 something outside this crate, and for both hosts and the MCP source that something includes a
 runtime, so enabling one means being on tokio. `sandbox-bwrap` also needs the external `bwrap`
 binary, and `AllowList` or `Proxy` additionally need `socat` inside the boundary; it compiles only
@@ -52,7 +55,7 @@ session.
 | `error`     | One error shape, with a coordinate in the request.                                                                                                                                                                                                                                                                                             |
 | `message`   | `Message`, `Content`, `Part`, `ToolCall`, `ToolResult`, `ToolName`, `ToolDefinition`.                                                                                                                                                                                                                                                          |
 | `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer.                                                                                                                                                                                                                                     |
-| `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and the sessions it runs.                                                                                                                                                                                                                                                    |
+| `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and the sessions it runs. Behind `sandbox-serve` and `sandbox-remote`, the protocol one endpoint and one client speak.                                                                                                                                                       |
 | `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`, `CapabilitySlot`: the half that executes. `ToolIndex`, `Lexical`: finding one in a catalogue too big for a prompt. `Source`, `Refresh`: where those tools come from. `Described`: a tool whose description the caller writes. `Mcp`: an MCP server as one of those sources, behind the `mcp` feature. |
 | `search`    | `Query`, `Document`, `Bm25`: a question, a thing to rank, and Okapi BM25 over a name and a description.                                                                                                                                                                                                                                        |
 | `skill`     | `Skill`, `SkillName`, `SkillMeta`, `SkillIndex`, `Sources`: small, discoverable instructions.                                                                                                                                                                                                                                                  |
@@ -76,10 +79,12 @@ description, and does not know what they describe.
 No loop, no store, no session service, and no tool: a tool is your code, and this crate
 runs one rather than shipping any. Two drivers ship — `openai`, serving several endpoints of one
 vendor, and `anthropic`, serving the one endpoint that vendor is a conversation at — each behind a
-feature, and their code lives in `inference/driver/` beside the traits they implement. Three sandbox hosts ship — `sandbox-local`, which starts a process and confines nothing;
-`sandbox-bwrap`, which hands read and write roots and a network namespace to bubblewrap; and
-`sandbox-seatbelt`, which hands read and write subpaths to a macOS Seatbelt profile — each
-behind its own feature like the rest, because a session needs a tokio runtime to run on. One tool source ships too — `mcp`,
+feature, and their code lives in `inference/driver/` beside the traits they implement. Four sandbox hosts ship — `sandbox-local`, which starts a process and confines nothing;
+`sandbox-bwrap`, which hands read and write roots and a network namespace to bubblewrap;
+`sandbox-seatbelt`, which hands read and write subpaths to a macOS Seatbelt profile; and
+`sandbox-remote`, which confines nothing itself and reports whatever the endpoint it connected to
+reports — each behind its own feature like the rest, because a session needs a tokio runtime to run
+on. One tool source ships too — `mcp`,
 which reaches a server over a child process, a pair of streams or a Streamable HTTP endpoint and lists
 its tools through the same `Source` seam an application's own sources use.
 

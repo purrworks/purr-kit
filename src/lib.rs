@@ -12,7 +12,8 @@
 //! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, a registry that can be refreshed from sources, an index over what it serves, and a wrapper that replaces the description a model reads. |
 //! | `tool::mcp` | An MCP server as a source of tools, behind `mcp`: a child process, a pair of streams, or a Streamable HTTP endpoint. That one directory sits under `tool/` because a source is what it produces, not because it is a tool. |
 //! | [`sandbox`] | Four independent boundary dimensions, and what a backend can enforce. |
-//! | `sandbox::host` | Platforms, behind `sandbox-local`, `sandbox-bwrap` and `sandbox-seatbelt`. Three ship: `local`, which starts a real process, gives it an allow-listed environment, and confines nothing — and declares that rather than pretending; `bwrap`, which turns a confinement into bubblewrap mounts, namespaces and, for `AllowList`/`Proxy`, a host-side proxy reached over a Unix socket; and `seatbelt`, which turns it into a macOS Seatbelt profile applied by `sandbox-exec` and reaches that same proxy over a token-guarded loopback port. A host says what it can enforce and how its confinement wraps the argv; one supervisor above it supplies the process, its pipes, its log by cursor, its exit and its lifecycle. |
+//! | `sandbox::host` | Platforms, behind `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt` and `sandbox-remote`. Four ship: `local`, which starts a real process, gives it an allow-listed environment, and confines nothing — and declares that rather than pretending; `bwrap`, which turns a confinement into bubblewrap mounts, namespaces and, for `AllowList`/`Proxy`, a host-side proxy reached over a Unix socket; `seatbelt`, which turns it into a macOS Seatbelt profile applied by `sandbox-exec` and reaches that same proxy over a token-guarded loopback port; and `remote`, whose boundary is on the far side of a connection. A host says what it can enforce and how its confinement wraps the argv; one supervisor above it supplies the process, its pipes, its log by cursor, its exit and its lifecycle. |
+//! | `sandbox::proto`, `sandbox::serve` | The protocol the remote host and its endpoint share, behind `sandbox-remote` and `sandbox-serve`: the wire vocabulary, the version every request names, and `Endpoint`, which answers one connection's routes for one `Sandbox`. `serve` takes a stream it did not open, so the listener, TLS and signals stay the caller's. |
 //! | [`search`] | A question, a document, and Okapi BM25 over a name and a description. |
 //! | [`skill`] | Instructions with a name, one line, and a path to the body. |
 //! | `tracing` | The telemetry layer, crate-internal: the event and span macros, and the three rules that decide what may be one. Empty unless the `tracing` feature is on. |
@@ -22,9 +23,11 @@
 //! implementation of a seam — a driver, a sandbox host, a skill index — is a feature a caller enables,
 //! so a build that enables none of them carries no vendor interface at all. `openai` and `anthropic`
 //! are such features, and each carries the routes its own vendor serves; `sandbox-local`,
-//! `sandbox-bwrap` and `sandbox-seatbelt` are ones too, because a host binds a runtime and a caller
+//! `sandbox-bwrap`, `sandbox-seatbelt` and `sandbox-remote` are ones too, because a host binds a
+//! runtime — a connection for the last — and a caller
 //! who does not want a process host should not compile one; and `mcp` is one because a protocol client is a thing a build
-//! either asked for or did not. The `tracing` feature is a fifth kind: it enables no implementation, it turns on the events this crate
+//! either asked for or did not; `sandbox-serve` is the one feature with no host behind it, because what
+//! it compiles is the endpoint a remote host talks to. The `tracing` feature is a fifth kind: it enables no implementation, it turns on the events this crate
 //! emits about its own work, and a build without it expands every one of them to nothing.
 //! `docs/architecture.md` states the rules that decide where a type lives.
 
