@@ -54,6 +54,14 @@ fn echo_stdin() -> Vec<String> {
 }
 
 /// A command line that writes more than one page and exits.
+/// How many bytes the fixture below writes, which is between two and three pages.
+const WRITTEN: usize = if cfg!(windows) {
+    // `echo` appends a line ending to each of the 8192 lines.
+    8192 * (16 + 2)
+} else {
+    8192 * 16
+};
+
 fn two_pages() -> Vec<String> {
     if cfg!(unix) {
         shell(r#"i=0; while [ "$i" -lt 8192 ]; do printf '0123456789abcdef'; i=$((i+1)); done"#)
@@ -194,14 +202,25 @@ async fn a_session_longer_than_one_page_is_read_across_answers() {
             if page.eof {
                 break;
             }
+            // `max_bytes` is a ceiling, not a promise: a page is as large as what the host had
+            // read, which is the pipe's business rather than the client's. So the count of answers
+            // is bounded by the output, one byte an answer at the absurd end, and by nothing else.
+            assert!(
+                !page.chunks.is_empty(),
+                "answer {pages} carried no bytes and was not the end"
+            );
             assert!(page.next_seq > after, "a non-final page must advance");
             after = page.next_seq;
-            assert!(pages < 100, "the run did not finish in 100 pages");
+            assert!(
+                pages <= WRITTEN,
+                "the run took {pages} answers for {WRITTEN} bytes, so answers are not carrying what the host read"
+            );
         }
-        assert!(
-            total > PAGE,
-            "the run carried {total} bytes in {pages} answers, so it never crossed a page"
+        assert_eq!(
+            total, WRITTEN,
+            "the run carried {total} bytes in {pages} answers, and wrote {WRITTEN}"
         );
+        assert!(pages >= 2, "the run finished in one answer, so no page was crossed");
 
         let exit = session.wait().await.unwrap();
         assert_eq!(

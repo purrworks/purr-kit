@@ -21,6 +21,7 @@ mod session;
 mod wire;
 
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
