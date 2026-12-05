@@ -28,7 +28,25 @@ use purr_kit::sandbox::serve::Endpoint;
 use purr_kit::sandbox::{
     Backend, Confine, ExitReason, NetMode, NetPolicy, Sandbox, Session, SessionExit, SessionSpec,
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+
+/// Reply to a request, once the request has been read.
+///
+/// A socket closed with the request still unread is a reset on Windows, and the client would then see
+/// a broken connection instead of the answer the fixture exists to send.
+async fn reply(stream: &mut TcpStream, bytes: &[u8]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte).await {
+            Ok(1) => head.push(byte[0]),
+            _ => break,
+        }
+    }
+    let _ = stream.write_all(bytes).await;
+    let _ = stream.shutdown().await;
+}
 
 /// One page, as the protocol defines it.
 const PAGE: usize = 64 * 1024;
@@ -280,8 +298,7 @@ async fn an_endpoint_speaking_another_protocol_is_refused() {
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\npurr-sandbox-protocol: 1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
-            use tokio::io::AsyncWriteExt;
-            let _ = stream.write_all(answer.as_bytes()).await;
+            reply(&mut stream, answer.as_bytes()).await;
         });
         let refused = Remote::connect(
             RemoteTarget::tcp(&format!("http://{address}/")).unwrap(),
@@ -316,8 +333,7 @@ async fn an_answer_that_names_another_protocol_is_refused_rather_than_decoded() 
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{header}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                use tokio::io::AsyncWriteExt;
-                let _ = stream.write_all(answer.as_bytes()).await;
+                reply(&mut stream, answer.as_bytes()).await;
             });
             let refused = Remote::connect(
                 RemoteTarget::tcp(&format!("http://{address}/")).unwrap(),
@@ -484,11 +500,10 @@ async fn an_answer_that_redirects_is_refused_rather_than_followed() {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            use tokio::io::AsyncWriteExt;
             let answer = format!(
                 "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{elsewhere_address}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
             );
-            let _ = stream.write_all(answer.as_bytes()).await;
+            reply(&mut stream, answer.as_bytes()).await;
         });
 
         let refused = Remote::connect(
@@ -518,14 +533,13 @@ async fn an_answer_larger_than_one_page_is_refused_rather_than_held() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
             let (mut stream, _) = listener.accept().await.unwrap();
             let filler = "x".repeat(2 * PAGE);
             let answer = format!(
                 "HTTP/1.1 200 OK\r\npurr-sandbox-protocol: 1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{filler}",
                 filler.len()
             );
-            let _ = stream.write_all(answer.as_bytes()).await;
+            reply(&mut stream, answer.as_bytes()).await;
         });
 
         let refused = Remote::connect(
