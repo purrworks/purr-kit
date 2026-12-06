@@ -24,15 +24,16 @@ seam 真的能用。
 [features]
 default = []
 sandbox-local = ["dep:tokio"]
-sandbox-bwrap = ["dep:tokio"]
-sandbox-seatbelt = ["dep:tokio"]
+sandbox-bwrap = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
+sandbox-seatbelt = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 sandbox-remote = ["dep:base64", "dep:reqwest", "dep:rustls", "dep:tokio"]
 sandbox-serve = ["dep:base64", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
-openai = ["dep:reqwest", "dep:rustls", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
+openai = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 # 第二个驱动指名的是同一批 crate：它们是任何走 HTTP 的驱动都需要的，不属于某一家供应商。
-anthropic = ["dep:reqwest", "dep:rustls", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
+anthropic = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 mcp = ["dep:base64", "dep:rmcp", "dep:rustls", "dep:tokio", "rmcp/client", "rmcp/reqwest-tls-no-provider", "rmcp/transport-child-process", "rmcp/transport-streamable-http-client-reqwest"]
+tracing = ["dep:tracing"]
 ```
 
 `default = []` 是让上面那句话成立的关键：核心除了 `serde`、`serde_json`、`async-trait` 什么都
@@ -51,7 +52,7 @@ mcp = ["dep:base64", "dep:rmcp", "dep:rustls", "dep:tokio", "rmcp/client", "rmcp
 | `tool/mcp/`         | 一套协议，经过管道或网络 | `Mcp`：一个服务器的工具，作为 `Source`                                                                                                                                                                                                                                                                                                                                                                       |
 
 `supervisor` 是宿主中与限制无关的那一半：它启动进程、按游标保留输出、回收退出并管理生命周期；
-一个宿主只提供自己能 enforce 什么，以及它的限制怎样包在 argv 前面，此外什么都没有——`local`
+一个宿主只提供自己能强制执行什么，以及它的限制怎样包在 argv 前面，此外什么都没有——`local`
 这两样都回答“没有”，`bwrap` 则把读根与写根变成挂载、把网络变成命名空间，并在两个代理模式里
 先启动 `socat` 再 exec 会话自己的命令。它下面，一个会话就是 tokio 运行时上的几个任务：两个把
 管道读进日志，一个在会话的整个生命周期里持有子进程，而一次停住的读是被一块输出叫醒的，不是被
@@ -62,13 +63,15 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
 
 两条规则防止 feature 集合漂移：
 
-- **只有这三个目录可以指名"藏在 feature 后面的 crate"。** 核心模块伸手去够 `reqwest` 是缺陷，
+- **只有这四个目录可以指名"藏在 feature 后面的 crate"。** 核心模块伸手去够 `reqwest` 是缺陷，
   不是临时捷径。目录名说明了那里的代码**为什么**被允许这么做：它在绑定 crate 之外的东西。
   `serde`、`serde_json`、`async-trait` 不是这条规则的例外——它们是核心永远带着的三个 crate，
   规则管的是其余那些。
-- **测试跑三遍**：不开任何 feature 一遍，全开一遍，单独开沙箱宿主一遍。只跑全集的检查无法回答
-  核心是否还能独立成立；第一遍才是回答上面那句声明的那一遍，第三遍回答的是另一个问题——单独
-  编译某个 feature 时它是否成立，而前两遍都不编译这个组合。
+- **测试跑九遍**：不开任何 feature 一遍，全开一遍，然后 `sandbox-local`、`sandbox-bwrap`、
+  `sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp` 和 `tracing` 各单独一遍。只跑全集
+  的检查无法回答核心是否还能独立成立；第一遍才是回答上面那句声明的那一遍，后七遍回答的是另一个
+  问题——单独编译某个 feature 时它是否成立：每个宿主、这条线的两半各自、MCP 来源，以及一个有两种
+  形态的宏层。`lint` 与 `doc` 同样跑这九遍，因为警告和坏链接也是某个 feature 集合的性质。
 
 ## 模块
 
@@ -86,8 +89,8 @@ inference    ModelRef · Capabilities · Limits · Output
 sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session
-             Backend · Sandbox · Credential
-             proto/   CapabilityReport · BoundaryRequest · BoundaryAnswer
+             Backend · Sandbox
+             proto/   CapabilityReport · BoundaryRequest · BoundaryAnswer · Credential
                       SessionRequest · SessionAnswer · SessionState · OutputPage · Failure
              serve/   Endpoint · Identity 一个沙箱，通过一条连接，为一种身份作答
              host/    Local              本机的一个进程，不限制任何东西
@@ -317,8 +320,7 @@ feature，因为那组默认里有 `server`。不想要 MCP 客户端的构建�
 | `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                  | `hyper-util`         | `TokioIo`，hyper 的 IO trait 与 tokio 之间的适配器，正是它让同一份代理代码既能对 `bwrap` 桥接转发来的 `UnixStream` 说话，也能对 `seatbelt` 的环回端口或上游代理的 `TcpStream` 说话。只要了 `tokio` 这一块；hyper-util 另外带的客户端与服务端辅助是这个 crate 不用的。                                                                                                                                                                                                                                                            |
 | `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                  | `http-body-util`     | body 的适配器：`Limited` 在拨号之前就把请求体限制住，`Full` 是这个代理自己写的那页回答。                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `openai`、`anthropic`、`sandbox-local`、`sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp` | `tokio`              | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速，`net` 给让 `AllowList` 与 `Proxy` 真正成立的出站代理：`bwrap` 走 Unix socket，`seatbelt` 走环回端口。对 MCP 来源来说：`process` 启动服务器，`sync` 是它连接状态后面那把锁。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务五个 feature 的代价。 |
-
-| `tracing` | `tracing` | 这个 crate 对自身工作发出的事件。默认特性关闭、只开 `std`：属性宏和 `log` 桥接是库不需要的东西，订阅者是应用的。`dep:` 让它不进入没有要求它的构建，核心因此仍是三个 crate。 |
+| `tracing`                                                                                                             | `tracing`            | 这个 crate 对自身工作发出的事件。默认特性关闭、只开 `std`：属性宏和 `log` 桥接是库不需要的东西，订阅者是应用的。`dep:` 让它不进入没有要求它的构建，核心因此仍是三个 crate。                                                                                                                                                                                                                                                                                                                                                      |
 
 `tests/core_dependencies.rs` 同时守住这两半：必需依赖就是上面那三个，而每个可选依赖都必须被某个
 feature 以 `dep:` 指名，这样就没有哪个能躺在 manifest 里无人可达。
@@ -336,7 +338,7 @@ TLS，并签出那个监听器出示的证书。
 一个实现是只要核心构建就会背上的。
 
 缺少某个实现不是疏忽，已经有的实现的形状也不是。`local` 是进程宿主，不是沙箱：它守不住的
-每一条边界都声明为 `false`，所以 `Sandbox::open` 会拒绝一个它只能假装enforce的边界。宿主只在它能
+每一条边界都声明为 `false`，所以 `Sandbox::open` 会拒绝一个它只能假装强制执行的边界。宿主只在它能
 做到自己声称的事情、并且是在它声称的平台上时出现；`local` 这个名字既说明了是哪个平台，也说明了
 它不做什么。第二个宿主 `bwrap` 声称得更多，因为它把工作交给 bubblewrap：挂载按边界只读或可写，
 网络命名空间是真的，两个代理模式则走这个 crate 自己持有的宿主侧代理。第三个宿主 `seatbelt` 只在
@@ -412,12 +414,13 @@ seam 是**进程会话**，不是一次性调用：后端实现"启动、按游�
 个只提供"启动"的收窄句柄——因为收窄句柄就是一个能力，而 purr-kit 在它发出的句柄能保证被关掉之前不会
 发一个。所以工具现在根本碰不到进程。
 
-一个后端实例服务一个边界，并声明它实际能enforce什么。调用方在打开任何东西之前，先拿边界去比对
+一个后端实例服务一个边界，并声明它实际能强制执行什么。调用方在打开任何东西之前，先拿边界去比对
 这个声明，所以机制守不住的边界会被当场拒绝，而不是在背后降级：一条被悄悄忽略的策略，看起来和
 一条被执行的策略完全一样。
 
 目前带着四个宿主：`sandbox::host::local`、`sandbox::host::bwrap`、`sandbox::host::seatbelt` 和
-`sandbox::host::remote`，而它们的价值恰恰在于各自声明了什么。
+`sandbox::host::remote`，而它们的价值恰恰在于各自声明了什么——下面的表只有三行，因为第四个宿主
+`remote` 只报端点报的东西。
 `local` 启动一个真实进程，设置工作目录和一份白名单环境变量，按游标读两条输出流，写它的输入，也能
 杀掉它。它把 `env_allow_list`、`signal` 和 `max_output_bytes` 报成 `true`，每一条限制维度报成
 `false`，`tty` 也报成 `false`：pseudo-terminal 是内核的一次分配，不是管道上的一个开关，所以要求

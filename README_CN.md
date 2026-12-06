@@ -18,7 +18,7 @@
 能力内部——`inference/driver/`、`sandbox/host/`、`skill/index/`——所以驱动绑的是供应商，沙箱宿主
 绑的是平台，两者互不渗漏。
 
-目前真正带着八个：`skill-directory`，从 `SKILL.md` 目录读出的一份目录册；`openai`，走
+目前真正带着九个实现：`skill-directory`，从 `SKILL.md` 目录读出的一份目录册；`openai`，走
 OpenAI responses 面回答一个文本回合、在图像端点上生成或修改一张图、在音频端点合成语音或
 转写一段录音、在 `POST /embeddings` 上把一批文档变成向量、在 `POST /decisions` 上把一批带类型的
 问题变成判定的驱动；`anthropic`，走 `POST /v1/messages` 回答一次对话（一次性或流式）、
@@ -31,12 +31,13 @@ OpenAI responses 面回答一个文本回合、在图像端点上生成或修改
 端口写在策略里，令牌由每个边界自己抽——因为 macOS 上没有把 Unix socket 桥出来的 `socat`；以及 `mcp`，
 把一个 MCP 服务器当作工具来源来用：子进程、一对流或一个 Streamable HTTP 端点；`sandbox-remote`，
 边界在连接另一头的沙箱宿主，以及 `sandbox-serve`，把那边的边界放上去的端点——同一套 HTTP/1.1 协议
-的两半，所以在这台机器上打开的 `Sandbox` 和跨一个 socket 打开的 `Sandbox` 由同一份代码驱动。这几个都是 feature：
-实现绑的是这个 crate 之外的东西，对两个宿主和 MCP 来源来说那个东西里就有一个运行时，所以启用它们
-就意味着跑在 tokio 上。`sandbox-bwrap` 还需要外部的 `bwrap` 二进制；`AllowList` 或 `Proxy`
+的两半，所以在这台机器上打开的 `Sandbox` 和跨一个 socket 打开的 `Sandbox` 由同一份代码驱动。
+这九个都是 feature：实现绑的是这个 crate 之外的东西，对沙箱相关的 feature 和 MCP 来源来说那个东西里
+就有一个运行时，所以启用它们就意味着跑在 tokio 上。`sandbox-bwrap` 还需要外部的 `bwrap` 二进制；`AllowList` 或 `Proxy`
 还需要边界内有 `socat`。它只为 Linux 目标编译：命名空间、挂载和 `bwrap` 本身都是内核的东西。
 `sandbox-seatbelt` 需要平台自己的 `sandbox-exec`，打开边界时会先探测它，并且只为 macOS 编译：
-别的平台不带上一个拒绝每一次会话的宿主，而是什么都不带。
+别的平台不带上一个拒绝每一次会话的宿主，而是什么都不带。`tracing` 是第十个 feature：它不启用任何实现，
+只打开这个 crate 对自己工作发出的事件，而没有它时，每一条事件都展开成空。
 
 ## 模块
 
@@ -45,7 +46,7 @@ OpenAI responses 面回答一个文本回合、在图像端点上生成或修改
 | `error`     | 一种错误形状，带一个指向请求具体位置的坐标。                                                                                                                                                                                                                                     |
 | `message`   | `Message`、`Content`、`Part`、`ToolCall`、`ToolResult`、`ToolName`、`ToolDefinition`。                                                                                                                                                                                           |
 | `inference` | 模型身份、能力与上限、调用形状、流式事件，以及随答案返回的账目。                                                                                                                                                                                                                 |
-| `sandbox`   | 边界及其四个维度、后端能enforce什么，以及它跑的那些会话。在 `sandbox-serve` 与 `sandbox-remote` 后面，是端点与客户端共说的那套协议，以及端点为每条连接作答所用的 `Identity`。                                                                                                    |
+| `sandbox`   | 边界及其四个维度、后端能强制执行什么，以及它跑的那些会话。在 `sandbox-serve` 与 `sandbox-remote` 后面，是端点与客户端共说的那套协议，以及端点为每条连接作答所用的 `Identity`。                                                                                                   |
 | `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`、`CapabilitySlot`：真正执行的那一半。`ToolIndex`、`Lexical`：目录大到放不进 prompt 时怎么找一个。`Source`、`Refresh`：这些工具从哪来。`Described`：描述由调用方自己写的工具。`Mcp`：一个作为来源的 MCP 服务器，藏在 `mcp` feature 后面。 |
 | `search`    | `Query`、`Document`、`Bm25`：一个问题、一个待排序的东西，以及名字与描述上的 Okapi BM25。                                                                                                                                                                                         |
 | `skill`     | `Skill`、`SkillName`、`SkillMeta`、`SkillIndex`、`Sources`：小而可发现的说明。                                                                                                                                                                                                   |

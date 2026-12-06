@@ -28,15 +28,16 @@ paid with features rather than with dependencies:
 [features]
 default = []
 sandbox-local = ["dep:tokio"]
-sandbox-bwrap = ["dep:tokio"]
-sandbox-seatbelt = ["dep:tokio"]
+sandbox-bwrap = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
+sandbox-seatbelt = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 sandbox-remote = ["dep:base64", "dep:reqwest", "dep:rustls", "dep:tokio"]
 sandbox-serve = ["dep:base64", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
-openai = ["dep:reqwest", "dep:rustls", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
+openai = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 # A second driver names the same crates: they are what any driver over HTTP needs, not one vendor's.
-anthropic = ["dep:reqwest", "dep:rustls", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
+anthropic = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 mcp = ["dep:base64", "dep:rmcp", "dep:rustls", "dep:tokio", "rmcp/client", "rmcp/reqwest-tls-no-provider", "rmcp/transport-child-process", "rmcp/transport-streamable-http-client-reqwest"]
+tracing = ["dep:tracing"]
 ```
 
 `default = []` is what makes the claim true: the core needs nothing beyond `serde`,
@@ -64,15 +65,18 @@ protocol, and what it produces is a source rather than a tool.
 
 Two rules keep the feature set from drifting:
 
-- **Only those three directories may name a crate that arrives behind a feature.** A
+- **Only those four directories may name a crate that arrives behind a feature.** A
   core module that reaches for `reqwest` is a defect, not a temporary shortcut. The
   directory names say _why_ the code there is allowed to: it binds something outside
   the crate. `serde`, `serde_json` and `async-trait` are not exceptions to this — they
   are the three crates the core always has, and the rule is about the rest.
-- **The tests run three times**: with no features, with all of them, and with the sandbox host
-  alone. A gate that runs only the full set cannot tell whether the core still stands alone; the first
-  run is the one that answers the claim above, and the third answers it for a feature no other run
-  compiles by itself.
+- **The tests run nine times**: with no features, with all of them, and then once for each of
+  `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-remote`, `sandbox-serve`, `mcp`
+  and `tracing`. A gate that runs only the full set cannot tell whether the core still stands alone;
+  the first run is the one that answers the claim above, and the seven single-feature runs answer it
+  for a feature no other run compiles by itself — every host, each half of the wire on its own, the
+  MCP source, and a macro layer with two shapes. `lint` and `doc` make the same nine runs, because a
+  warning and a broken link are properties of a feature set too.
 
 ## Modules
 
@@ -90,12 +94,13 @@ inference    ModelRef · Capabilities · Limits · Output
 sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session
-             Backend · Sandbox · Credential
-             proto/   CapabilityReport · BoundaryRequest · BoundaryAnswer
+             Backend · Sandbox
+             proto/   CapabilityReport · BoundaryRequest · BoundaryAnswer · Credential
                       SessionRequest · SessionAnswer · SessionState · OutputPage · Failure
              serve/   Endpoint · Identity  one sandbox, answered over one connection, for one identity
              host/    Local              a process on this machine, confined by nothing
                       Bwrap              mounts and a network namespace drawn by bubblewrap
+                      Seatbelt           a profile drawn by macOS Seatbelt
                       Remote             one boundary on the far side of a connection
 tool         Tool · ToolMeta · Registry · Binding
              ToolIndex · Lexical
@@ -167,8 +172,9 @@ runtime: two drain the pipes into the log, one owns the child for the session's 
 read is woken by a chunk rather than by a clock. That runtime is why each host is behind its own
 feature and not in every build.
 
-Eight implementations ship today: the directory index, two vendor drivers, four sandbox hosts, and
-one tool source. `openai` and `anthropic` are one vendor each, and each directory grows one route at a time; the routes
+Nine implementations ship today: the directory index, two vendor drivers, four sandbox hosts,
+one tool source, and the endpoint half of the remote pair. `openai` and `anthropic` are one vendor
+each, and each directory grows one route at a time; the routes
 a driver does not carry are absent from its option types, not stubbed behind them. `local` starts a
 real process, passes it an allow-listed environment, reads its two streams by cursor, writes to its
 input and kills it; it refuses a pty, a file boundary, a network posture and a resource ceiling,
@@ -182,7 +188,7 @@ boundary draws, because macOS has no `socat` bridge to a Unix socket. It is comp
 `remote` binds a connection instead of a platform: it reports what the endpoint reports and every
 session it starts is a handle that names work on the far side.
 
-All eight are features, and each sandbox host is one for the same reason the drivers are: it binds
+All nine are features, and each sandbox host is one for the same reason the drivers are: it binds
 something outside the crate. What it binds is a runtime, so `sandbox-local`, `sandbox-bwrap`,
 `sandbox-seatbelt`, `sandbox-remote` and `sandbox-serve` are what buy the tasks — `sandbox-serve`
 ships the endpoint rather than a host, and is behind a feature for the same reason: a build that
@@ -424,8 +430,7 @@ implementation that is not enabled out of the dependency graph entirely.
 | `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-serve`                                                                  | `hyper-util`         | `TokioIo`, the adapter between hyper's IO traits and tokio's, which is what lets one proxy speak to the `UnixStream` a `bwrap` bridge forwards from and the `TcpStream` a `seatbelt` loopback or an upstream proxy is. `tokio` is the only part asked for; the client and server helpers `hyper-util` also carries are the ones this crate does not use.                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-serve`                                                                  | `http-body-util`     | The body adapters: `Limited` bounds the request body before anything is dialled, and `Full` is the page this proxy writes itself.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `openai`, `anthropic`, `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-remote`, `sandbox-serve`, `mcp` | `tokio`              | For a driver, the `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has. For the remote client, `time` is the backoff `wait` polls with. For the host: `process` and `io-util` for the pipes, `rt` for the tasks that drain them, `sync` for the wakeup a parked read waits on, `macros` for racing the child's exit against a kill, and `net` for the egress proxy that makes `AllowList` and `Proxy` real, over a Unix socket for `bwrap` and a loopback port for `seatbelt`. For the MCP source, `process` starts a server and `sync` is the lock its connection state sits behind. Cargo unifies features, so a build that enables only `openai` compiles the process machinery too — the cost of one crate serving five features. |
-
-| `tracing` | `tracing` | The events this crate emits about its own work. Default features are off and `std` is on: the attribute macro and the `log` bridge are things a library does not need, and a subscriber is the application's. `dep:` keeps it out of a build that did not ask, so the core stays three crates. |
+| `tracing`                                                                                                             | `tracing`            | The events this crate emits about its own work. Default features are off and `std` is on: the attribute macro and the `log` bridge are things a library does not need, and a subscriber is the application's. `dep:` keeps it out of a build that did not ask, so the core stays three crates.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
 `tests/core_dependencies.rs` keeps both halves honest: the required list is exactly the three above,
 and every optional dependency must be named by a feature as `dep:`, so none can sit in the manifest
@@ -547,9 +552,10 @@ like one that is enforced. The check lives in the sandbox rather than in each
 backend, because a mechanism that forgot to ask would be indistinguishable from one
 that asked and passed.
 
-Three hosts ship, and what each declares is the point of it. `sandbox::host::local` starts a real
-process, sets its working directory and an allow-listed environment, reads the two output streams by
-cursor, writes its input and kills it. It reports `env_allow_list`, `signal` and `max_output_bytes` as
+Four hosts ship, and what each declares is the point of it. The table below has three rows because
+the fourth, `remote`, declares nothing of its own: its column is whatever the endpoint it connected
+to reported. `sandbox::host::local` starts a real process, sets its working directory and an
+allow-listed environment, reads the two output streams by cursor, writes its input and kills it. It reports `env_allow_list`, `signal` and `max_output_bytes` as
 `true`, every confinement dimension as `false`, and `tty` as `false`: a pty is a kernel allocation,
 not a flag on a pipe, so a session that asks for one is refused instead of being handed a pipe called
 a terminal. A file boundary, a network posture and a memory, CPU or disk ceiling are refused where

@@ -21,9 +21,9 @@ graph. An implementation lives inside the capability it serves —
 `inference/driver/`, `sandbox/host/`, `skill/index/` — so a driver binds a vendor and a
 sandbox host binds a platform, and neither leaks into the other.
 
-Eight ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
-files; `openai`, a driver that answers a text turn over the OpenAI responses surface,
-an image over its image endpoints, speech or a transcript over its audio ones, a batch of
+Nine implementations ship today: `skill-directory`, a catalogue read from a directory of
+`SKILL.md` files; `openai`, a driver that answers a text turn over the OpenAI responses
+surface, an image over its image endpoints, speech or a transcript over its audio ones, a batch of
 documents into vectors over its embeddings endpoint, and typed questions into verdicts over its
 decisions endpoint; `anthropic`, a driver that answers one conversation over
 `POST /v1/messages`, whole or streamed, with tool calls and the thinking a replay needs;
@@ -40,13 +40,14 @@ of streams or a Streamable HTTP endpoint; `sandbox-remote`, a sandbox host whose
 far side of a connection, and `sandbox-serve`, the endpoint that puts one there — the two halves of
 one HTTP/1.1 protocol, so a `Sandbox` opened on this machine and a `Sandbox` opened across a socket
 are driven by the same code. Every one of them is a feature: an implementation binds
-something outside this crate, and for both hosts and the MCP source that something includes a
-runtime, so enabling one means being on tokio. `sandbox-bwrap` also needs the external `bwrap`
-binary, and `AllowList` or `Proxy` additionally need `socat` inside the boundary; it compiles only
+something outside this crate, and for the sandbox features and the MCP source that something
+includes a runtime, so enabling one means being on tokio. `sandbox-bwrap` also needs the external
+`bwrap` binary, and `AllowList` or `Proxy` additionally need `socat` inside the boundary; it compiles only
 for a Linux target, because namespaces, mounts and `bwrap` itself are the kernel's.
 `sandbox-seatbelt` needs the platform's `sandbox-exec`, probes it when a boundary is opened, and
 compiles only for macOS: a build elsewhere carries no host rather than one that refuses every
-session.
+session. `tracing` is the tenth feature and enables no implementation: it turns on the events this
+crate emits about its own work, and a build without it expands every one of them to nothing.
 
 ## The modules
 
