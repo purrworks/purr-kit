@@ -18,7 +18,7 @@ The seam is a **process session**, not a one-shot call: a backend implements "st
 read by cursor, write, signal, wait", and one-shot execution is what a caller does
 to a session.
 
-A mechanism is a factory ([`Backend`]) that opens a **session manager** for one
+A mechanism is a factory (`Backend`) that opens a **session manager** for one
 confinement, because a backend instance is built with its boundary and a call can
 therefore not ask for a wider one. A manager owns one boundary and the sessions
 inside it, and it is held behind an `Arc` because a handle is shared.

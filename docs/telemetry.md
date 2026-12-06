@@ -23,8 +23,7 @@ it. What is left is the work nothing returns a value for:
   dropped to stay under its cap; a pump stopped by a reader that gave up on a tail; a session pruned
   from the table.
 
-Three rules outrank convenience, and the fourth section below is how one of them is checked rather
-than remembered:
+Three rules outrank convenience. Two of them are checked by a test rather than remembered:
 
 1. **A fact a return value can carry is returned, not logged.** An event that repeats a returned value
    is a second copy of one fact, and the copy drifts.
