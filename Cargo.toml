@@ -241,6 +241,14 @@ name = "mcp"
 path = "examples/mcp/main.rs"
 required-features = ["mcp"]
 
+# The acceptance example: every seam of an agent assembled by the application, with a scripted
+# provider so the run needs no key. `sandbox-local` is the host it can always build; `skill-directory`
+# is where the persona's instructions come from.
+[[example]]
+name = "persona"
+path = "examples/persona/main.rs"
+required-features = ["skill-directory", "sandbox-local"]
+
 [[bench]]
 name = "mcp"
 harness = false
