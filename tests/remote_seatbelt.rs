@@ -44,13 +44,25 @@ fn find_program(name: &str) -> Option<PathBuf> {
         .and_then(|found| found.canonicalize().ok())
 }
 
+/// The program, or a skip — a failure when the gate says these tools have to be here.
+fn skip(name: &str) -> Option<PathBuf> {
+    let found = find_program(name);
+    if found.is_none() {
+        assert!(
+            std::env::var_os("PURR_KIT_REQUIRE_TOOLS").is_none(),
+            "`{name}` is not on PATH and PURR_KIT_REQUIRE_TOOLS is set: this test has to run here"
+        );
+        println!("skipping: `{name}` was not found, so this test cannot run");
+    }
+    found
+}
+
 #[tokio::test]
 async fn a_seatbelt_boundary_confines_a_session_reached_over_the_wire() {
     // The claim the wire has to keep: a client that never saw the profile still gets a process the
     // profile applies to. A write inside the declared root succeeds, and one outside it is refused by
     // the kernel — if the endpoint dropped the confine on the floor, both would succeed.
-    if find_program("sandbox-exec").is_none() {
-        println!("skipping: `sandbox-exec` was not found, so this test cannot run");
+    if skip("sandbox-exec").is_none() {
         return;
     }
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -154,8 +166,7 @@ async fn output_of_a_confined_session_replays_from_a_cursor() {
     // The other half of the pair: the cursor is the supervisor's own, so a client that reads the
     // first page, stops, and asks again from where it stopped must see the same bytes rather than a
     // re-run of the command. A replay that re-executed would print `started` twice.
-    if find_program("sandbox-exec").is_none() {
-        println!("skipping: `sandbox-exec` was not found, so this test cannot run");
+    if skip("sandbox-exec").is_none() {
         return;
     }
     tokio::time::timeout(Duration::from_secs(120), async {

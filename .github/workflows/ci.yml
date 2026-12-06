@@ -87,8 +87,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install the programs the Linux sandbox tests drive
+        # `tests/bwrap_host.rs` holds the only test of the egress proxy's relay, and it needs
+        # `bubblewrap` and `socat`. Without them the test skips, and a skip is a pass — which is how
+        # a proxy that answered nothing to a half-closed client stayed green for months.
+        if: matrix.platform == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes bubblewrap socat
+
       - name: make test
         # Git Bash on Windows has `make` on its PATH; the default shell is PowerShell, where it does
         # not. The step is the same command on all three platforms, which is the point.
+        #
+        # `PURR_KIT_REQUIRE_TOOLS` turns the tests' "the tool is not here, skip" into a failure: on
+        # these runners the tools were just installed, so a skip means the installation was lost
+        # rather than that the platform cannot run the test.
         shell: bash
+        env:
+          PURR_KIT_REQUIRE_TOOLS: "1"
         run: make test
