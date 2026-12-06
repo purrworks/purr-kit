@@ -229,3 +229,18 @@ fn a_page_larger_than_one_answer_is_refused_while_it_is_decoded() {
     .unwrap();
     assert_eq!(exact.decode().unwrap().chunks.len(), 1);
 }
+
+#[test]
+fn the_wire_names_are_the_contract_a_deployed_endpoint_has() {
+    // Both halves of the protocol live in this crate, which is exactly why the constants need
+    // pinning: a rename compiles, passes every round-trip test, and then fails against an endpoint
+    // that is already running. Changing either value is a new protocol, not a refactor.
+    assert_eq!(
+        PROTOCOL_HEADER, "purr-sandbox-protocol",
+        "the header is what a deployed endpoint matches on; renaming it is a protocol break"
+    );
+    assert_eq!(
+        PROTOCOL_VERSION, 1,
+        "a new version is a second protocol, not a corrected first one"
+    );
+}

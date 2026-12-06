@@ -1,0 +1,166 @@
+//! A module names only what sits below it.
+//!
+//! `AGENTS.md` states the graph and `docs/architecture.md` argues for it, but a sentence in a
+//! document is a preference until something fails. The rule is about the crate, not about one
+//! function, so it is checked here: every `crate::<module>` reference under `src/` is read, and an
+//! edge the design forbids goes red with the file and line that made it.
+//!
+//! Test code inside a module is scanned too. A unit test that reached for a module above its own
+//! would be a layering violation with a test-shaped excuse, and the fix — moving the test to the
+//! module that owns the behaviour — is the one this rule exists to force.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "a test asserts, so a panic is how it reports the failure"
+)]
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// Every `.rs` file under `src/`, in a stable order.
+fn sources() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut queue = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(directory) = queue.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                queue.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The top-level module a file belongs to, or `None` for the crate root.
+fn module_of(path: &Path) -> Option<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let relative = path.strip_prefix(root).unwrap();
+    let mut components = relative.components();
+    let first = components
+        .next()?
+        .as_os_str()
+        .to_string_lossy()
+        .into_owned();
+    if components.next().is_some() {
+        // A directory: its name is the module, whatever the file inside is called.
+        Some(first)
+    } else {
+        // A file directly under `src/`: `lib.rs` is the crate root, the rest are modules there.
+        let name = first.strip_suffix(".rs").unwrap_or(&first).to_owned();
+        (name != "lib").then_some(name)
+    }
+}
+
+/// What a module may not name.
+///
+/// Each row is a rule with a reason, not a snapshot of today's imports: a new module that may not
+/// name `tool` is a design decision, and adding it here is how the next change hears about it.
+fn may_not_name(module: &str) -> &'static [&'static str] {
+    match module {
+        // The bottom of the value layer. Naming any mechanism here is where a cycle starts: the
+        // mechanism needs a message, and the message would need the mechanism.
+        "message" => &["inference", "sandbox", "skill", "tool"],
+        // A driver answers a model call. A tool may call a model, so naming `tool` from here would
+        // make the two depend on each other; the other two are mechanisms this layer never sees.
+        "inference" => &["sandbox", "skill", "tool"],
+        // A boundary binds a process. It does not know what a tool is, and a tool that runs a
+        // process does know a boundary — the arrow points one way.
+        "sandbox" => &["inference", "skill", "tool"],
+        // Instructions do not know where they are mounted or what runs them.
+        "skill" => &["inference", "sandbox", "tool"],
+        // It ranks text and knows nothing about what the text describes.
+        "search" => &[
+            "error",
+            "inference",
+            "message",
+            "sandbox",
+            "skill",
+            "tool",
+            "tracing",
+        ],
+        _ => &[],
+    }
+}
+
+#[test]
+fn a_module_names_only_what_sits_below_it() {
+    let files = sources();
+    // A scanner that read nothing would pass for the wrong reason, and this test deletes a rule if
+    // it does: the scan is the whole subject.
+    assert!(
+        files.len() > 20,
+        "found only {} source files under src/, so the scan read nothing",
+        files.len()
+    );
+
+    let mut edges: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut violations = Vec::new();
+    for path in &files {
+        let Some(module) = module_of(path) else {
+            continue;
+        };
+        let source = std::fs::read_to_string(path).unwrap();
+        for (index, line) in source.lines().enumerate() {
+            // A doc comment naming the rule is a sentence about it, not an import.
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for named in modules_named(line) {
+                if named == module {
+                    continue;
+                }
+                edges.insert((module.clone(), named.clone()));
+                if may_not_name(&module).contains(&named.as_str()) {
+                    violations.push(format!(
+                        "{}:{}: `{module}` names `{named}`",
+                        path.display(),
+                        index + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    // The scan is only worth its green if it saw the edges every build has. These two are the
+    // lowest ones in the graph, so a scanner that missed them missed everything.
+    assert!(
+        edges.contains(&("inference".to_owned(), "message".to_owned())),
+        "the scan did not see `inference` naming `message`; parsed {:?}",
+        edges
+    );
+    assert!(
+        edges.contains(&("tool".to_owned(), "message".to_owned())),
+        "the scan did not see `tool` naming `message`; parsed {:?}",
+        edges
+    );
+    assert!(
+        violations.is_empty(),
+        "a module names only what sits below it:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Every `crate::<module>` a line names, in order.
+///
+/// A `use crate::{…}` names nothing itself, so the brace is skipped rather than reported as an
+/// empty module; the names inside it appear as their own `crate::` paths on the lines that use
+/// them, because rustfmt is what writes this file.
+fn modules_named(line: &str) -> Vec<String> {
+    let mut named = Vec::new();
+    let mut rest = line;
+    while let Some(index) = rest.find("crate::") {
+        rest = &rest[index + "crate::".len()..];
+        let candidate: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !candidate.is_empty() {
+            named.push(candidate);
+        }
+    }
+    named
+}
