@@ -14,39 +14,35 @@ touch, and offering reusable instructions.
 There is no loop, no daemon, no storage and no session. The application owns the
 conversation and decides when to call a model or run a tool.
 
-One crate, with the core you always get and the implementations you opt into.
-`default = []` means the core needs three dependencies; an implementation is a
-feature name you write down, and one you do not write down is not in your dependency
-graph. An implementation lives inside the capability it serves —
-`inference/driver/`, `sandbox/host/`, `skill/index/` — so a driver binds a vendor and a
-sandbox host binds a platform, and neither leaks into the other.
+One crate, with the core you always get and the implementations you opt into. An implementation
+lives inside the capability it serves — `inference/driver/`, `sandbox/host/`, `skill/index/` — so a
+driver binds a vendor and a sandbox host binds a platform, and neither leaks into the other.
 
-Eight ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
-files; `openai`, a driver that answers a text turn over the OpenAI responses surface,
-an image over its image endpoints, speech or a transcript over its audio ones, a batch of
-documents into vectors over its embeddings endpoint, and typed questions into verdicts over its
-decisions endpoint; `anthropic`, a driver that answers one conversation over
-`POST /v1/messages`, whole or streamed, with tool calls and the thinking a replay needs;
-`sandbox-local`, a sandbox host that starts a real process, gives it an allow-listed environment,
-reads its output by cursor and kills it — and confines nothing, which it declares rather than
-pretends; `sandbox-bwrap`, a second host that delegates read and write mounts, an empty root and a
-network namespace to bubblewrap, and reaches `AllowList` and `Proxy` through a host-side proxy over
-a Unix socket — a read or write list left empty is the whole host, read-only or writable, because
-that is what `Files` says an empty list means; `sandbox-seatbelt`, a macOS host that hands the profile
-`(deny default)` plus read and write subpaths to `sandbox-exec`, and reaches the same proxy over a
-loopback port the profile allows and a token the boundary draws, because macOS has no `socat` bridge
-to a Unix socket; and `mcp`, an MCP server reached as a source of tools over a child process, a pair
-of streams or a Streamable HTTP endpoint; `sandbox-remote`, a sandbox host whose boundary is on the
-far side of a connection, and `sandbox-serve`, the endpoint that puts one there — the two halves of
-one HTTP/1.1 protocol, so a `Sandbox` opened on this machine and a `Sandbox` opened across a socket
-are driven by the same code. Every one of them is a feature: an implementation binds
-something outside this crate, and for both hosts and the MCP source that something includes a
-runtime, so enabling one means being on tokio. `sandbox-bwrap` also needs the external `bwrap`
-binary, and `AllowList` or `Proxy` additionally need `socat` inside the boundary; it compiles only
-for a Linux target, because namespaces, mounts and `bwrap` itself are the kernel's.
-`sandbox-seatbelt` needs the platform's `sandbox-exec`, probes it when a boundary is opened, and
-compiles only for macOS: a build elsewhere carries no host rather than one that refuses every
-session.
+| Feature            | What it binds                                                             | What it adds                                                                                                                                                                                                                                             |
+| ------------------ | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`  | a directory of `SKILL.md` files                                           | `skill::index::Directory`, a catalogue parsed from frontmatter and ranked by BM25, and `Live`, the same catalogue rebuilt outside a lock and swapped in whole                                                                                            |
+| `openai`           | one vendor's HTTP endpoints                                               | `inference::driver::openai`: a text turn over the responses surface, whole or streamed; images; speech and transcription; embeddings; decisions                                                                                                          |
+| `anthropic`        | one vendor's conversation endpoint                                        | `inference::driver::anthropic`: `POST /v1/messages`, whole or streamed, with tool calls and the thinking a replay needs                                                                                                                                  |
+| `sandbox-local`    | a process on this machine                                                 | a host that starts a real process, gives it an allow-listed environment, reads its output by cursor and kills it — and confines nothing, which it declares rather than pretends                                                                          |
+| `sandbox-bwrap`    | Linux namespaces, mounts and the `bwrap` binary                           | a host that delegates read and write mounts, an empty root and a network namespace to bubblewrap, and reaches `AllowList` and `Proxy` through a host-side proxy over a Unix socket; an empty read or write list is the whole host, read-only or writable |
+| `sandbox-seatbelt` | a macOS Seatbelt profile applied by `sandbox-exec`                        | a host that hands `(deny default)` plus read and write subpaths to `sandbox-exec`, and reaches the same proxy over a loopback port and a token the boundary draws                                                                                        |
+| `sandbox-remote`   | a connection to an endpoint that serves a boundary                        | the client half of the remote pair: a `Backend`, `SessionManager` and `Session` whose work is requests on the far side of the connection                                                                                                                 |
+| `sandbox-serve`    | an accepted byte stream, over which it answers HTTP/1.1                   | the server half of the remote pair: `sandbox::serve::Endpoint`, the routes one `Sandbox` answers, each connection serving as one `Identity`                                                                                                              |
+| `mcp`              | an MCP server, over a child process, a pair of streams or Streamable HTTP | `tool::Mcp`: a server's tools as a `Source`, a result mapped block by block or refused                                                                                                                                                                   |
+| `tracing`          | the `tracing` crate, with the subscriber left to the application          | the events this crate emits about its own work: a duration, what crossed a wire, a decision made before dispatch, and work that succeeded invisibly                                                                                                      |
+
+A feature is a name you write down: `default = []` means the core needs three dependencies, and an
+implementation you do not name is not in your dependency graph at all.
+
+`sandbox-bwrap` needs the external `bwrap` binary, and its `AllowList` and `Proxy` modes additionally
+need `socat` and a shell inside the boundary; it compiles only for a Linux target. `sandbox-seatbelt`
+needs the platform's `sandbox-exec`, probes it when a boundary is opened, and compiles only for macOS.
+A build on the wrong platform carries no host rather than one that refuses every session.
+
+`sandbox-serve` is the endpoint half rather than a host: it compiles the HTTP/1.1 server a
+`sandbox-remote` host connects to, so a build that only calls models does not carry one. `tracing`
+enables no implementation; it turns this crate's own events on, and a build without it expands every
+one of them to nothing.
 
 ## The modules
 
@@ -106,12 +102,30 @@ are application policy. Building the loop from `ModelRequest`, `GenerateResponse
 and `ToolResult` takes a few dozen lines. Every application answers those
 questions differently.
 
+## Examples
+
+Each directory under `examples/` is a program with its own README. The gate compiles every target and
+runs none of them: the ones that need a key or a package say so.
+
+| Example                  | Command                                                                                                                               | What it shows                                                                                                                                                                                                                     |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `openai`                 | `cargo run --example openai --features openai`                                                                                        | A text turn, the tool round trip, a stream, an image, a synthesized clip, a transcript, two embeddings and a choice question; needs a live key.                                                                                   |
+| `anthropic`              | `cargo run --example anthropic --features anthropic`                                                                                  | One endpoint, three calls: a text turn, the tool round trip, and a streamed answer assembled from its frames; needs a live key.                                                                                                   |
+| `persona`                | `cargo run --example persona --features sandbox-local,skill-directory`                                                                | The acceptance example: a persona, three application-side tools and a four-step loop, run against a scripted provider with no key and no network.                                                                                 |
+| `serve` + `serve-client` | `cargo run --example serve --features sandbox-local,sandbox-serve`, then `cargo run --example serve-client --features sandbox-remote` | One sandbox answered over a Unix socket, with an identity per peer, and a client that opens a boundary and runs a session over it. Add `-- --confined` to the client to ask for a boundary the server's host must keep or refuse. |
+| `skills`                 | `cargo run --example skills --features skill-directory`                                                                               | A directory of `SKILL.md` files read into a catalogue: names, descriptions, warnings and where each body lives.                                                                                                                   |
+| `tools`                  | `cargo run --example tools`                                                                                                           | Two tools and a registry with no feature: a capability declared by type, a gap found at assembly, and a failed call turned into `is_error` content.                                                                               |
+| `mcp`                    | `cargo run --example mcp --features mcp`                                                                                              | An MCP server started as a child process and its tools listed through a `Source`; needs Node.js and `npx` on `PATH`.                                                                                                              |
+
 ## Read more
 
 The full layout and the reasons behind it are in
-[docs/architecture.md](https://github.com/purrworks/purr-kit/blob/main/docs/architecture.md),
-and the changes between releases are in
-[CHANGELOG.md](https://github.com/purrworks/purr-kit/blob/main/CHANGELOG.md).
+[docs/architecture.md](https://github.com/purrworks/purr-kit/blob/main/docs/architecture.md), which
+points at the subsystem documents: [docs/sandbox.md](https://github.com/purrworks/purr-kit/blob/main/docs/sandbox.md),
+[docs/tools.md](https://github.com/purrworks/purr-kit/blob/main/docs/tools.md),
+[docs/skills.md](https://github.com/purrworks/purr-kit/blob/main/docs/skills.md) and
+[docs/telemetry.md](https://github.com/purrworks/purr-kit/blob/main/docs/telemetry.md). The changes
+between releases are in [CHANGELOG.md](https://github.com/purrworks/purr-kit/blob/main/CHANGELOG.md).
 
 ## Status
 
