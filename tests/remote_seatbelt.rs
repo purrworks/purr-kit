@@ -106,8 +106,12 @@ async fn a_seatbelt_boundary_confines_a_session_reached_over_the_wire() {
             })
             .await
             .unwrap();
-        let exit = session.wait().await.unwrap();
-        assert_eq!(exit.code, Some(0), "a declared write was refused: {exit:?}");
+        let (exit, output) = session.collect().await.unwrap();
+        assert_eq!(
+            exit.code,
+            Some(0),
+            "a declared write was refused: {exit:?}, and the session said: {output:?}"
+        );
         assert!(inside.is_file(), "the write never reached the disk");
 
         let outside = Path::new("/private/tmp/purr-kit-remote-seatbelt-denied");
