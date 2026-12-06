@@ -9,12 +9,22 @@ cargo run --example serve --features sandbox-local,sandbox-serve
 On Linux with bubblewrap installed, `sandbox-bwrap,sandbox-serve` puts a real boundary behind it; the
 host's `open` refuses where bubblewrap cannot enforce one rather than quietly running unconfined.
 
-Then point a client at the socket with `RemoteTarget::uds`, as `tests/remote_host.rs` does:
+Then, in another terminal, drive it with the client example:
 
-```rust
-let remote = Remote::connect(RemoteTarget::uds("/tmp/purr-kit-serve/sandbox.sock"), Credential::None).await?;
-let manager = Sandbox::new(remote).open(&Confine::default()).await?;
+```sh
+cargo run --example serve-client --features sandbox-remote
 ```
+
+```text
+connected; the endpoint enforces filesystem bounds: false
+over-the-wire
+got: ping
+exit: SessionExit { code: Some(0), signal: None, reason: Exited }
+```
+
+The client is the library's own `Remote` host over `RemoteTarget::uds`: it opens a boundary, starts a
+session that reads one line, writes that line, and closes the boundary. Nothing it runs is a child of
+the client process, which is the point of the pair.
 
 ## What the example is for
 

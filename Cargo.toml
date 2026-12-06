@@ -217,6 +217,11 @@ name = "serve"
 path = "examples/serve/main.rs"
 required-features = ["sandbox-local", "sandbox-serve"]
 
+[[example]]
+name = "serve-client"
+path = "examples/serve/client.rs"
+required-features = ["sandbox-remote"]
+
 [[bench]]
 name = "mcp"
 harness = false
