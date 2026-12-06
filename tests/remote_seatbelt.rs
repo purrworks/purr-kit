@@ -25,7 +25,7 @@ use purr_kit::sandbox::host::remote::{Remote, RemoteTarget};
 use purr_kit::sandbox::host::seatbelt::Seatbelt;
 use purr_kit::sandbox::proto::Credential;
 use purr_kit::sandbox::serve::Endpoint;
-use purr_kit::sandbox::{Backend, Confine, Files, Sandbox, Session, SessionSpec};
+use purr_kit::sandbox::{Confine, Files, Sandbox, Session, SessionSpec};
 use tokio::net::TcpListener;
 
 /// The binaries this host is a front end for, on this machine.
