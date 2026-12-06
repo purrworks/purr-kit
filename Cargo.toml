@@ -210,6 +210,13 @@ name = "anthropic"
 path = "examples/anthropic/main.rs"
 required-features = ["anthropic"]
 
+# The accept loop the serve kit leaves to its caller, written out once: socket hygiene, an identity per
+# peer, and shutdown. Unix only, because the socket is the transport it demonstrates.
+[[example]]
+name = "serve"
+path = "examples/serve/main.rs"
+required-features = ["sandbox-local", "sandbox-serve"]
+
 [[bench]]
 name = "mcp"
 harness = false
@@ -268,7 +275,17 @@ required-features = ["sandbox-seatbelt", "sandbox-remote", "sandbox-serve"]
 # because an integration test is a separate crate: it sees this list and the public API, and a test
 # that hand-wrote `Pin<Box<dyn Future>>` would be testing the desugaring rather than the seam.
 async-trait = "0.1"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+# `rt-multi-thread` and `signal` are the example's: a listener accepts on a multi-thread runtime and
+# stops on SIGTERM, and neither is a feature a test needs.
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "time",
+] }
 # The server half of the TLS proof. A test that only builds a client proves nothing about a
 # handshake, so the endpoint is reached through a TLS acceptor this file builds and a certificate it
 # mints. `tokio-rustls` takes `ring` with defaults off because its default set links aws-lc-rs, a C
