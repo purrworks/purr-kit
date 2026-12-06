@@ -1,0 +1,3 @@
+A note from inside the workspace.
+
+The read_file tool may read this file because the application provided the workspace capability.

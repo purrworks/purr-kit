@@ -228,6 +228,12 @@ name = "skills"
 path = "examples/skills/main.rs"
 required-features = ["skill-directory"]
 
+# Two tools and a registry, all core: no feature, because a tool is a value rather than a binding.
+[[example]]
+name = "tools"
+path = "examples/tools/main.rs"
+required-features = []
+
 [[bench]]
 name = "mcp"
 harness = false
