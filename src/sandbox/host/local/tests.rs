@@ -36,6 +36,31 @@ fn shell(script: &str) -> Vec<String> {
     }
 }
 
+/// The absolute path of a program the caller's `PATH` names, or of where a system keeps it.
+///
+/// A test names a program, not a location: `/bin/sleep` is one layout's habit, and the same program
+/// sits elsewhere on a host that keeps a store or a profile. The `PATH` is searched first, because
+/// that is what a caller would use, and `/bin` and `/usr/bin` are the fallback for a process whose
+/// own `PATH` names nothing. The search happens here rather than in the child: the supervisor clears
+/// the environment, so a shell inside the boundary has no `PATH` to look in — which is also why a
+/// script below is written with this path rather than with a bare name.
+fn program(name: &str) -> String {
+    let on_path = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    });
+    let found = on_path.or_else(|| {
+        ["/bin", "/usr/bin"]
+            .iter()
+            .map(|dir| std::path::Path::new(dir).join(name))
+            .find(|candidate| candidate.is_file())
+    });
+    found
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_owned())
+}
+
 /// A spec whose argv is already built, for a test that names its program through [`shell`].
 fn spec_argv(id: &str, argv: Vec<String>) -> SessionSpec {
     SessionSpec {
@@ -57,7 +82,7 @@ fn spec(id: &str, argv: &[&str]) -> SessionSpec {
 /// `timeout` refuses to do.
 fn idle() -> Vec<String> {
     if cfg!(unix) {
-        vec!["/bin/sleep".to_owned(), "30".to_owned()]
+        vec![program("sleep"), "30".to_owned()]
     } else {
         vec![
             "ping".to_owned(),
@@ -74,7 +99,7 @@ fn idle() -> Vec<String> {
 /// they read.
 fn echo_stdin() -> Vec<String> {
     if cfg!(unix) {
-        vec!["/bin/cat".to_owned()]
+        vec![program("cat")]
     } else {
         // `more.com`, not `more`: Windows appends `.exe` to a bare name, and this one is a `.com`.
         vec!["more.com".to_owned()]
@@ -723,7 +748,10 @@ mod processes {
             ..Confine::default()
         };
         let manager = Sandbox::new(Local::new()).open(&confine).await.unwrap();
-        let session = manager.start(spec("env", &["/usr/bin/env"])).await.unwrap();
+        let session = manager
+            .start(spec_argv("env", vec![program("env")]))
+            .await
+            .unwrap();
         let (_, output) = session.collect().await.unwrap();
 
         let printed = String::from_utf8(text(&output.chunks, SessionStream::Stdout)).unwrap();
@@ -812,7 +840,10 @@ mod processes {
         // what `collect` did: it never returned. The tail is what stopping costs, and it is named.
         let manager = open().await;
         let session = manager
-            .start(spec("orphan", &["/bin/sh", "-c", "sleep 2 & exit 0"]))
+            .start(spec_argv(
+                "orphan",
+                shell(&format!("{} 2 & exit 0", program("sleep"))),
+            ))
             .await
             .unwrap();
 
@@ -846,7 +877,11 @@ mod processes {
         let session = manager
             .start(spec(
                 "cursor",
-                &["/bin/sh", "-c", "read x; sleep 2 & echo early"],
+                &[
+                    "/bin/sh",
+                    "-c",
+                    &format!("read x; {} 2 & echo early", program("sleep")),
+                ],
             ))
             .await
             .unwrap();
@@ -932,6 +967,7 @@ mod processes {
             .unwrap();
         // `echo` ends the line, so the payload is 120 bytes plus the newline the shell adds.
         let line = "0123456789".repeat(12);
+        let pause = program("sleep");
         let session: Arc<dyn Session> = Arc::from(
             manager
                 .start(spec(
@@ -940,7 +976,7 @@ mod processes {
                         "/bin/sh",
                         "-c",
                         &format!(
-                            "i=0; while [ $i -lt 100 ]; do echo {line}; sleep 0.005; i=$((i+1)); done"
+                            "i=0; while [ $i -lt 100 ]; do echo {line}; {pause} 0.005; i=$((i+1)); done"
                         ),
                     ],
                 ))
@@ -1066,7 +1102,10 @@ mod processes {
         // streams open. Reading until `eof` is what makes the whole output what this test judges.
         let manager = open().await;
         let session = manager
-            .start(spec("ordinary", &["/bin/echo", "hello"]))
+            .start(spec_argv(
+                "ordinary",
+                vec![program("echo"), "hello".to_owned()],
+            ))
             .await
             .unwrap();
         session.wait().await.unwrap();
@@ -1116,10 +1155,11 @@ mod processes {
         let _ = std::fs::remove_file(&tally);
         // The writer is silent until the reader has named the tail: while it writes, the log always
         // has a page to hand over and the tail branch is never reached.
+        let sleep = program("sleep");
+        let shown = tally.display();
         let script = format!(
-            "(sleep 1; i=0; while [ $i -lt 200 ]; do echo spam; echo $i >> {}; i=$((i+1)); sleep 0.02; \
-             done) & sleep 0.1; exit 0",
-            tally.display()
+            "({sleep} 1; i=0; while [ $i -lt 200 ]; do echo spam; echo $i >> {shown}; i=$((i+1)); \
+             {sleep} 0.02; done) & {sleep} 0.1; exit 0"
         );
 
         let manager = open().await;
@@ -1170,7 +1210,11 @@ mod processes {
         let session = manager
             .start(spec(
                 "late",
-                &["/bin/sh", "-c", "(sleep 1; echo late) & echo early"],
+                &[
+                    "/bin/sh",
+                    "-c",
+                    &format!("({} 1; echo late) & echo early", program("sleep")),
+                ],
             ))
             .await
             .unwrap();
