@@ -8,8 +8,12 @@
 //! `mod` line — the same arrangement `inference/driver` uses, so a reader who opens this file sees the
 //! gate beside the host it belongs to rather than a level above it.
 //!
-//! Three hosts ship: `local`, behind `sandbox-local`; `bwrap`, behind `sandbox-bwrap`; and
-//! `seatbelt`, behind `sandbox-seatbelt`. `local` starts a real process and confines nothing. It is
+//! Four hosts ship: `local`, behind `sandbox-local`; `bwrap`, behind `sandbox-bwrap`; `seatbelt`,
+//! behind `sandbox-seatbelt`; and `remote`, behind `sandbox-remote`. The first three bind this
+//! machine; `remote` binds one across a connection and confines nothing itself — the endpoint it
+//! reaches owns the boundary, and it reports what it can keep in the capabilities it answers.
+//!
+//! `local` starts a real process and confines nothing. It is
 //! not a sandbox and does not pretend to be one — every boundary it cannot keep is reported as
 //! `false`, so `Sandbox::open` refuses a confinement rather than running without it. `bwrap`
 //! delegates the boundary to bubblewrap: read and write
@@ -35,6 +39,10 @@
 pub mod bwrap;
 #[cfg(feature = "sandbox-local")]
 pub mod local;
+// A host bound to no platform: it is the client half of the protocol, so the feature is the whole
+// gate and the operating system does not enter into it.
+#[cfg(feature = "sandbox-remote")]
+pub mod remote;
 // A host bound to one operating system is compiled only there: a build elsewhere carries no host
 // rather than one that would refuse every session.
 #[cfg(all(feature = "sandbox-seatbelt", target_os = "macos"))]

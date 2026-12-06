@@ -50,6 +50,19 @@ sandbox-bwrap = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio
 # `sandbox-bwrap` because the two bind different operating systems, and a build asks for the host its
 # target has rather than carrying a host that refuses every session.
 sandbox-seatbelt = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
+# The client half of a remote boundary. It speaks HTTP to an endpoint someone else runs, so it brings
+# a client, the base64 a page's bytes travel as, the crypto provider `reqwest` was asked not to choose,
+# and a clock for the wait between state polls.
+sandbox-remote = ["dep:base64", "dep:reqwest", "dep:rustls", "dep:tokio"]
+# The server half: one connection at a time over whatever stream the caller accepted, which is hyper's
+# HTTP/1.1, and the same base64 for the pages it answers with.
+sandbox-serve = [
+    "dep:base64",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tokio",
+]
 skill-directory = ["dep:yaml_serde"]
 openai = [
     "dep:base64",
@@ -208,6 +221,11 @@ harness = false
 required-features = ["openai"]
 
 [[bench]]
+name = "remote"
+harness = false
+required-features = ["sandbox-local", "sandbox-remote", "sandbox-serve"]
+
+[[bench]]
 name = "log"
 harness = false
 required-features = ["sandbox-local"]
@@ -224,6 +242,14 @@ required-features = ["tracing"]
 [[test]]
 name = "bwrap_host"
 required-features = ["sandbox-bwrap"]
+
+[[test]]
+name = "remote_bwrap"
+required-features = ["sandbox-bwrap", "sandbox-remote", "sandbox-serve"]
+
+[[test]]
+name = "remote_host"
+required-features = ["sandbox-local", "sandbox-remote", "sandbox-serve"]
 
 [[test]]
 name = "seatbelt_host"
