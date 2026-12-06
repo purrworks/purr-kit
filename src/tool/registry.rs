@@ -60,6 +60,10 @@ pub struct ToolMeta {
 #[async_trait]
 pub trait Tool: Send + Sync {
     /// What the model is told it accepts.
+    ///
+    /// The name is the registry's key: it is what a caller asks for by name, so it must not change
+    /// while the tool is registered. `Described` replaces a tool's description and deliberately
+    /// cannot replace its name for the same reason.
     fn definition(&self) -> ToolDefinition;
 
     /// The capabilities it will read, by slot. Declaring nothing is what makes a tool testable with
@@ -110,7 +114,7 @@ pub struct Registry {
     /// registered, with no listing to await and no name to invent for it, and it is the first
     /// contributor — so a source added later replaces a tool of the same name, which is the rule for
     /// every other pair of contributors too.
-    local: Vec<Arc<dyn Tool>>,
+    local: Local,
     /// The sources asked on refresh, in the order they were added.
     sources: Vec<Arc<dyn Source>>,
     /// What is serving, and what each source last said.
@@ -122,7 +126,7 @@ impl Registry {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            local: Vec::new(),
+            local: Local::default(),
             sources: Vec::new(),
             snapshot: Arc::new(RwLock::new(Arc::new(Snapshot::default()))),
         }
@@ -144,10 +148,7 @@ impl Registry {
     /// Published immediately, unlike a source's tools: this tool is a value the caller holds, so there
     /// is nothing to ask and nothing to wait for.
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> &mut Self {
-        let name = tool.definition().name;
-        self.local
-            .retain(|registered| registered.definition().name != name);
-        self.local.push(tool);
+        self.local.insert(tool);
         self
     }
 
@@ -167,7 +168,9 @@ impl Registry {
     /// Nothing is listed here. A connection, a handshake and a first listing are slow, fallible, and
     /// belong to a caller that is ready for them — which is the same reason `refresh` is the only
     /// asynchronous operation on this type. Until it is called, the source's status is
-    /// [`Listing::Never`], which is not the same fact as a source that listed nothing.
+    /// [`Listing::Never`], which is not the same fact as a source that listed nothing, and it has no
+    /// entry in the snapshot's name index: adding a source changes what the next refresh will ask, not
+    /// what this one serves.
     pub fn add_source(&mut self, source: Arc<dyn Source>) -> &mut Self {
         self.sources.push(source);
         self
@@ -239,7 +242,7 @@ impl Registry {
             });
         }
 
-        let next = Snapshot { entries };
+        let next = Snapshot::new(entries);
         let refresh = difference(&self.local, &previous, &next);
         // Swapped in whole, so a reader either sees the snapshot it was reading or the new one and never
         // a half-built catalogue.
@@ -338,7 +341,9 @@ impl Registry {
     /// what keeps the declarations from being write-only.
     #[must_use]
     pub fn meta(&self, name: &str) -> Option<ToolMeta> {
-        self.resolve(name).map(|tool| tool.meta())
+        // A string no `ToolName` can hold is a name no tool can be registered under.
+        let name = ToolName::new(name).ok()?;
+        self.resolve(&name).map(|tool| tool.meta())
     }
 
     /// Run one call by name.
@@ -359,7 +364,7 @@ impl Registry {
         // Resolved and taken out of the snapshot before the await: an `Arc` is a value, so the lock is
         // released here and a refresh that lands while the tool runs replaces the snapshot rather than
         // waiting for the call.
-        let tool = self.resolve(name.as_str()).ok_or_else(|| {
+        let tool = self.resolve(name).ok_or_else(|| {
             Error::new(ErrorKind::NotFound, format!("no tool named {name}")).at("tool")
         })?;
 
@@ -390,16 +395,22 @@ impl Registry {
 
     /// The tool a name refers to, when something serves it.
     ///
+    /// Two lookups in the order [`serving`] states the precedence: the snapshot's index of what the
+    /// sources serve first, then the process's own index. A source therefore beats a tool registered
+    /// before or after the refresh that listed it, and a later source is already the name's only
+    /// claimant in the snapshot's index.
+    ///
     /// Private, and owned rather than borrowed: a reference cannot outlive the lock, and an `Arc` handed
     /// to a caller would be a way to run a tool while skipping the declared-needs check and the
     /// narrowing that [`call`](Registry::call) exists to perform. `call`, `meta` and `definitions`
     /// answer every question a caller had for a tool.
-    fn resolve(&self, name: &str) -> Option<Arc<dyn Tool>> {
+    fn resolve(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
         let snapshot = self.snapshot();
-        serving(&self.local, &snapshot)
-            .into_iter()
-            .find(|(registered, _)| registered.as_str() == name)
-            .map(|(_, (_, tool))| tool)
+        snapshot
+            .served
+            .get(name)
+            .map(|(_, tool)| Arc::clone(tool))
+            .or_else(|| self.local.by_name.get(name).cloned())
     }
 
     /// The snapshot that is serving.
@@ -470,7 +481,8 @@ impl std::fmt::Debug for Registry {
     }
 }
 
-/// What is serving at one moment: what each source said, by the index it was added at.
+/// What is serving at one moment: what each source said, by the index it was added at, and the name
+/// index over what those listings serve.
 #[derive(Clone, Default)]
 struct Snapshot {
     /// One entry per source that has been asked, in the order the sources are consulted.
@@ -478,6 +490,53 @@ struct Snapshot {
     /// An entry is pushed when a refresh reaches a source, and a source added after the last refresh has
     /// none — which is why an absent entry reads as [`Listing::Never`] rather than as an empty listing.
     entries: Vec<Entry>,
+    /// What the sources serve, one tool per name, merged in the order they are consulted.
+    ///
+    /// Built by [`Snapshot::new`], which [`Registry::refresh`] calls: a successful refresh builds it
+    /// from the new listings, and a failed one builds it from the previous listings that kept serving.
+    /// The process's own tools are not here — [`Local::by_name`] indexes those — so a source entry wins
+    /// a name without overwriting a registered tool that is still there.
+    served: BTreeMap<ToolName, (Owner, Arc<dyn Tool>)>,
+}
+
+impl Snapshot {
+    /// The snapshot for a refresh, and the index over what its sources serve.
+    ///
+    /// The sources are inserted in the order they were asked, and each listing in the order the source
+    /// gave, so a later contributor replaces an earlier one under the same name — the same order
+    /// [`serving`] applies to the whole catalogue.
+    fn new(entries: Vec<Entry>) -> Self {
+        let mut served: BTreeMap<ToolName, (Owner, Arc<dyn Tool>)> = BTreeMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            for tool in &entry.listed {
+                served.insert(
+                    tool.definition().name.clone(),
+                    (Owner::Source(index), Arc::clone(tool)),
+                );
+            }
+        }
+        Self { entries, served }
+    }
+}
+
+/// The tools this process registered, indexed by the name each answers to.
+///
+/// One map rather than a vector beside it: a vector would need a second rule to stay in step with
+/// this one, and a name is already what a tool is registered under, so the map is the whole fact.
+/// Insertion is the only writer, and replacing a name replaces the tool with it — a stale entry here
+/// would run the tool a later `register` replaced. The order a `BTreeMap` iterates in is name order,
+/// which is also the order `definitions()` answers in.
+#[derive(Clone, Default)]
+struct Local {
+    /// The values [`Registry::register`] and [`Registry::extend`] were handed, by name.
+    by_name: BTreeMap<ToolName, Arc<dyn Tool>>,
+}
+
+impl Local {
+    /// Add a tool, replacing one registered under the same name.
+    fn insert(&mut self, tool: Arc<dyn Tool>) {
+        self.by_name.insert(tool.definition().name, tool);
+    }
 }
 
 /// One source's last answer.
@@ -504,22 +563,17 @@ enum Owner {
 ///
 /// Keyed by name, so two identical configurations produce the same list in the same order, and later
 /// contributors replace earlier ones: two tools answering to one name would make dispatch depend on
-/// order, so the order is stated here rather than left to whichever was read first.
-fn serving(
-    local: &[Arc<dyn Tool>],
-    snapshot: &Snapshot,
-) -> BTreeMap<ToolName, (Owner, Arc<dyn Tool>)> {
+/// order, so the order is stated here rather than left to whichever was read first. The process's tools
+/// are inserted first and the snapshot's index after, which is what makes a source beat a registered
+/// tool; the snapshot's index already holds one entry per name, so the last source that listed a name is
+/// the one it carries.
+fn serving(local: &Local, snapshot: &Snapshot) -> BTreeMap<ToolName, (Owner, Arc<dyn Tool>)> {
     let mut served: BTreeMap<ToolName, (Owner, Arc<dyn Tool>)> = BTreeMap::new();
-    for tool in local {
-        served.insert(tool.definition().name, (Owner::Process, Arc::clone(tool)));
+    for (name, tool) in &local.by_name {
+        served.insert(name.clone(), (Owner::Process, Arc::clone(tool)));
     }
-    for (index, entry) in snapshot.entries.iter().enumerate() {
-        for tool in &entry.listed {
-            served.insert(
-                tool.definition().name,
-                (Owner::Source(index), Arc::clone(tool)),
-            );
-        }
+    for (name, (owner, tool)) in &snapshot.served {
+        served.insert(name.clone(), (*owner, Arc::clone(tool)));
     }
     served
 }
@@ -573,7 +627,7 @@ fn declared_nothing(tools: &[Arc<dyn Tool>]) -> Result<()> {
 /// answers to it, and the snapshot serves one tool under that name before and after. A caller that
 /// rebuilds its prompt over the report pays a rebuild and learns nothing false; one that watched for a
 /// name disappearing sees a name that is still callable, which is the safe direction to be wrong in.
-fn difference(local: &[Arc<dyn Tool>], previous: &Snapshot, next: &Snapshot) -> Refresh {
+fn difference(local: &Local, previous: &Snapshot, next: &Snapshot) -> Refresh {
     let before = serving(local, previous);
     let after = serving(local, next);
 
