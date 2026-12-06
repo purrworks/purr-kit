@@ -234,6 +234,13 @@ name = "tools"
 path = "examples/tools/main.rs"
 required-features = []
 
+# An MCP server is a child process this crate does not ship: the example names a public one and says
+# what to install, so a machine without it reads a refusal rather than a panic.
+[[example]]
+name = "mcp"
+path = "examples/mcp/main.rs"
+required-features = ["mcp"]
+
 [[bench]]
 name = "mcp"
 harness = false
