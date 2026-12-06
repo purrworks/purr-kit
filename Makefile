@@ -98,10 +98,17 @@ test:
 # busy runner would be a gate nobody trusted. Run it when a change touches the catalogue.
 bench:
 	cargo bench --bench tool
+	cargo bench --bench registry
 	cargo bench --features skill-directory --bench skill
 	cargo bench --features sandbox-local --bench log
 	cargo bench --no-default-features --features sandbox-local,sandbox-remote,sandbox-serve --bench remote
+	cargo bench --no-default-features --features sandbox-remote --bench proto
 	cargo bench --features mcp --bench mcp
+	# Each host is compiled for one platform, so each gets its own row: a build without the feature
+	# prints which one it needed rather than measuring nothing silently.
+	cargo bench --features sandbox-local --bench hosts -- --host=local
+	cargo bench --features sandbox-bwrap --bench hosts -- --host=bwrap
+	cargo bench --features sandbox-seatbelt --bench hosts -- --host=seatbelt
 
 doc:
 	cargo doc --no-deps --no-default-features

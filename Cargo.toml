@@ -274,6 +274,19 @@ name = "anthropic"
 harness = false
 required-features = ["anthropic"]
 
+[[bench]]
+name = "hosts"
+harness = false
+
+[[bench]]
+name = "registry"
+harness = false
+
+[[bench]]
+name = "proto"
+harness = false
+required-features = ["sandbox-remote"]
+
 [[test]]
 name = "telemetry"
 required-features = ["tracing"]
@@ -301,6 +314,10 @@ required-features = ["sandbox-seatbelt"]
 [[test]]
 name = "remote_seatbelt"
 required-features = ["sandbox-seatbelt", "sandbox-remote", "sandbox-serve"]
+
+[[test]]
+name = "remote_ownership"
+required-features = ["sandbox-local", "sandbox-remote", "sandbox-serve"]
 
 [dev-dependencies]
 # The trait this crate's async seams are written with. Already a core dependency, repeated here
