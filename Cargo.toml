@@ -274,6 +274,19 @@ name = "anthropic"
 harness = false
 required-features = ["anthropic"]
 
+[[bench]]
+name = "hosts"
+harness = false
+
+[[bench]]
+name = "registry"
+harness = false
+
+[[bench]]
+name = "proto"
+harness = false
+required-features = ["sandbox-remote"]
+
 [[test]]
 name = "telemetry"
 required-features = ["tracing"]
