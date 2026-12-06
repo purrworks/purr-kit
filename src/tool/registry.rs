@@ -60,6 +60,10 @@ pub struct ToolMeta {
 #[async_trait]
 pub trait Tool: Send + Sync {
     /// What the model is told it accepts.
+    ///
+    /// The name is the registry's key: it is what a caller asks for by name, so it must not change
+    /// while the tool is registered. `Described` replaces a tool's description and deliberately
+    /// cannot replace its name for the same reason.
     fn definition(&self) -> ToolDefinition;
 
     /// The capabilities it will read, by slot. Declaring nothing is what makes a tool testable with
@@ -515,27 +519,23 @@ impl Snapshot {
     }
 }
 
-/// The tools this process registered, and the name index a call resolves them through.
+/// The tools this process registered, indexed by the name each answers to.
+///
+/// One map rather than a vector beside it: a vector would need a second rule to stay in step with
+/// this one, and a name is already what a tool is registered under, so the map is the whole fact.
+/// Insertion is the only writer, and replacing a name replaces the tool with it — a stale entry here
+/// would run the tool a later `register` replaced. The order a `BTreeMap` iterates in is name order,
+/// which is also the order `definitions()` answers in.
 #[derive(Clone, Default)]
 struct Local {
-    /// The values [`Registry::register`] and [`Registry::extend`] were handed, in registration order.
-    tools: Vec<Arc<dyn Tool>>,
-    /// The same tools by name, so a call does not have to ask every one for its definition.
-    ///
-    /// Kept in step by [`Local::insert`], the only writer: the process's tools change when one is
-    /// registered, and nowhere else. A stale entry here would run the tool a later `register` replaced.
+    /// The values [`Registry::register`] and [`Registry::extend`] were handed, by name.
     by_name: BTreeMap<ToolName, Arc<dyn Tool>>,
 }
 
 impl Local {
     /// Add a tool, replacing one registered under the same name.
     fn insert(&mut self, tool: Arc<dyn Tool>) {
-        let name = tool.definition().name;
-        if let Some(replaced) = self.by_name.insert(name, Arc::clone(&tool)) {
-            self.tools
-                .retain(|registered| !Arc::ptr_eq(registered, &replaced));
-        }
-        self.tools.push(tool);
+        self.by_name.insert(tool.definition().name, tool);
     }
 }
 
@@ -569,8 +569,8 @@ enum Owner {
 /// the one it carries.
 fn serving(local: &Local, snapshot: &Snapshot) -> BTreeMap<ToolName, (Owner, Arc<dyn Tool>)> {
     let mut served: BTreeMap<ToolName, (Owner, Arc<dyn Tool>)> = BTreeMap::new();
-    for tool in &local.tools {
-        served.insert(tool.definition().name, (Owner::Process, Arc::clone(tool)));
+    for (name, tool) in &local.by_name {
+        served.insert(name.clone(), (Owner::Process, Arc::clone(tool)));
     }
     for (name, (owner, tool)) in &snapshot.served {
         served.insert(name.clone(), (*owner, Arc::clone(tool)));

@@ -463,6 +463,55 @@ async fn a_tool_registered_after_a_refresh_is_the_one_a_call_runs() {
 }
 
 #[tokio::test]
+async fn a_clones_local_tools_are_callable_independently_of_the_original() {
+    // A clone copies the local index as well as the snapshot: a test that only called a source-served
+    // tool would exercise the snapshot half and leave this one to rot. Registering on the clone then
+    // leaves the original alone, which is the other half of being a value.
+    let mut registry = Registry::new();
+    registry.register(says("local", "from this process"));
+    let mut clone = registry.clone();
+    let set = CapSet::new();
+    let answer = clone
+        .call(&tool_name("local"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(answer.as_text(), "from this process");
+
+    clone.register(says("local", "registered on the clone"));
+    let answer = clone
+        .call(&tool_name("local"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(answer.as_text(), "registered on the clone");
+    let answer = registry
+        .call(&tool_name("local"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(answer.as_text(), "from this process");
+}
+
+#[tokio::test]
+async fn a_local_tool_takes_a_name_back_when_the_source_stops_serving_it() {
+    // The local index does not disappear when a source takes a name; it only loses precedence. When
+    // the source drops the name, the registered tool is the one a call must reach again.
+    let source = Arc::new(Controlled::new("remote"));
+    source.serves([says("shared", "from the source")]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+    registry.register(says("shared", "from this process"));
+
+    source.serves([]);
+    registry.refresh().await;
+    let set = CapSet::new();
+    let answer = registry
+        .call(&tool_name("shared"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(answer.as_text(), "from this process");
+}
+
+#[tokio::test]
 async fn a_name_that_is_not_a_tool_name_is_absent_rather_than_matched() {
     // `ToolName` is a validated type, and `meta` is the one method that takes a `&str`: a string that
     // cannot be a name must not resolve by another spelling.
