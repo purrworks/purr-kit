@@ -65,8 +65,11 @@ caller has to act on is named with the shape it changed.
   boundary's owner, and every route that names a boundary or a session answers `403` to another
   identity before its own rules run — `401` is the gateway's answer, and hiding existence would be a
   second policy. `Endpoint::serve` is `serve_as` with `Identity::Anonymous`, so a one-tenant
-  deployment is unchanged. `Credential` keeps its shape and now says who it is for: a client on the
-  same machine, by Unix socket peer credentials or a loopback token.
+  deployment is unchanged. A start that outlives its boundary is refused rather than registered under
+  the boundary that replaced it: the close removes its entry before awaiting, so an id can change hands
+  while a process is being started, and the comparison is with the manager that was authorized, not
+  with the id. `Credential` keeps its shape and now says who it is for: a client on the same machine,
+  by Unix socket peer credentials or a loopback token.
 
 - A TLS proof for the remote pair, in `tests/remote_tls.rs`: a self-signed certificate minted in the
   test, an acceptor built from it on `127.0.0.1:0`, and a `Remote` that runs capabilities, a

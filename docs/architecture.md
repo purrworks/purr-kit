@@ -623,7 +623,10 @@ because a caller who assumed it is the one it would surprise:
   opened it, a session belongs to its boundary's owner, and every route that names either answers
   `403` to another identity before the route's own rules run. `SessionManager::list` still answers
   with an empty list because the protocol has no route that lists sessions — the seam's own word for
-  "no reliable source" rather than a claim that none is running.
+  "no reliable source" rather than a claim that none is running. A start that outlives its boundary is
+  refused and the process closed, rather than registered under the boundary that replaced it: a close
+  removes its entry before awaiting, so an id can change hands while a process is being started, and
+  what is compared is the manager that was authorized, not the id.
 - **The wire is not a security boundary by itself.** The endpoint compares a bearer token when it is
   given one, and plain HTTP is refused off loopback because a token and a boundary request must not
   cross a network in the clear; TLS, if it is wanted, is the caller's, by handing `Endpoint::serve_as`
