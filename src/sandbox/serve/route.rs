@@ -335,20 +335,44 @@ async fn start_session<B: Backend + 'static>(
     };
     let pid = session.pid();
     let exit = Arc::new(StdMutex::new(None));
+
+    // The boundary may have been closed and reopened while the process was being started: a close
+    // removes its entry before awaiting `close`, so the id can already belong to somebody else. The
+    // comparison is with the manager that was authorized, not with the owner — the same identity
+    // reopening a boundary is a new boundary, and a process started under the old one must not join
+    // it. Registering under a replaced id would hand the new owner the old owner's process, because
+    // a session's owner is read through the boundary it lives in.
+    //
+    // Both maps are held, in the order `boundaries` then `sessions` that every route takes them, so
+    // neither a close nor a competing start can slip between the comparison and the registration.
+    let boundaries = state.boundaries.lock().await;
     let mut sessions = state.sessions.lock().await;
     // An id whose session has ended is free again, as it is in process: a host prunes an ended session
     // before it starts the next one, so a caller that retries under the same id must not be refused
     // here for a session that is already over.
-    if sessions.get(&id).is_some_and(|open| open.exit().is_none()) {
+    let replaced = !boundaries
+        .get(&boundary)
+        .is_some_and(|open| Arc::ptr_eq(&open.manager, &manager));
+    let taken = sessions.get(&id).is_some_and(|open| open.exit().is_none());
+    if replaced || taken {
         drop(sessions);
+        drop(boundaries);
         let _ = session.close().await;
-        return failure(
-            &Error::new(
+        return failure(&if replaced {
+            Error::new(
+                ErrorKind::Conflict,
+                format!(
+                    "boundary {boundary:?} was closed while its session was being started, so the session was closed rather than attached to the boundary that replaced it"
+                ),
+            )
+            .at("boundary")
+        } else {
+            Error::new(
                 ErrorKind::Conflict,
                 format!("session {id:?} is already open"),
             )
-            .at("id"),
-        );
+            .at("id")
+        });
     }
     sessions.insert(
         id.clone(),
@@ -360,6 +384,7 @@ async fn start_session<B: Backend + 'static>(
         },
     );
     drop(sessions);
+    drop(boundaries);
     watch_exit(session, exit);
     json(StatusCode::OK, &SessionAnswer { id, pid })
 }
