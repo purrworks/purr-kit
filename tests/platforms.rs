@@ -22,7 +22,7 @@ use purr_kit::error::ErrorKind;
 use purr_kit::sandbox::host::local::Local;
 use purr_kit::sandbox::host::remote::{Remote, RemoteTarget};
 use purr_kit::sandbox::proto::{Credential, PROTOCOL_HEADER, PROTOCOL_VERSION};
-use purr_kit::sandbox::{Backend, BackendCapabilities, Confine, ExitReason, Sandbox, SessionSpec};
+use purr_kit::sandbox::{Backend, Confine, ExitReason, Sandbox, SessionSpec};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -38,7 +38,7 @@ async fn answer_capabilities(listener: TcpListener) {
         }
     }
     let body = format!(
-        r#"{{"protocol":{PROTOCOL_VERSION},"host":"platforms-fixture","enforcement":{{}},"features":{{}}}}"#
+        r#"{{"protocol":{PROTOCOL_VERSION},"host":"platforms-fixture","enforcement":{{}},"features":{{"signal":true}}}}"#
     );
     let answer = format!(
         "HTTP/1.1 200 OK\r\n{PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -92,7 +92,10 @@ async fn a_plain_http_target_on_loopback_is_accepted_and_answered() {
     .unwrap();
     endpoint.await.unwrap();
 
-    assert_eq!(remote.capabilities(), BackendCapabilities::default());
+    assert!(
+        remote.capabilities().features.signal,
+        "the report's non-default field reached the client instead of being replaced by a default"
+    );
 }
 
 #[tokio::test]

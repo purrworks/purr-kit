@@ -103,10 +103,11 @@ fn the_first_root_keeps_a_name_the_second_also_offers() {
         "the first root keeps the name"
     );
 
-    // `find` is an exact match: a name the model returns must not resolve to a longer one.
+    // `find` is an exact match: an offered name being a prefix of the requested name does not make
+    // the longer name offered.
     assert!(
         find(&catalogue, &SkillName::new("review-deep").unwrap()).is_none(),
-        "a prefix of an offered name is not an offered name"
+        "a longer name is not offered just because an offered name is its prefix"
     );
     assert!(
         find(&catalogue, &SkillName::new("releas").unwrap()).is_none(),
@@ -120,7 +121,7 @@ fn the_first_root_keeps_a_name_the_second_also_offers() {
     assert_eq!(
         names(&page),
         ["deploy"],
-        "the shadowed copy does not count twice towards the offset"
+        "each root was asked for offset + limit, so the merged page still has its third entry"
     );
     let first_page = sources.search(Query::all().limit(2)).unwrap();
     assert_eq!(names(&first_page), ["release", "review"]);
