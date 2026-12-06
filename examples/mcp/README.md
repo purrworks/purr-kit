@@ -12,8 +12,11 @@ No server binary ships with this crate. The example runs exactly this command:
 npx -y @modelcontextprotocol/server-filesystem /tmp
 ```
 
-It needs Node.js and `npx` on `PATH`. The package is a reference filesystem server, it costs
-nothing, and `/tmp` is the root it is allowed to touch. A machine without `npx` gets a refusal that
+It needs Node.js and `npx` on `PATH` (on Windows the network search takes the `npx.cmd` that ships
+beside it). The package is a reference filesystem server, it costs nothing, and the root it may touch
+is `/tmp` on Unix and the working directory elsewhere. The package is **not** pinned: `npx -y` fetches
+whatever the registry serves at that moment, so the version and the tool count in the output below are
+one run's, not a promise. A machine without `npx` gets a refusal that
 names the command and says what to install, not a panic:
 
 ```text

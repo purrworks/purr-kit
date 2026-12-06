@@ -12,13 +12,22 @@ use purr_kit::tool::{CapSet, Listing, Mcp, Registry, Source};
 /// The server this example starts.
 ///
 /// `@modelcontextprotocol/server-filesystem` is a reference server that exposes a directory tree as
-/// tools. The last argument is the root it is allowed to touch, and `/tmp` is one every Unix has.
-const COMMAND: [&str; 4] = [
-    "npx",
-    "-y",
-    "@modelcontextprotocol/server-filesystem",
-    "/tmp",
-];
+/// tools. The last argument is the root it is allowed to touch.
+///
+/// `npx` is a shell script on Unix and `npx.cmd` on Windows, and `CreateProcessW` appends only
+/// `.exe`, so the name has to change with the platform or a machine with Node installed still reads
+/// "could not be started". The package is not pinned: the run uses whatever the registry serves,
+/// which is worth knowing before running somebody else's example.
+#[cfg(windows)]
+const NPX: &str = "npx.cmd";
+#[cfg(not(windows))]
+const NPX: &str = "npx";
+
+/// The root the server may touch, one every Unix has.
+#[cfg(unix)]
+const ROOT: &str = "/tmp";
+#[cfg(not(unix))]
+const ROOT: &str = ".";
 
 /// Tools that answer without changing anything, in the order this example prefers them.
 const HARMLESS: [(&str, &str); 2] = [
@@ -27,8 +36,8 @@ const HARMLESS: [(&str, &str); 2] = [
 ];
 
 fn command() -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(COMMAND[0]);
-    command.args(&COMMAND[1..]);
+    let mut command = tokio::process::Command::new(NPX);
+    command.args(["-y", "@modelcontextprotocol/server-filesystem", ROOT]);
     command
 }
 
@@ -56,10 +65,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !refresh.failed.is_empty() {
         eprintln!();
         eprintln!(
-            "This example starts a server with `{}`. It needs Node.js and `npx` on PATH, and it downloads nothing that costs money.",
-            COMMAND.join(" ")
+            "This example starts a server with `{NPX} -y @modelcontextprotocol/server-filesystem {ROOT}`. It needs Node.js and `npx` on PATH, and it downloads nothing that costs money."
         );
-        eprintln!("Install Node.js, or change COMMAND at the top of the example.");
+        eprintln!("Install Node.js, or change NPX and ROOT at the top of the example.");
         return Ok(());
     }
 

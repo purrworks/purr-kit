@@ -22,8 +22,8 @@ application built and names every tool it cannot serve. The example prints it on
 does not run with an empty binding, it is refused by name before it starts.
 
 **A tool refuses its own inputs.** The path check is the tool's, made against the root the
-capability gave it. It rejects an absolute path and any component that is not a plain name, so
-`../Cargo.toml` is refused before anything is opened. This is the example's check, not a sandbox: a
+capability gave it. It rejects an absolute path and any `..` component, so `../Cargo.toml` is
+refused before anything is opened and `./notes.txt` is accepted. This is the example's check, not a sandbox: a
 real deployment that must keep a path in a directory either resolves symlinks first or runs the read
 inside a boundary that enforces it.
 

@@ -21,16 +21,27 @@ mod unix {
 
     /// The same session, plus a write that the read-only boundary must refuse.
     ///
-    /// The probe names `/tmp`, which is inside the read list and outside every write root, so a
-    /// boundary that says "read everything, write nothing" is what the OS has to enforce here.
-    const CONFINED_SCRIPT: &str = "echo over-the-wire; read line; echo \"got: $line\"; echo nope > /tmp/purr-write-probe 2>&1 || echo write-refused";
+    /// The probe lands in the temp directory, which is in the read list and outside every write root,
+    /// so a boundary that says "read this, write nothing" is what the OS has to enforce here.
+    fn confined_script() -> String {
+        let probe = std::env::temp_dir().join("purr-write-probe");
+        format!(
+            "echo over-the-wire; read line; echo \"got: $line\"; echo nope > {} 2>&1 || echo write-refused",
+            probe.display()
+        )
+    }
 
     /// The boundary `--confined` asks for.
     ///
     /// The read list is explicit because a narrowed bwrap boundary refuses to add runtime paths
     /// behind the caller's back: the paths a shell needs are named here, and one absent from this
-    /// machine is not named. The empty write list and `read_only` are the same fact — nothing is
-    /// writable — and `DenyAll` is a network namespace with no route out.
+    /// machine is not named. The empty write list and `read_only` are the same fact — none of these
+    /// roots is writable, and the probe below lands in one of them — and `DenyAll` is a network
+    /// namespace with no route out.
+    ///
+    /// The six paths are the host's base list (`sandbox::host::bwrap::profile`'s `DEFAULT_BASE`);
+    /// they are copied rather than imported because naming it needs the `sandbox-bwrap` feature. A
+    /// runtime path that list gains and this one does not is refused by the host, not ignored.
     fn read_only_boundary() -> Confine {
         let mut read: Vec<String> = ["/usr", "/bin", "/lib", "/lib64", "/etc", "/nix/store"]
             .into_iter()
@@ -52,8 +63,11 @@ mod unix {
         }
     }
 
-    pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-        let mut socket = "/tmp/purr-kit-serve/sandbox.sock".to_owned();
+    pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
+        let mut socket = std::env::temp_dir()
+            .join("purr-kit-serve/sandbox.sock")
+            .to_string_lossy()
+            .into_owned();
         let mut confined = false;
         for argument in std::env::args().skip(1) {
             if argument == "--confined" {
@@ -85,7 +99,9 @@ mod unix {
             match sandbox.open(&confine).await {
                 Ok(manager) => manager,
                 Err(error) => {
-                    eprintln!("the endpoint refused the boundary: {error}");
+                    // Refused here, from the enforcement the endpoint declared when it answered the
+                    // first request: the boundary is never sent, which is why this says so.
+                    eprintln!("the boundary was refused before it was sent: {error}");
                     return Ok(());
                 }
             }
@@ -97,14 +113,14 @@ mod unix {
         // the shell is named by a path the read list covers.
         let shell = if confined { "/bin/sh" } else { "sh" };
         let script = if confined {
-            CONFINED_SCRIPT
+            confined_script()
         } else {
-            DEFAULT_SCRIPT
+            DEFAULT_SCRIPT.to_owned()
         };
         let session = manager
             .start(SessionSpec {
                 id: "hello".to_owned(),
-                argv: vec![shell.to_owned(), "-c".to_owned(), script.to_owned()],
+                argv: vec![shell.to_owned(), "-c".to_owned(), script],
                 stdin: true,
                 ..SessionSpec::default()
             })

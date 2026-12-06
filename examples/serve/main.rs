@@ -22,7 +22,7 @@ mod unix {
     use purr_kit::sandbox::{Backend, Sandbox};
     use tokio::net::{UnixListener, UnixStream};
 
-    pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let socket = directory().join("sandbox.sock");
         let listener = bind(&socket)?;
 
@@ -34,7 +34,8 @@ mod unix {
         #[cfg(not(all(feature = "sandbox-bwrap", target_os = "linux")))]
         let sandbox = Sandbox::new(Local::new());
         // The capabilities are the host's own, so an operator sees what a client will be told before
-        // any boundary is opened.
+        // any boundary is opened. `filesystem_bounds` is what the mechanism can enforce, not a probe of
+        // this machine: bubblewrap is checked when the first boundary is opened.
         println!(
             "serving on {} (filesystem bounds: {})",
             socket.display(),
@@ -56,14 +57,17 @@ mod unix {
                     });
                 }
                 _ = signals.recv() => {
-                    println!("SIGTERM: no more connections, closing every boundary");
+                    println!("SIGTERM: no more connections; sessions already started keep running");
                     break;
                 }
             }
         }
-        // A boundary is closed when its client asks, or when the endpoint is dropped with it; the
-        // accept loop stopping is what makes "no new boundary" true from here on. The socket file is
-        // removed so the next start does not have to be the one that cleans up after this one.
+        // The accept loop stopping is what makes "no new boundary" true from here on. Dropping the
+        // endpoint does not end a session that is already running: the child belongs to the host, not
+        // to this accept loop, so stopping here leaves it to init. An operator that wants the process
+        // tree to go with the endpoint has to reap it, which is one of the things that makes this an
+        // example rather than a daemon. The socket file is removed so the next start does not have to
+        // be the one that cleans up after this one.
         drop(endpoint);
         let _ = std::fs::remove_file(&socket);
         Ok(())
@@ -111,10 +115,15 @@ mod unix {
         endpoint: &Arc<Endpoint<B>>,
         stream: UnixStream,
     ) -> purr_kit::error::Result<()> {
-        let identity = match stream.peer_cred() {
-            Ok(credential) => Identity::Named(format!("uid-{}", credential.uid())),
-            Err(_) => Identity::Anonymous,
-        };
+        // Refused rather than shared: `Anonymous` for every peer whose credential could not be read
+        // would put them all in one identity, and one of them could name the other's boundary.
+        let credential = stream.peer_cred().map_err(|error| {
+            purr_kit::error::Error::denied(format!(
+                "the peer's uid could not be read, so this connection has no identity: {error}"
+            ))
+            .at("peer")
+        })?;
+        let identity = Identity::Named(format!("uid-{}", credential.uid()));
         endpoint.serve_as(stream, identity).await
     }
 }

@@ -80,7 +80,9 @@ trait Files: Send + Sync {
 }
 
 impl Capability for dyn Files {
-    const NAME: &'static str = "files";
+    /// Namespaced like `tools`'s `example/workspace`: a capability name is a key in one set, and a
+    /// bare `files` collides with the next application that registers one.
+    const NAME: &'static str = "example/files";
 }
 
 struct Workspace {
@@ -95,7 +97,7 @@ impl Files for Workspace {
         if relative.is_absolute()
             || relative
                 .components()
-                .any(|component| !matches!(component, Component::Normal(_)))
+                .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
         {
             return Err(Error::denied(format!(
                 "{path:?} leaves the workspace at {}",
@@ -122,7 +124,7 @@ struct Models {
 }
 
 impl Capability for Models {
-    const NAME: &'static str = "models";
+    const NAME: &'static str = "example/models";
 }
 
 /// Read a file through the capability the application provided.

@@ -28,7 +28,9 @@ directory to the catalogue.
 Three tools are registered here, not inside `purr-kit`:
 
 - `read_file` declares the `files` capability and reads through the application's `Workspace` value.
-  The path check is the capability's, so a tool cannot open a path the application did not provide.
+  The path check is the capability's, so a tool cannot name a capability the application did not
+  provide, and the check it does make is lexical: a symlink inside the workspace still resolves
+  wherever it points.
 - `ask_model` declares the `models` capability and calls the same provider the example runs on. It
   is a second name in the same set, so `read_file` cannot spend a model call and `ask_model` cannot
   read a file: the registry narrows each tool's binding to what it declared.
@@ -62,6 +64,8 @@ needs in `files.read`; the tool, its capability and the loop do not change.
 
 `Scripted` is a `Generator` that answers with a tool call when a tool is offered and with text
 otherwise. The script is three `(name, arguments)` pairs; the conversation decides which one is
-next, so the run is reproducible. To use a real provider, change the one line marked `real
+next, so the run is reproducible. Two things a real driver would force and this one does not: it
+never reads `response.finish`, so a `FinishReason::Length` answer with no tool calls would be printed
+as final, and its `Outcome` is the default rather than a measured one. To use a real provider, change the one line marked `real
 provider` in `main`: build a driver's `Provider` and hand it to the capability and the loop. The
 rest of the example does not change.

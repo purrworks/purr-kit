@@ -85,12 +85,12 @@ impl Tool for ReadFile {
         // it exactly this and nothing else.
         let root = binding.get::<dyn Workspace>()?.root().to_path_buf();
         let relative = Path::new(&path);
-        // A lexical check, because a path is refused before anything is opened. It also keeps a
-        // symlink from being the only thing between `..` and the file.
+        // A lexical check, because a path is refused before anything is opened. It is not a sandbox:
+        // a symlink inside the workspace still resolves wherever it points, which the README says.
         if relative.is_absolute()
             || relative
                 .components()
-                .any(|component| !matches!(component, Component::Normal(_)))
+                .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
         {
             return Err(Error::denied(format!(
                 "{path:?} leaves the workspace at {}; pass a relative path inside it",
