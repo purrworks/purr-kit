@@ -302,6 +302,10 @@ required-features = ["sandbox-seatbelt"]
 name = "remote_seatbelt"
 required-features = ["sandbox-seatbelt", "sandbox-remote", "sandbox-serve"]
 
+[[test]]
+name = "remote_ownership"
+required-features = ["sandbox-local", "sandbox-remote", "sandbox-serve"]
+
 [dev-dependencies]
 # The trait this crate's async seams are written with. Already a core dependency, repeated here
 # because an integration test is a separate crate: it sees this list and the public API, and a test
