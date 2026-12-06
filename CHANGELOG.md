@@ -66,43 +66,6 @@ caller has to act on is named with the shape it changed.
   and its output to an exit through the handshake. `tokio-rustls` and `rcgen` are development-only,
   so they add nothing to what an implementation enables.
 
-- `sandbox::host::local`, behind `sandbox-local`: `Local` implements `Backend` over
-  `tokio::process`, so a session is a real OS process — argv, working directory, an environment that
-  is only the `EnvPolicy` allow-list plus `inject`, and three pipes. `LocalSession` reads both
-  streams by cursor, writes and closes its input, terminates the process and maps an exit code or a
-  signal into `SessionExit`; output is ordered by sequence number, a chunk ends on a UTF-8 boundary,
-  and a read waits for output rather than returning an empty page.
-
-- It confines nothing and says so: `env_allow_list`, `signal` and `max_output_bytes` are `true`,
-  every confinement dimension is `false`, so `Sandbox::open` refuses a file boundary, a network
-  posture or a resource ceiling at construction. `tty` is `false` too — a pty is a kernel
-  allocation, not a flag on a pipe — and a session that asks for one is refused with `Unsupported`
-  at `tty`. A caller enables the feature and is on a tokio runtime: a session is tasks, and a
-  boundary opened on one runtime cannot be driven from another.
-
-- `sandbox::host::bwrap`, behind `sandbox-bwrap`: each `Confine::files.read` root becomes a
-  `--ro-bind` and each write root a `--bind`; a narrowed boundary starts from an empty root and
-  requires the read list to cover the base runtime paths, so the mount list is built at `open` and a
-  read list that misses one is refused there. An empty read list is the whole host read-only and an
-  empty write list makes that whole host writable — the meaning `Files` documents — so `read_only`
-  is how a caller keeps the root read-only without narrowing what can be read. `DenyAll` is a new
-  network namespace; `AllowList` and `Proxy` use it too, with a host-side proxy over a Unix socket
-  reached through a `socat` TCP-loopback bridge.
-
-- The proxy applies `NetPolicy::rules` (first match wins) and `allow_hosts` (suffix, exact host or
-  IP, optional port) before dialing, and `Proxy` relays `CONNECT` and absolute-form HTTP through the
-  `http://` upstream; `https://` and `socks5://` upstreams, TLS interception and upstream
-  authentication are refused as `Unsupported`. It answers one request per connection, forwards the
-  body a `Content-Length` declares and refuses a chunked body with `400`, because bytes behind a
-  request it did not read would otherwise reach the server as a request of their own. `close` and
-  `Drop` stop it, closing the tunnel of every session still using it before the socket directory
-  goes away.
-
-- `bwrap` is probed with the namespace flags a real session asks for, and the two proxy modes
-  additionally probe `socat` and a shell inside the same mounts; a host without them refuses the
-  mode with `Unsupported` rather than running without the boundary. The host is Linux-only and does
-  not allocate a pty, impose a deadline, cap memory, CPU or disk, or terminate TLS.
-
 - `sandbox::host::seatbelt`, behind `sandbox-seatbelt`: `open` generates a profile —
   `(deny default)`, one `(allow file-read* (subpath …))` per read root, one
   `(allow file-write* (subpath …))` per write root — and runs
@@ -127,6 +90,29 @@ caller has to act on is named with the shape it changed.
   rejects (its stderr is in the message) and a succeeding second run are all `Unsupported`, and no
   error text is matched. The host is macOS-only and does not allocate a pty, impose a deadline, cap
   memory, CPU or disk, or terminate TLS.
+
+- `sandbox::host::bwrap`, behind `sandbox-bwrap`: each `Confine::files.read` root becomes a
+  `--ro-bind` and each write root a `--bind`; a narrowed boundary starts from an empty root and
+  requires the read list to cover the base runtime paths, so the mount list is built at `open` and a
+  read list that misses one is refused there. An empty read list is the whole host read-only and an
+  empty write list makes that whole host writable — the meaning `Files` documents — so `read_only`
+  is how a caller keeps the root read-only without narrowing what can be read. `DenyAll` is a new
+  network namespace; `AllowList` and `Proxy` use it too, with a host-side proxy over a Unix socket
+  reached through a `socat` TCP-loopback bridge.
+
+- The proxy applies `NetPolicy::rules` (first match wins) and `allow_hosts` (suffix, exact host or
+  IP, optional port) before dialing, and `Proxy` relays `CONNECT` and absolute-form HTTP through the
+  `http://` upstream; `https://` and `socks5://` upstreams, TLS interception and upstream
+  authentication are refused as `Unsupported`. It answers one request per connection, forwards the
+  body a `Content-Length` declares and refuses a chunked body with `400`, because bytes behind a
+  request it did not read would otherwise reach the server as a request of their own. `close` and
+  `Drop` stop it, closing the tunnel of every session still using it before the socket directory
+  goes away.
+
+- `bwrap` is probed with the namespace flags a real session asks for, and the two proxy modes
+  additionally probe `socat` and a shell inside the same mounts; a host without them refuses the
+  mode with `Unsupported` rather than running without the boundary. The host is Linux-only and does
+  not allocate a pty, impose a deadline, cap memory, CPU or disk, or terminate TLS.
 
 - `tool`: a registry can be told where tools come from. `Source` is the seam — `name()` and an
   async `list()` — and `Registry::add_source` adds one without connecting; `Registry::refresh` asks
@@ -183,6 +169,20 @@ caller has to act on is named with the shape it changed.
   `changed` — which is also what invalidates a cached prompt prefix — and a `Lexical` search reranks
   it. An empty description costs the tool its half of a search.
 
+- `sandbox::host::local`, behind `sandbox-local`: `Local` implements `Backend` over
+  `tokio::process`, so a session is a real OS process — argv, working directory, an environment that
+  is only the `EnvPolicy` allow-list plus `inject`, and three pipes. `LocalSession` reads both
+  streams by cursor, writes and closes its input, terminates the process and maps an exit code or a
+  signal into `SessionExit`; output is ordered by sequence number, a chunk ends on a UTF-8 boundary,
+  and a read waits for output rather than returning an empty page.
+
+- It confines nothing and says so: `env_allow_list`, `signal` and `max_output_bytes` are `true`,
+  every confinement dimension is `false`, so `Sandbox::open` refuses a file boundary, a network
+  posture or a resource ceiling at construction. `tty` is `false` too — a pty is a kernel
+  allocation, not a flag on a pipe — and a session that asks for one is refused with `Unsupported`
+  at `tty`. A caller enables the feature and is on a tokio runtime: a session is tasks, and a
+  boundary opened on one runtime cannot be driven from another.
+
 - `inference::Candidate`: one label a model weighed, and how likely it thought it was.
 
 - `inference::driver::openai`, behind `openai`: a driver for one text turn over `POST /responses`.
@@ -205,8 +205,9 @@ caller has to act on is named with the shape it changed.
   mark a URL result `expiring_url` rather than downloading it, report a revised prompt, and count
   what came back as `WorkKind::ImagesGenerated`. Two audio routes — `AudioSpeechOptions` for
   `/audio/speech`, `AudioTranscriptionOptions` for `/audio/transcriptions` — answer a clip's bytes
-  as one `Part::Audio` with `duration_millis: None` and `WorkKind::InputCharacters`, and turn
-  `verbose_json` timestamps into a `Part::Data` rather than prose, reading usage as tokens or a
+  as one `Part::Audio` with the media type its `response_format` implies and `duration_millis: None`,
+  count the only account they can give as `WorkKind::InputCharacters`, and turn `verbose_json`
+  timestamps into one `application/json` `Part::Data` rather than prose, reading usage as tokens or a
   duration; a transcription uploads one inline recording and refuses a URL rather than fetching it,
   and a transcript that reported no usage stays unreported rather than zero. Neither audio route
   streams, so `generate_stream` says so.

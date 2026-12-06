@@ -72,9 +72,9 @@ whole batch would hide the calls that worked.
 
 A registry is also where tools from elsewhere arrive. `Source` is that seam: it answers what it offers
 right now, and `Registry::refresh` asks every source, in the order they were added, and swaps in the
-whole snapshot it built. The crate ships one implementation — `Static`, a fixed list — and no client at
-all: an MCP server, a plugin directory and a database are sources an application writes, with whatever
-transport it already has below them.
+whole snapshot it built. The crate ships two: `Static`, a fixed list, and `Mcp`, a server reached over
+a transport the `mcp` feature brings. A plugin directory, a database or a second protocol are sources
+an application writes, with whatever transport it already has below them.
 
 A source's tool declares no capabilities. A capability, as the section above says, is a handle into
 this process, and a tool that answers from somewhere else has nothing in this process to read it from;
