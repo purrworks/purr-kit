@@ -26,6 +26,8 @@ default = []
 sandbox-local = ["dep:tokio"]
 sandbox-bwrap = ["dep:tokio"]
 sandbox-seatbelt = ["dep:tokio"]
+sandbox-remote = ["dep:base64", "dep:reqwest", "dep:rustls", "dep:tokio"]
+sandbox-serve = ["dep:base64", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
 openai = ["dep:reqwest", "dep:rustls", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
 # 第二个驱动指名的是同一批 crate：它们是任何走 HTTP 的驱动都需要的，不属于某一家供应商。
@@ -41,12 +43,12 @@ mcp = ["dep:base64", "dep:rmcp", "dep:rustls", "dep:tokio", "rmcp/client", "rmcp
 实现在它服务的能力**内部**，每个能力一个子目录——因为读者就是去那里找，也因为一个驱动和一个
 沙箱宿主彼此无话可说：
 
-| 目录                | 绑定什么                 | 例子                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `inference/driver/` | 供应商，经过网络         | 某个模型供应商的 HTTP 客户端                                                                                                                                                                                                                                                                                                                                                 |
-| `sandbox/host/`     | 平台，经过操作系统       | `supervisor`：每个宿主共享的那一半（`managed`：寿命与边界的出站传输相同的管理器）；`proxy`：宿主侧出站代理的策略、解析与中继；`local`：不做任何限制的宿主；`bwrap`：由 bubblewrap 画挂载与网络命名空间的宿主（`proxy`：代理的 Unix 传输，`socat` 桥接的那个 socket）；`seatbelt`：由 macOS Seatbelt 画策略的宿主（`loopback`：代理的环回传输，只有边界自己抽的令牌才打得开） |
-| `skill/index/`      | 指令存放的地方           | 一个装着 `SKILL.md` 的目录                                                                                                                                                                                                                                                                                                                                                   |
-| `tool/mcp/`         | 一套协议，经过管道或网络 | `Mcp`：一个服务器的工具，作为 `Source`                                                                                                                                                                                                                                                                                                                                       |
+| 目录                | 绑定什么                 | 例子                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `inference/driver/` | 供应商，经过网络         | 某个模型供应商的 HTTP 客户端                                                                                                                                                                                                                                                                                                                                                                                 |
+| `sandbox/host/`     | 平台，经过操作系统       | `supervisor`：每个宿主共享的那一半（`managed`：寿命与边界的出站传输相同的管理器）；`proxy`：宿主侧出站代理的策略、解析与中继；`local`：不做任何限制的宿主；`bwrap`：由 bubblewrap 画挂载与网络命名空间的宿主（`proxy`：代理的 Unix 传输，`socat` 桥接的那个 socket）；`seatbelt`：由 macOS Seatbelt 画策略的宿主（`loopback`：代理的环回传输，只有边界自己抽的令牌才打得开）；`remote`：连接另一头的一个边界 |
+| `skill/index/`      | 指令存放的地方           | 一个装着 `SKILL.md` 的目录                                                                                                                                                                                                                                                                                                                                                                                   |
+| `tool/mcp/`         | 一套协议，经过管道或网络 | `Mcp`：一个服务器的工具，作为 `Source`                                                                                                                                                                                                                                                                                                                                                                       |
 
 `supervisor` 是宿主中与限制无关的那一半：它启动进程、按游标保留输出、回收退出并管理生命周期；
 一个宿主只提供自己能 enforce 什么，以及它的限制怎样包在 argv 前面，此外什么都没有——`local`
@@ -84,10 +86,14 @@ inference    ModelRef · Capabilities · Limits · Output
 sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session
-             Backend · Sandbox
+             Backend · Sandbox · Credential
+             proto/   CapabilityReport · BoundaryRequest · BoundaryAnswer
+                      SessionRequest · SessionAnswer · SessionState · OutputPage · Failure
+             serve/   Endpoint           一个沙箱，通过一条连接作答
              host/    Local              本机的一个进程，不限制任何东西
                       Bwrap              由 bubblewrap 画挂载与网络命名空间的宿主
                       Seatbelt           由 sandbox-exec 与 Seatbelt 策略画边界的宿主
+                      Remote             连接另一头的一个边界
 tool         Tool · ToolMeta · Registry · Binding
              ToolIndex · Lexical
              Capability · CapabilitySlot · CapSet · CapView · Allow · Unsatisfied
@@ -298,19 +304,19 @@ feature，因为那组默认里有 `server`。不想要 MCP 客户端的构建�
 
 实现自己的依赖单独一行，藏在 feature 后面；`dep:` 让没启用的实现根本不在依赖图里。
 
-| Feature                                                                            | Crate                | 为什么                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ---------------------------------------------------------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skill-directory`                                                                  | `yaml_serde`         | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。                                                                                                                                                                                                                                                                                                                                                                                   |
-| `openai`、`anthropic`、`mcp`                                                       | `reqwest`            | 一个供应商的 HTTP 面，也是 MCP Streamable HTTP 传输下面的客户端。默认 features 关掉：默认那组会选 native-tls，而一个二进制链接哪套 TLS 是这个二进制的决定。它要的是 `rustls-no-provider`，所以 provider 由链接它的那一方决定——看下一行。`rmcp` 指名的是同一个 crate 而不是第二个 HTTP 客户端，所以一个构建里只有一份，不是两份。                                                                                                                                                                                                 |
-| `openai`、`anthropic`、`mcp`                                                       | `rustls`             | provider 由这里链接，而不是由 `reqwest` 挑。`reqwest` 0.13 没有 ring 这个 feature：它的 `rustls` feature 展开成 aws-lc-rs，一个 C + CMake 的构建，一个库会因此要求每台编译它的机器都有工具链——而 0.12 上这个 crate 用的是 ring，现在也是。所以 manifest 要 `rustls-no-provider`，只开一个 provider——ring——并在建客户端的地方安装它，因为 `reqwest` 读的是**已安装**的默认值，而不是从 crate features 推导一个。信任库仍然是平台的，经 `rustls-platform-verifier`，所以"不打包根证书列表"那条规则没有被碰。                       |
-| `mcp`                                                                              | `rmcp`               | MCP 协议，以客户端身份。一个走线协议的来源需要那套协议的解码器，手写一个就是每个边角情形一个 bug。默认 features 关掉，因为里面有 `server`：一个连服务器的库不该编译进一个服务器。                                                                                                                                                                                                                                                                                                                                                |
-| `openai`、`anthropic`                                                              | `eventsource-stream` | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片），手写解析就是每个边角一个 bug。                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `openai`、`anthropic`                                                              | `futures-util`       | 在 `eventsource-stream` 产出的流上取 `.next()`。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `openai`、`anthropic`、`mcp`                                                       | `base64`             | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的——包括 MCP 一块里的载荷，那套协议上没有别的编码。                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `sandbox-bwrap`、`sandbox-seatbelt`                                                | `hyper`              | 出站代理的 HTTP/1.1 那一半。手写一个解析器就是每个边角情形一个 bug，而守住边界的那几个判断——令牌先于规则、规则先于白名单、白名单先于拨号——本来就是这份代码自己的，与解析器无关。只开 `http1` 加上它需要的 `client` 与 `server`：沙箱的流量不说 HTTP/2，默认那组还带着这个 crate 的宿主不会跑的机器。藏在 `dep:` 后面，所以不启用代理的构建不背一套 HTTP 栈。                                                                                                                                                                     |
-| `sandbox-bwrap`、`sandbox-seatbelt`                                                | `hyper-util`         | `TokioIo`，hyper 的 IO trait 与 tokio 之间的适配器，正是它让同一份代理代码既能对 `bwrap` 桥接转发来的 `UnixStream` 说话，也能对 `seatbelt` 的环回端口或上游代理的 `TcpStream` 说话。只要了 `tokio` 这一块；hyper-util 另外带的客户端与服务端辅助是这个 crate 不用的。                                                                                                                                                                                                                                                            |
-| `sandbox-bwrap`、`sandbox-seatbelt`                                                | `http-body-util`     | body 的适配器：`Limited` 在拨号之前就把请求体限制住，`Full` 是这个代理自己写的那页回答。                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `openai`、`anthropic`、`sandbox-local`、`sandbox-bwrap`、`sandbox-seatbelt`、`mcp` | `tokio`              | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速，`net` 给让 `AllowList` 与 `Proxy` 真正成立的出站代理：`bwrap` 走 Unix socket，`seatbelt` 走环回端口。对 MCP 来源来说：`process` 启动服务器，`sync` 是它连接状态后面那把锁。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务五个 feature 的代价。 |
+| Feature                                                                                                               | Crate                | 为什么                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --------------------------------------------------------------------------------------------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`                                                                                                     | `yaml_serde`         | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。                                                                                                                                                                                                                                                                                                                                                                                   |
+| `openai`、`anthropic`、`mcp`、`sandbox-remote`                                                                        | `reqwest`            | 一个供应商的 HTTP 面，也是 MCP Streamable HTTP 传输下面的客户端。默认 features 关掉：默认那组会选 native-tls，而一个二进制链接哪套 TLS 是这个二进制的决定。它要的是 `rustls-no-provider`，所以 provider 由链接它的那一方决定——看下一行。`rmcp` 指名的是同一个 crate 而不是第二个 HTTP 客户端，所以一个构建里只有一份，不是两份。                                                                                                                                                                                                 |
+| `openai`、`anthropic`、`mcp`、`sandbox-remote`                                                                        | `rustls`             | provider 由这里链接，而不是由 `reqwest` 挑。`reqwest` 0.13 没有 ring 这个 feature：它的 `rustls` feature 展开成 aws-lc-rs，一个 C + CMake 的构建，一个库会因此要求每台编译它的机器都有工具链——而 0.12 上这个 crate 用的是 ring，现在也是。所以 manifest 要 `rustls-no-provider`，只开一个 provider——ring——并在建客户端的地方安装它，因为 `reqwest` 读的是**已安装**的默认值，而不是从 crate features 推导一个。信任库仍然是平台的，经 `rustls-platform-verifier`，所以"不打包根证书列表"那条规则没有被碰。                       |
+| `mcp`                                                                                                                 | `rmcp`               | MCP 协议，以客户端身份。一个走线协议的来源需要那套协议的解码器，手写一个就是每个边角情形一个 bug。默认 features 关掉，因为里面有 `server`：一个连服务器的库不该编译进一个服务器。                                                                                                                                                                                                                                                                                                                                                |
+| `openai`、`anthropic`                                                                                                 | `eventsource-stream` | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片），手写解析就是每个边角一个 bug。                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `openai`、`anthropic`                                                                                                 | `futures-util`       | 在 `eventsource-stream` 产出的流上取 `.next()`。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `openai`、`anthropic`、`mcp`、`sandbox-remote`、`sandbox-serve`                                                       | `base64`             | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的——包括 MCP 一块里的载荷，那套协议上没有别的编码。                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                  | `hyper`              | 出站代理的 HTTP/1.1 那一半。手写一个解析器就是每个边角情形一个 bug，而守住边界的那几个判断——令牌先于规则、规则先于白名单、白名单先于拨号——本来就是这份代码自己的，与解析器无关。只开 `http1` 加上它需要的 `client` 与 `server`：沙箱的流量不说 HTTP/2，默认那组还带着这个 crate 的宿主不会跑的机器。藏在 `dep:` 后面，所以不启用代理的构建不背一套 HTTP 栈。                                                                                                                                                                     |
+| `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                  | `hyper-util`         | `TokioIo`，hyper 的 IO trait 与 tokio 之间的适配器，正是它让同一份代理代码既能对 `bwrap` 桥接转发来的 `UnixStream` 说话，也能对 `seatbelt` 的环回端口或上游代理的 `TcpStream` 说话。只要了 `tokio` 这一块；hyper-util 另外带的客户端与服务端辅助是这个 crate 不用的。                                                                                                                                                                                                                                                            |
+| `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                  | `http-body-util`     | body 的适配器：`Limited` 在拨号之前就把请求体限制住，`Full` 是这个代理自己写的那页回答。                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `openai`、`anthropic`、`sandbox-local`、`sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp` | `tokio`              | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速，`net` 给让 `AllowList` 与 `Proxy` 真正成立的出站代理：`bwrap` 走 Unix socket，`seatbelt` 走环回端口。对 MCP 来源来说：`process` 启动服务器，`sync` 是它连接状态后面那把锁。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务五个 feature 的代价。 |
 
 | `tracing` | `tracing` | 这个 crate 对自身工作发出的事件。默认特性关闭、只开 `std`：属性宏和 `log` 桥接是库不需要的东西，订阅者是应用的。`dep:` 让它不进入没有要求它的构建，核心因此仍是三个 crate。 |
 
@@ -401,7 +407,8 @@ seam 是**进程会话**，不是一次性调用：后端实现"启动、按游�
 这个声明，所以机制守不住的边界会被当场拒绝，而不是在背后降级：一条被悄悄忽略的策略，看起来和
 一条被执行的策略完全一样。
 
-目前带着三个宿主：`sandbox::host::local`、`sandbox::host::bwrap` 和 `sandbox::host::seatbelt`，而它们的价值恰恰在于各自声明了什么。
+目前带着四个宿主：`sandbox::host::local`、`sandbox::host::bwrap`、`sandbox::host::seatbelt` 和
+`sandbox::host::remote`，而它们的价值恰恰在于各自声明了什么。
 `local` 启动一个真实进程，设置工作目录和一份白名单环境变量，按游标读两条输出流，写它的输入，也能
 杀掉它。它把 `env_allow_list`、`signal` 和 `max_output_bytes` 报成 `true`，每一条限制维度报成
 `false`，`tty` 也报成 `false`：pseudo-terminal 是内核的一次分配，不是管道上的一个开关，所以要求
@@ -438,6 +445,9 @@ pty 的会话会被拒绝，而不是拿一根管道冒充终端。文件边界�
 策略，不能被读成能跑起来的边界。这里不匹配任何错误文本，所以把拒绝拼成另一种语言的宿主，不会被
 误认成没有拒绝。这个宿主只针对 macOS 编译，因为 `sandbox-exec` 是平台的。
 
+`remote` 绑定的是连接而不是平台：它报的是端点报的那些能力，它启动的每个会话都是一个指向另一头工作
+的句柄。
+
 | 宿主       | 文件                                 | 网络                                                                                  | 环境   | 资源                          | 会话   |
 | ---------- | ------------------------------------ | ------------------------------------------------------------------------------------- | ------ | ----------------------------- | ------ |
 | `local`    | 无                                   | 无                                                                                    | 白名单 | 输出上限                      | signal |
@@ -449,6 +459,39 @@ pty 的会话会被拒绝，而不是拿一根管道冒充终端。文件边界�
 超过之后丢弃最旧的块，因为一条无限制打印的命令不该决定宿主占多少内存。调用方读到的那一页会
 说明「还能读到的输出从哪里开始」，所以游标落在后面的读者会被告知自己错过了什么，而不是拿到一个
 看起来像全部内容的缺口；跟得上的读者则永远不会被告知一个它并没有的缺口。
+
+`remote` 不出现在这张表里，因为它自己不声明任何东西：它的那一列就是端点回答的内容，而
+`Sandbox::open` 会拒绝那份回答覆盖不了的边界。
+
+### 远端这一对
+
+`sandbox::host::remote` 是边界在别处的那个宿主。它是在 `sandbox/proto` 里那套协议的客户端那一半；
+`sandbox/serve` 是另一半，一个 `Endpoint` 为一个 `Sandbox` 回答这些路由。它承诺的就是 `Backend`、
+`SessionManager` 和 `Session` 这个接缝本身，此外什么都没有：打开一个边界，在里面启动会话，按游标
+读输出，写输入，拿到退出，关闭。
+
+它**不**承诺的东西是决定而不是遗漏，每一条都写在这里，因为假定它的调用方正是会被它惊到的那一个：
+
+- **边界不比打开它的那条连接活得久。** 它活在端点的内存里，所以服务器重启就没了，重连的客户端要
+  重新打开一个。
+- **两个客户端看不到彼此的会话。** 协议里没有列出它们的路由，所以 `SessionManager::list` 回答空列
+  表——这是接缝自己说的「没有可靠来源」，而不是「没有会话在跑」。
+- **这条线本身不是安全边界。** 给了令牌端点就比较，而明文 HTTP 在环回之外被拒绝，因为令牌和边界
+  请求不该以明文穿过网络；要 TLS 就是调用方自己的事，把包好的流交给 `Endpoint::serve` 即可。Unix
+  socket 的对端凭据同理，是服务端调用方的事，因为 `serve` 拿到的只是字节，没有对端。
+- **pty、截止期限和磁盘上限仍然是远端宿主说不行就不行的东西。** 协议上走的是进程内宿主收的同一个
+  `SessionSpec` 和 `Confine`，所以端点宿主跑不了的会话在那边被拒绝，`kind` 与本地调用方看到的一样。
+
+`Remote` 报的能力就是端点自己的能力，在连接时取一次：`Backend` 这个 trait 同步地要它们，而
+`Sandbox::open` 在 `open` 之前就问，所以连接是 async 的、也没有 `Remote::new`。边界是把调用方的
+`Confine` POST 过去打开的，端点会查两次——开之前 `can_enforce`，每启动一个会话再拿它和边界
+`narrows_to`——因为只有调用方做的检查，是旧版本的调用方可以跳过的检查。
+
+请求没写 id 时 id 由端点分配，写了就是调用方的；再拿同一个 id 开第二个边界或会话是冲突。一次写
+就是一个请求，这正是让写在接缝上是原子的东西：请求体要么整个到了，要么没到，而调用方之后做什么都
+改不了已经写下去的东西。输出是进程内宿主返回的同一页——块、块之后的游标、`dropped_before`、
+`tail_lost` 和 `eof`——超过一次回答 64 KiB 的一页由编码器拒绝，而不是让传输层去切，因为只有读者的
+游标能说出它看到过什么。`wait` 用一段短退避轮询会话状态，因为接缝上没有一个 watch channel 可以订阅。
 
 ## 工具
 

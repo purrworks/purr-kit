@@ -7,6 +7,56 @@ caller has to act on is named with the shape it changed.
 
 ### Added
 
+- `sandbox::serve` and `sandbox::host::remote`, behind the features `sandbox-serve` and
+  `sandbox-remote`: a sandbox whose boundary is on the far side of a connection, and the endpoint that
+  puts it there. `sandbox::proto` is the vocabulary both halves speak — `CapabilityReport`,
+  `BoundaryRequest` and `BoundaryAnswer`, `SessionRequest`, `SessionAnswer` and `SessionState`,
+  `OutputPage`, `Failure` and `Credential` — with `PROTOCOL_VERSION = 1` and the header every request
+  names it in, `Purr-Sandbox-Protocol`. The envelope is HTTP/1.1 over any byte stream; a request
+  carrying another version is answered `409` with a failure naming both, never answered under rules it
+  did not agree to.
+
+  `Endpoint::new(sandbox)` — or `Endpoint::with_credential`, to require a bearer token — answers one
+  connection at `GET /v1/capabilities`, `POST /v1/boundaries`, `DELETE /v1/boundaries/{id}`,
+  `POST /v1/sessions`, `POST /v1/sessions/{id}/input`, `POST /v1/sessions/{id}/input/close`,
+  `GET /v1/sessions/{id}/output?after=&max=`, `POST /v1/sessions/{id}/terminate`,
+  `GET /v1/sessions/{id}`, `DELETE /v1/sessions/{id}` and `GET /healthz`. `Endpoint::serve` takes an
+  `AsyncRead + AsyncWrite` and nothing else, so the listener, the accept loop, TLS and signals are the
+  caller's: a unix socket's peer credentials are theirs too, because `serve` sees bytes and no peer.
+  The endpoint checks what the in-process path checks and in the same order: `can_enforce` before a
+  boundary is opened, `narrows_to` against that boundary for every session started in it, a spec that
+  asks for more a `409` at `spec.options`, a taken id a `409`, an unknown route a `404`, a wrong
+  method a `405` naming what `Allow` permits, a malformed body a `400` naming the field. A session
+  needs no tool binding: a capability is granted to a tool by the application, not by the boundary,
+  so the protocol carries none.
+
+  `Remote::connect(target, credential)` fetches the endpoint's `CapabilityReport`, refuses a version
+  it does not speak, and stores the capabilities — which is why connecting is async while `Backend`'s
+  `capabilities()` stays synchronous and why there is no `Remote::new`. `RemoteTarget::tcp` takes a
+  URL and `RemoteTarget::uds` a socket path behind `#[cfg(unix)]`; `Remote::with_client` is for a
+  caller that owns its TLS roots and its client. A non-loopback `http://` target is refused at
+  `connect`, and so is a bearer token over one, because a token and a boundary request must not cross
+  a network in the clear; the `ring` provider is installed where the first client is built, the way
+  the drivers do it, because `reqwest` builds nothing without one under `rustls-no-provider`. Every
+  session operation is one request — a write is one write, closed input closes — and `wait` polls the
+  session's state with a short backoff, because the seam has no watch channel to subscribe to over a
+  wire. `SessionOutput` keeps its invariants across the wire: `next_seq`, `eof`, `dropped_before` and
+  `tail_lost` are carried, and a page larger than the 64 KiB one answer may hold is refused at encode
+  rather than split by the transport.
+
+  A transport failure maps to the vocabulary a caller already branches on: a connect error or a stall
+  is `Unavailable`, a request that ran out of time is `Timeout`, a 4xx body is its own `kind`, and a
+  5xx without one is `Internal`. An
+  unknown `kind` string is `Unusable` at `kind` rather than being folded into a neighbouring variant,
+  because `ErrorKind` has no catch-all and a failure read as the wrong kind is worse than a refusal.
+
+  What the pair does not promise is part of it: a boundary does not outlive the connection that opened
+  it, two clients do not see each other's sessions (`SessionManager::list` answers empty, the seam's
+  word for "no reliable source"), and the wire is not a security boundary — TLS and peer credentials
+  are the caller's. `sandbox-remote` names `reqwest`, `rustls`, `tokio` and `base64`; `sandbox-serve`
+  names `hyper`, `hyper-util`, `http-body-util`, `tokio` and the same `base64`, because the page's
+  encoding is the protocol's rather than either half's.
+
 - `sandbox::host::local`: the first sandbox host. `Local` implements `Backend` over `tokio::process`,
   so a session is a real OS process: `LocalManager::start` builds the
   command from `SessionSpec.argv`, sets its working directory and an environment that is only the

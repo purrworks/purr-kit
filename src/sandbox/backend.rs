@@ -79,7 +79,7 @@ pub struct SessionOutput {
 ///
 /// A ceiling rather than "everything": an unbounded read is a call whose cost is decided by the
 /// amount of output, and a session that prints a gigabyte should not arrive in one allocation.
-const PAGE_BYTES: usize = 64 * 1024;
+pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 
 /// A running session, which owns one process.
 #[async_trait]

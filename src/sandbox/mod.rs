@@ -18,6 +18,10 @@ mod factory;
 mod files;
 pub mod host;
 mod net;
+#[cfg(any(feature = "sandbox-remote", feature = "sandbox-serve"))]
+pub mod proto;
+#[cfg(feature = "sandbox-serve")]
+pub mod serve;
 #[cfg(test)]
 mod tests;
 
