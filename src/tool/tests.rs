@@ -448,6 +448,38 @@ async fn a_tool_registered_after_a_refresh_is_the_one_a_call_runs() {
     assert_eq!(answer.as_text(), "added later");
     assert_eq!(tool_names(&registry), ["added", "shared"]);
     assert_eq!(registry.definitions()[1].description, "the second");
+
+    // Replacing the one tool that was serving has to replace the index, not just append to it: a
+    // vector-only replacement would leave a call answering from the removed tool.
+    let mut single = Registry::new();
+    single.register(says("only", "the first"));
+    single.register(says("only", "the second"));
+    let answer = single
+        .call(&tool_name("only"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(answer.as_text(), "the second");
+    assert_eq!(single.definitions().len(), 1);
+}
+
+#[tokio::test]
+async fn a_name_that_is_not_a_tool_name_is_absent_rather_than_matched() {
+    // `ToolName` is a validated type, and `meta` is the one method that takes a `&str`: a string that
+    // cannot be a name must not resolve by another spelling.
+    let mut registry = Registry::new();
+    registry.register(says("valid", "valid"));
+    registry.refresh().await;
+    assert!(registry.meta("valid").is_some());
+    assert!(registry.meta("not a valid name").is_none());
+    assert!(registry.meta("").is_none());
+    let set = CapSet::new();
+    assert!(
+        registry
+            .call(&tool_name("valid"), &set.view(), &empty_args())
+            .await
+            .is_ok(),
+        "the valid name still resolves"
+    );
 }
 
 #[test]
