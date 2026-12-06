@@ -422,6 +422,34 @@ fn registering_the_same_name_twice_replaces_rather_than_shadows() {
     assert_eq!(registry.definitions().len(), 1);
 }
 
+#[tokio::test]
+async fn a_tool_registered_after_a_refresh_is_the_one_a_call_runs() {
+    // `register` changes the process's index, not the snapshot: a call must see the replacement even
+    // though the snapshot that is serving was built before it. The definition is asserted too, because
+    // a call that reached the new tool while `definitions` still described the old one would split the
+    // two halves of the same catalogue.
+    let mut registry = Registry::new();
+    registry.register(says("shared", "the first"));
+    registry.refresh().await;
+
+    registry.register(says("shared", "the second"));
+    registry.register(says("added", "added later"));
+
+    let set = CapSet::new();
+    let answer = registry
+        .call(&tool_name("shared"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(answer.as_text(), "the second");
+    let answer = registry
+        .call(&tool_name("added"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(answer.as_text(), "added later");
+    assert_eq!(tool_names(&registry), ["added", "shared"]);
+    assert_eq!(registry.definitions()[1].description, "the second");
+}
+
 #[test]
 fn a_narrowed_view_hides_what_was_not_declared() {
     let mut set = CapSet::new();
@@ -501,6 +529,51 @@ fn definitions_come_out_in_name_order_whatever_the_registration_order() {
         .map(|definition| definition.name.as_str().to_owned())
         .collect();
     assert_eq!(names, vec!["alpha".to_owned(), "zeta".to_owned()]);
+}
+
+#[tokio::test]
+async fn definitions_are_the_served_tools_in_name_order_across_contributors() {
+    // Both indexes feed one catalogue, and a name collision keeps the winner rather than both. The
+    // order is name order, not contributor order, because a prompt built from it must not depend on
+    // which source was added first.
+    let first = Arc::new(Controlled::new("first"));
+    first.serves([
+        says("zeta", "from the first source"),
+        says("shared", "from the first source"),
+    ]);
+    let second = Arc::new(Controlled::new("second"));
+    second.serves([
+        says("alpha", "from the second source"),
+        says("shared", "from the second source"),
+    ]);
+
+    let mut registry = Registry::new();
+    registry.register(says("middle", "from this process"));
+    registry.register(says("zeta", "from this process"));
+    registry.add_source(Arc::clone(&first) as Arc<dyn Source>);
+    registry.add_source(Arc::clone(&second) as Arc<dyn Source>);
+    registry.refresh().await;
+
+    let definitions = registry.definitions();
+    let names: Vec<&str> = definitions
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .collect();
+    assert_eq!(names, ["alpha", "middle", "shared", "zeta"]);
+    let descriptions: Vec<&str> = definitions
+        .iter()
+        .map(|definition| definition.description.as_str())
+        .collect();
+    assert_eq!(
+        descriptions,
+        [
+            "from the second source",
+            "from this process",
+            "from the second source",
+            "from the first source",
+        ],
+        "a source beats a registered tool, and a later source beats an earlier one"
+    );
 }
 
 #[test]
@@ -794,6 +867,16 @@ async fn a_source_that_fails_keeps_the_tools_it_served_and_says_why() {
         ["search"],
         "the tool it served is still served"
     );
+    let set = CapSet::new();
+    let answer = registry
+        .call(&tool_name("search"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(
+        answer.as_text(),
+        "from the source",
+        "the kept tool is still reachable by name"
+    );
     assert_eq!(refresh.failed.len(), 1);
     assert_eq!(refresh.failed[0].source, "remote");
     assert_eq!(refresh.failed[0].error.kind, ErrorKind::Unavailable);
@@ -968,6 +1051,65 @@ async fn a_registered_tool_is_served_without_a_refresh() {
 }
 
 #[tokio::test]
+async fn a_source_still_beats_a_tool_registered_after_the_refresh_that_listed_it() {
+    // The other direction of the same rule: the snapshot's index is consulted first, so a `register`
+    // that lands after the refresh cannot shadow the source even though its tool is newer.
+    let source = Arc::new(Controlled::new("remote"));
+    source.serves([says("shared", "from the source")]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+
+    registry.register(says("shared", "from this process"));
+
+    let set = CapSet::new();
+    let answer = registry
+        .call(&tool_name("shared"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(answer.as_text(), "from the source");
+    assert_eq!(registry.definitions()[0].description, "from the source");
+}
+
+#[tokio::test]
+async fn a_source_added_after_a_refresh_serves_nothing_until_the_next_one() {
+    // `add_source` changes what the next refresh asks, not what is serving: the snapshot's index has no
+    // entry for it until a refresh lists it, and the process's tool is still the one that answers.
+    let source = Arc::new(Controlled::new("remote"));
+    source.serves([
+        says("remote-tool", "from the source"),
+        says("local-tool", "from the source"),
+    ]);
+    let mut registry = Registry::new();
+    registry.register(says("local-tool", "from this process"));
+    registry.refresh().await;
+
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    let set = CapSet::new();
+    let answer = registry
+        .call(&tool_name("local-tool"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(answer.as_text(), "from this process");
+    assert!(
+        registry
+            .call(&tool_name("remote-tool"), &set.view(), &empty_args())
+            .await
+            .is_err(),
+        "a source that has not been listed serves nothing"
+    );
+    assert_eq!(registry.status()[0].listing, Listing::Never);
+
+    registry.refresh().await;
+    let answer = registry
+        .call(&tool_name("local-tool"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(answer.as_text(), "from the source");
+    assert_eq!(tool_names(&registry), ["local-tool", "remote-tool"]);
+}
+
+#[tokio::test]
 async fn a_refresh_reports_added_changed_and_removed_across_two_calls() {
     let source = Arc::new(Controlled::new("remote"));
     source.serves([says("alpha", "first"), says("beta", "first")]);
@@ -1040,15 +1182,15 @@ async fn a_clone_copies_the_snapshot_rather_than_sharing_it() {
     // A clone is a value: it starts out serving the same tools, and a refresh on the original is not a
     // refresh of it. Sharing the cell would share half a registry, not all of one.
     let source = Arc::new(Controlled::new("remote"));
-    source.serves([says("search", "from the source")]);
+    source.serves([says("search", "the copy")]);
     let mut registry = Registry::new();
     registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
     registry.refresh().await;
     let clone = registry.clone();
 
     source.serves([
-        says("search", "from the source"),
-        says("fetch", "from the source"),
+        says("search", "the original's refresh"),
+        says("fetch", "the original's refresh"),
     ]);
     registry.refresh().await;
 
@@ -1058,6 +1200,22 @@ async fn a_clone_copies_the_snapshot_rather_than_sharing_it() {
         "the clone keeps what it had and takes nothing the original found"
     );
     assert_eq!(tool_names(&registry), ["fetch", "search"]);
+
+    let set = CapSet::new();
+    let answer = clone
+        .call(&tool_name("search"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(
+        answer.as_text(),
+        "the copy",
+        "the clone's index kept the tool it copied, not the one the original now serves"
+    );
+    let answer = registry
+        .call(&tool_name("search"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(answer.as_text(), "the original's refresh");
 }
 
 #[tokio::test]
