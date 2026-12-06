@@ -222,6 +222,12 @@ name = "serve-client"
 path = "examples/serve/client.rs"
 required-features = ["sandbox-remote"]
 
+# A skills root is data: the directory index parses frontmatter and leaves each body where it is.
+[[example]]
+name = "skills"
+path = "examples/skills/main.rs"
+required-features = ["skill-directory"]
+
 [[bench]]
 name = "mcp"
 harness = false
