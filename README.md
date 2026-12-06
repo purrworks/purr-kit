@@ -120,9 +120,12 @@ runs none of them: the ones that need a key or a package say so.
 ## Read more
 
 The full layout and the reasons behind it are in
-[docs/architecture.md](https://github.com/purrworks/purr-kit/blob/main/docs/architecture.md),
-and the changes between releases are in
-[CHANGELOG.md](https://github.com/purrworks/purr-kit/blob/main/CHANGELOG.md).
+[docs/architecture.md](https://github.com/purrworks/purr-kit/blob/main/docs/architecture.md), which
+points at the subsystem documents: [docs/sandbox.md](https://github.com/purrworks/purr-kit/blob/main/docs/sandbox.md),
+[docs/tools.md](https://github.com/purrworks/purr-kit/blob/main/docs/tools.md),
+[docs/skills.md](https://github.com/purrworks/purr-kit/blob/main/docs/skills.md) and
+[docs/telemetry.md](https://github.com/purrworks/purr-kit/blob/main/docs/telemetry.md). The changes
+between releases are in [CHANGELOG.md](https://github.com/purrworks/purr-kit/blob/main/CHANGELOG.md).
 
 ## Status
 

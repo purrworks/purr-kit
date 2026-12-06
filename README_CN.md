@@ -111,6 +111,11 @@ feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也�
 
 完整布局与这样划分的理由见
 [docs/CN/architecture.md](https://github.com/purrworks/purr-kit/blob/main/docs/CN/architecture.md)，
+它指向各子系统的文档：
+[docs/CN/sandbox.md](https://github.com/purrworks/purr-kit/blob/main/docs/CN/sandbox.md)、
+[docs/CN/tools.md](https://github.com/purrworks/purr-kit/blob/main/docs/CN/tools.md)、
+[docs/CN/skills.md](https://github.com/purrworks/purr-kit/blob/main/docs/CN/skills.md) 与
+[docs/CN/telemetry.md](https://github.com/purrworks/purr-kit/blob/main/docs/CN/telemetry.md)。
 各版本之间的变化见 [CHANGELOG.md](https://github.com/purrworks/purr-kit/blob/main/CHANGELOG.md)。
 
 ## 状态
