@@ -3,17 +3,66 @@
 //! Start `cargo run --example serve --features sandbox-local,sandbox-serve` first, then run this with
 //! `--features sandbox-remote`. What it demonstrates is the pair: the boundary is opened on the far
 //! side of a connection, and the process it starts is not a child of this one.
+//!
+//! `--confined` asks for a read-only boundary with no egress instead of `Confine::default()`. Against
+//! a `bwrap` endpoint the write probe below is refused by the OS; against `local` the endpoint
+//! refuses to open a boundary it cannot enforce.
 
 #[cfg(unix)]
 mod unix {
+    use std::path::Path;
+
     use purr_kit::sandbox::host::remote::{Remote, RemoteTarget};
     use purr_kit::sandbox::proto::Credential;
-    use purr_kit::sandbox::{Confine, Sandbox, SessionSpec};
+    use purr_kit::sandbox::{Confine, Files, NetMode, NetPolicy, Sandbox, SessionSpec};
+
+    /// What the default session runs: two lines, and no write.
+    const DEFAULT_SCRIPT: &str = "echo over-the-wire; read line; echo \"got: $line\"";
+
+    /// The same session, plus a write that the read-only boundary must refuse.
+    ///
+    /// The probe names `/tmp`, which is inside the read list and outside every write root, so a
+    /// boundary that says "read everything, write nothing" is what the OS has to enforce here.
+    const CONFINED_SCRIPT: &str = "echo over-the-wire; read line; echo \"got: $line\"; echo nope > /tmp/purr-write-probe 2>&1 || echo write-refused";
+
+    /// The boundary `--confined` asks for.
+    ///
+    /// The read list is explicit because a narrowed bwrap boundary refuses to add runtime paths
+    /// behind the caller's back: the paths a shell needs are named here, and one absent from this
+    /// machine is not named. The empty write list and `read_only` are the same fact — nothing is
+    /// writable — and `DenyAll` is a network namespace with no route out.
+    fn read_only_boundary() -> Confine {
+        let mut read: Vec<String> = ["/usr", "/bin", "/lib", "/lib64", "/etc", "/nix/store"]
+            .into_iter()
+            .filter(|path| Path::new(path).exists())
+            .map(str::to_owned)
+            .collect();
+        read.push(std::env::temp_dir().to_string_lossy().into_owned());
+        Confine {
+            files: Files {
+                read,
+                write: Vec::new(),
+                read_only: true,
+            },
+            net: NetPolicy {
+                mode: NetMode::DenyAll,
+                ..NetPolicy::default()
+            },
+            ..Confine::default()
+        }
+    }
 
     pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-        let socket = std::env::args()
-            .nth(1)
-            .unwrap_or_else(|| "/tmp/purr-kit-serve/sandbox.sock".to_owned());
+        let mut socket = "/tmp/purr-kit-serve/sandbox.sock".to_owned();
+        let mut confined = false;
+        for argument in std::env::args().skip(1) {
+            if argument == "--confined" {
+                confined = true;
+            } else {
+                socket = argument;
+            }
+        }
+
         // `Credential::None` because the socket's file mode and the peer's uid are the proof here;
         // behind a gateway, authentication would have happened before this request was forwarded.
         let remote = Remote::connect(RemoteTarget::uds(socket), Credential::None).await?;
@@ -23,15 +72,39 @@ mod unix {
             sandbox.capabilities().enforcement.filesystem_bounds
         );
 
-        let manager = sandbox.open(&Confine::default()).await?;
+        // A boundary is the caller's request, and the host either enforces it or refuses it. There
+        // is no wider run behind a narrower request, so a refusal here is the answer rather than a
+        // fallback.
+        let confine = if confined {
+            println!("requesting a read-only boundary with no network");
+            read_only_boundary()
+        } else {
+            Confine::default()
+        };
+        let manager = if confined {
+            match sandbox.open(&confine).await {
+                Ok(manager) => manager,
+                Err(error) => {
+                    eprintln!("the endpoint refused the boundary: {error}");
+                    return Ok(());
+                }
+            }
+        } else {
+            sandbox.open(&confine).await?
+        };
+
+        // `/bin/sh` rather than `sh` in the confined run: a narrowed boundary has no host `PATH`, so
+        // the shell is named by a path the read list covers.
+        let shell = if confined { "/bin/sh" } else { "sh" };
+        let script = if confined {
+            CONFINED_SCRIPT
+        } else {
+            DEFAULT_SCRIPT
+        };
         let session = manager
             .start(SessionSpec {
                 id: "hello".to_owned(),
-                argv: vec![
-                    "sh".to_owned(),
-                    "-c".to_owned(),
-                    "echo over-the-wire; read line; echo \"got: $line\"".to_owned(),
-                ],
+                argv: vec![shell.to_owned(), "-c".to_owned(), script.to_owned()],
                 stdin: true,
                 ..SessionSpec::default()
             })

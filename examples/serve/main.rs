@@ -1,28 +1,35 @@
 //! Serve one sandbox over a Unix socket, with an identity per peer.
 //!
-//! Run with `cargo run --example serve --features sandbox-local,sandbox-serve` (Linux with bubblewrap
-//! installed: `--features sandbox-bwrap,sandbox-serve` confines for real). This is an example and not
-//! a daemon: the accept loop, the socket's hygiene and shutdown belong to whoever runs it, which is
-//! the division `sandbox::serve` keeps. A production deployment puts a gateway in front of it, and
-//! that gateway is what authenticates a caller.
+//! Run with `cargo run --example serve --features sandbox-local,sandbox-serve`. A build with
+//! `sandbox-local,sandbox-bwrap,sandbox-serve` serves with bubblewrap instead of `Local`, which is
+//! what makes the client's `--confined` request enforceable. This is an example and not a daemon:
+//! the accept loop, the socket's hygiene and shutdown belong to whoever runs it, which is the
+//! division `sandbox::serve` keeps. A production deployment puts a gateway in front of it, and that
+//! gateway is what authenticates a caller.
 
 #[cfg(unix)]
 mod unix {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use purr_kit::sandbox::Sandbox;
+    #[cfg(feature = "sandbox-bwrap")]
+    use purr_kit::sandbox::host::bwrap::Bwrap;
+    #[cfg(not(feature = "sandbox-bwrap"))]
     use purr_kit::sandbox::host::local::Local;
     use purr_kit::sandbox::serve::{Endpoint, Identity};
+    use purr_kit::sandbox::{Backend, Sandbox};
     use tokio::net::{UnixListener, UnixStream};
 
     pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let socket = directory().join("sandbox.sock");
         let listener = bind(&socket)?;
 
-        // `Local` runs a process on this machine. `Bwrap` is the same example with a real boundary
-        // behind it, and its `open` is where a host without bubblewrap is refused rather than quietly
-        // unconfined.
+        // `Local` runs a process on this machine and confines nothing. A build that enables
+        // `sandbox-bwrap` serves with a real boundary instead, and its `open` is where a host without
+        // bubblewrap is refused rather than quietly unconfined.
+        #[cfg(feature = "sandbox-bwrap")]
+        let sandbox = Sandbox::new(Bwrap::new());
+        #[cfg(not(feature = "sandbox-bwrap"))]
         let sandbox = Sandbox::new(Local::new());
         // The capabilities are the host's own, so an operator sees what a client will be told before
         // any boundary is opened.
@@ -98,8 +105,8 @@ mod unix {
     /// This is the whole of the ownership story: `serve` is handed bytes and cannot see a socket, so
     /// the peer's credential is read here, where the connection was accepted. Two users on one socket
     /// then get two identities, and neither can name the other's boundary.
-    async fn serve_peer(
-        endpoint: &Arc<Endpoint<Local>>,
+    async fn serve_peer<B: Backend + 'static>(
+        endpoint: &Arc<Endpoint<B>>,
         stream: UnixStream,
     ) -> purr_kit::error::Result<()> {
         let identity = match stream.peer_cred() {
