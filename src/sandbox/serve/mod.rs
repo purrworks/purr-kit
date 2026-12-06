@@ -1,10 +1,14 @@
 //! The server half of a remote boundary: one connection, over a stream the caller accepted.
 //!
 //! The listener, the accept loop, TLS and shutdown are the caller's, because a library that owned a
-//! port would also own a policy about who may connect to it — and `serve` is handed bytes, so a Unix
-//! socket's peer credentials are read before this is called, not inside it. What this module answers
-//! is HTTP/1.1 on that stream, with the routes [`crate::sandbox::proto`] names.
+//! port would also own a policy about who may connect to it. The caller also knows who it accepted —
+//! from a Unix socket's peer credentials, from a gateway that has already authenticated the request,
+//! or because the stream only ever serves one caller — and says so by handing
+//! [`Endpoint::serve_as`] an [`Identity`]. What this module answers is HTTP/1.1 on that stream, with
+//! the routes [`crate::sandbox::proto`] names, and one identity cannot reach the boundaries another
+//! opened.
 
+mod identity;
 mod route;
 mod state;
 
@@ -23,14 +27,15 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{Backend, Sandbox};
 
 pub use super::proto::Credential;
+pub use identity::Identity;
 
 use state::State;
 
-/// What answers a connection: the sandbox it speaks for, and who may ask.
+/// What answers a connection: the sandbox it speaks for, and who is asking.
 ///
 /// One endpoint owns the boundaries and sessions every connection reaches, so a client opens a
 /// boundary over one connection and starts a session on the next; the endpoint is the scope a
-/// boundary lives in.
+/// boundary lives in, and the [`Identity`] it was served as is the scope that may reach it.
 pub struct Endpoint<B> {
     state: Arc<State<B>>,
 }
@@ -51,19 +56,33 @@ impl<B: Backend + 'static> Endpoint<B> {
         }
     }
 
-    /// Answer one connection until the peer closes it.
+    /// Answer one connection until the peer closes it, as [`Identity::Anonymous`].
     ///
-    /// A connection that ends badly is reported as [`ErrorKind::Unavailable`] rather than logged
-    /// here: an accept loop is the caller's, and so is the decision that a broken peer is not its
-    /// problem.
+    /// This is the one-tenant deployment: an endpoint behind a socket whose file mode decides who
+    /// connects does not need another name. [`Endpoint::serve_as`] is the other choice.
     pub async fn serve(
         &self,
         io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     ) -> Result<()> {
+        self.serve_as(io, Identity::Anonymous).await
+    }
+
+    /// Answer one connection until the peer closes it, for the identity the caller accepted.
+    ///
+    /// Every boundary and session reached over this connection belongs to `identity`; a different
+    /// identity naming one is refused rather than answered. A connection that ends badly is reported
+    /// as [`ErrorKind::Unavailable`] rather than logged here: an accept loop is the caller's, and so
+    /// is the decision that a broken peer is not its problem.
+    pub async fn serve_as(
+        &self,
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        identity: Identity,
+    ) -> Result<()> {
         let state = Arc::clone(&self.state);
         let service = service_fn(move |request| {
             let state = Arc::clone(&state);
-            async move { Ok::<_, Infallible>(route::answer(request, state).await) }
+            let identity = identity.clone();
+            async move { Ok::<_, Infallible>(route::answer(request, state, identity).await) }
         });
         http1::Builder::new()
             .keep_alive(true)

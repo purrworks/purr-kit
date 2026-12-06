@@ -210,6 +210,18 @@ name = "anthropic"
 path = "examples/anthropic/main.rs"
 required-features = ["anthropic"]
 
+# The accept loop the serve kit leaves to its caller, written out once: socket hygiene, an identity per
+# peer, and shutdown. Unix only, because the socket is the transport it demonstrates.
+[[example]]
+name = "serve"
+path = "examples/serve/main.rs"
+required-features = ["sandbox-local", "sandbox-serve"]
+
+[[example]]
+name = "serve-client"
+path = "examples/serve/client.rs"
+required-features = ["sandbox-remote"]
+
 [[bench]]
 name = "mcp"
 harness = false
@@ -252,15 +264,47 @@ name = "remote_host"
 required-features = ["sandbox-local", "sandbox-remote", "sandbox-serve"]
 
 [[test]]
+name = "remote_tls"
+required-features = ["sandbox-local", "sandbox-remote", "sandbox-serve"]
+
+[[test]]
 name = "seatbelt_host"
 required-features = ["sandbox-seatbelt"]
+
+[[test]]
+name = "remote_seatbelt"
+required-features = ["sandbox-seatbelt", "sandbox-remote", "sandbox-serve"]
 
 [dev-dependencies]
 # The trait this crate's async seams are written with. Already a core dependency, repeated here
 # because an integration test is a separate crate: it sees this list and the public API, and a test
 # that hand-wrote `Pin<Box<dyn Future>>` would be testing the desugaring rather than the seam.
 async-trait = "0.1"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+# `rt-multi-thread` and `signal` are the example's: a listener accepts on a multi-thread runtime and
+# stops on SIGTERM, and neither is a feature a test needs.
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "time",
+] }
+# The server half of the TLS proof. A test that only builds a client proves nothing about a
+# handshake, so the endpoint is reached through a TLS acceptor this file builds and a certificate it
+# mints. `tokio-rustls` takes `ring` with defaults off because its default set links aws-lc-rs, a C
+# build, and the crate's own rustls entry names ring; `rcgen` mints the certificate the client trusts,
+# with the same `ring` for the same reason and `pem` because a root certificate is a PEM blob.
+rcgen = { version = "0.14", default-features = false, features = [
+    "crypto",
+    "pem",
+    "ring",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "ring",
+    "tls12",
+] }
 # The other half of the protocol: the tests run a real MCP server in this process, both over a duplex
 # pair and over a loopback socket, so what they exercise is this crate's client against a server that
 # speaks the same wire. `server` is the router the tests answer from, `transport-async-rw` is the duplex

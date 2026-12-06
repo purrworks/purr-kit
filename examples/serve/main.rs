@@ -1,0 +1,123 @@
+//! Serve one sandbox over a Unix socket, with an identity per peer.
+//!
+//! Run with `cargo run --example serve --features sandbox-local,sandbox-serve` (Linux with bubblewrap
+//! installed: `--features sandbox-bwrap,sandbox-serve` confines for real). This is an example and not
+//! a daemon: the accept loop, the socket's hygiene and shutdown belong to whoever runs it, which is
+//! the division `sandbox::serve` keeps. A production deployment puts a gateway in front of it, and
+//! that gateway is what authenticates a caller.
+
+#[cfg(unix)]
+mod unix {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use purr_kit::sandbox::Sandbox;
+    use purr_kit::sandbox::host::local::Local;
+    use purr_kit::sandbox::serve::{Endpoint, Identity};
+    use tokio::net::{UnixListener, UnixStream};
+
+    pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+        let socket = directory().join("sandbox.sock");
+        let listener = bind(&socket)?;
+
+        // `Local` runs a process on this machine. `Bwrap` is the same example with a real boundary
+        // behind it, and its `open` is where a host without bubblewrap is refused rather than quietly
+        // unconfined.
+        let sandbox = Sandbox::new(Local::new());
+        // The capabilities are the host's own, so an operator sees what a client will be told before
+        // any boundary is opened.
+        println!(
+            "serving on {} (filesystem bounds: {})",
+            socket.display(),
+            sandbox.capabilities().enforcement.filesystem_bounds
+        );
+        let endpoint = Arc::new(Endpoint::new(sandbox));
+
+        let mut signals =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let endpoint = Arc::clone(&endpoint);
+                    tokio::spawn(async move {
+                        if let Err(error) = serve_peer(&endpoint, stream).await {
+                            eprintln!("a connection ended: {error}");
+                        }
+                    });
+                }
+                _ = signals.recv() => {
+                    println!("SIGTERM: no more connections, closing every boundary");
+                    break;
+                }
+            }
+        }
+        // A boundary is closed when its client asks, or when the endpoint is dropped with it; the
+        // accept loop stopping is what makes "no new boundary" true from here on. The socket file is
+        // removed so the next start does not have to be the one that cleans up after this one.
+        drop(endpoint);
+        let _ = std::fs::remove_file(&socket);
+        Ok(())
+    }
+
+    /// Where the socket lives: one directory, private to this user.
+    fn directory() -> PathBuf {
+        std::env::temp_dir().join("purr-kit-serve")
+    }
+
+    /// Bind the socket, removing a stale one left by a crash, with the directory and the file private.
+    fn bind(socket: &Path) -> std::io::Result<UnixListener> {
+        use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+
+        if let Some(parent) = socket.parent() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700).create(parent)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+        if let Ok(metadata) = std::fs::symlink_metadata(socket) {
+            // Only a socket is removed: a stale file is what a crash leaves, and deleting anything
+            // else would make starting this example a way to destroy somebody else's data.
+            if !metadata.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{} exists and is not a socket; not removing it",
+                        socket.display()
+                    ),
+                ));
+            }
+            std::fs::remove_file(socket)?;
+        }
+        let listener = UnixListener::bind(socket)?;
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        Ok(listener)
+    }
+
+    /// Serve one peer, under the identity its uid names.
+    ///
+    /// This is the whole of the ownership story: `serve` is handed bytes and cannot see a socket, so
+    /// the peer's credential is read here, where the connection was accepted. Two users on one socket
+    /// then get two identities, and neither can name the other's boundary.
+    async fn serve_peer(
+        endpoint: &Arc<Endpoint<Local>>,
+        stream: UnixStream,
+    ) -> purr_kit::error::Result<()> {
+        let identity = match stream.peer_cred() {
+            Ok(credential) => Identity::Named(format!("uid-{}", credential.uid())),
+            Err(_) => Identity::Anonymous,
+        };
+        endpoint.serve_as(stream, identity).await
+    }
+}
+
+#[cfg(unix)]
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    unix::run().await
+}
+
+/// The socket is a Unix transport, so a Windows build of the examples has nothing to demonstrate.
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("the serve example listens on a Unix socket; build it on Unix");
+}

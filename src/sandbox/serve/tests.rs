@@ -2,6 +2,10 @@
     clippy::unwrap_used,
     reason = "a test asserts, so a panic is how it reports the failure"
 )]
+#![expect(
+    clippy::expect_used,
+    reason = "a deadline that expires is the failure the test is looking for, so it is a panic too"
+)]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +41,11 @@ struct Calls {
     hold_close: AtomicBool,
     closing: Notify,
     released: Gate,
+    /// Set when a test wants a start parked, so a boundary can be replaced while a process is being
+    /// started under it.
+    hold_start: AtomicBool,
+    starting: Notify,
+    start_released: Gate,
 }
 
 /// A semaphore with no permits, which `Default` does not give and a test wants.
@@ -88,6 +97,16 @@ struct FakeManager {
 impl SessionManager for FakeManager {
     async fn start(&self, spec: SessionSpec) -> Result<Box<dyn Session>> {
         self.calls.started.lock().unwrap().push(spec.clone());
+        if self.calls.hold_start.load(Ordering::Relaxed) {
+            self.calls.starting.notify_waiters();
+            self.calls
+                .start_released
+                .0
+                .acquire()
+                .await
+                .unwrap()
+                .forget();
+        }
         Ok(Box::new(FakeSession {
             calls: Arc::clone(&self.calls),
             id: spec.id,
@@ -201,14 +220,61 @@ fn request(method: &str, path: &str, body: &str) -> String {
 }
 
 async fn call(endpoint: &Arc<Endpoint<Fake>>, request: &str) -> String {
-    let (mut client, server) = duplex(64 * 1024);
+    let (client, server) = duplex(64 * 1024);
     let serving = tokio::spawn({
         let endpoint = Arc::clone(endpoint);
         async move { endpoint.serve(server).await }
     });
+    exchange(client, serving, request).await
+}
+
+async fn call_as(endpoint: &Arc<Endpoint<Fake>>, identity: Identity, request: &str) -> String {
+    let (client, server) = duplex(64 * 1024);
+    let serving = tokio::spawn({
+        let endpoint = Arc::clone(endpoint);
+        async move { endpoint.serve_as(server, identity).await }
+    });
+    exchange(client, serving, request).await
+}
+
+async fn call_as_patient(
+    endpoint: &Arc<Endpoint<Fake>>,
+    identity: Identity,
+    request: &str,
+) -> String {
+    let (client, server) = duplex(64 * 1024);
+    let serving = tokio::spawn({
+        let endpoint = Arc::clone(endpoint);
+        async move { endpoint.serve_as(server, identity).await }
+    });
+    exchange_patient(client, serving, request).await
+}
+
+async fn exchange(
+    mut client: DuplexStream,
+    serving: tokio::task::JoinHandle<Result<()>>,
+    request: &str,
+) -> String {
     client.write_all(request.as_bytes()).await.unwrap();
     client.flush().await.unwrap();
     let response = read_response(&mut client).await;
+    serving.abort();
+    let _ = serving.await;
+    response
+}
+
+/// An exchange that may be held up on purpose: a test that parks a request must not be parked itself
+/// by a read with no answer coming.
+async fn exchange_patient(
+    mut client: DuplexStream,
+    serving: tokio::task::JoinHandle<Result<()>>,
+    request: &str,
+) -> String {
+    client.write_all(request.as_bytes()).await.unwrap();
+    client.flush().await.unwrap();
+    let response = timeout(Duration::from_secs(30), read_response(&mut client))
+        .await
+        .expect("the parked exchange never answered");
     serving.abort();
     let _ = serving.await;
     response
@@ -280,15 +346,33 @@ fn boundary() -> Confine {
 }
 
 async fn open(endpoint: &Arc<Endpoint<Fake>>, id: &str) -> String {
+    open_as(endpoint, Identity::Anonymous, id).await
+}
+
+async fn open_as(endpoint: &Arc<Endpoint<Fake>>, identity: Identity, id: &str) -> String {
     let body = serde_json::to_string(&crate::sandbox::proto::BoundaryRequest {
         confine: boundary(),
         id: Some(id.to_owned()),
     })
     .unwrap();
-    call(endpoint, &request("POST", "/v1/boundaries", &body)).await
+    call_as(
+        endpoint,
+        identity,
+        &request("POST", "/v1/boundaries", &body),
+    )
+    .await
 }
 
 async fn start(endpoint: &Arc<Endpoint<Fake>>, boundary: &str, id: &str) -> String {
+    start_as(endpoint, Identity::Anonymous, boundary, id).await
+}
+
+async fn start_as(
+    endpoint: &Arc<Endpoint<Fake>>,
+    identity: Identity,
+    boundary: &str,
+    id: &str,
+) -> String {
     let body = serde_json::to_string(&crate::sandbox::proto::SessionRequest {
         boundary: boundary.to_owned(),
         spec: SessionSpec {
@@ -302,7 +386,7 @@ async fn start(endpoint: &Arc<Endpoint<Fake>>, boundary: &str, id: &str) -> Stri
         },
     })
     .unwrap();
-    call(endpoint, &request("POST", "/v1/sessions", &body)).await
+    call_as(endpoint, identity, &request("POST", "/v1/sessions", &body)).await
 }
 
 #[tokio::test]
@@ -807,11 +891,215 @@ async fn a_close_does_not_remove_the_session_that_replaced_it() {
     );
 }
 
+/// A boundary another identity opened does not exist as far as this one can tell, so every route
+/// that names it answers the same refusal and nothing reaches the backend.
+#[tokio::test]
+async fn an_identity_cannot_name_another_identitys_boundary() {
+    let (endpoint, calls) = endpoint();
+    let a = || Identity::Named("a".to_owned());
+    let b = || Identity::Named("b".to_owned());
+    assert_eq!(status(&open_as(&endpoint, a(), "build").await), 200);
+    assert_eq!(
+        status(&start_as(&endpoint, a(), "build", "first").await),
+        200
+    );
+
+    let session = "/v1/sessions/first";
+    let input = format!("{session}/input");
+    let input_close = format!("{session}/input/close");
+    let output = format!("{session}/output");
+    let terminate = format!("{session}/terminate");
+    let start_body = serde_json::to_string(&crate::sandbox::proto::SessionRequest {
+        boundary: "build".to_owned(),
+        spec: SessionSpec {
+            id: "intruder".to_owned(),
+            ..SessionSpec::default()
+        },
+    })
+    .unwrap();
+    let routes = [
+        ("GET", session.to_owned()),
+        ("POST", input),
+        ("POST", input_close),
+        ("GET", output.clone()),
+        ("POST", terminate),
+        ("DELETE", session.to_owned()),
+        ("POST", "/v1/sessions".to_owned()),
+        ("DELETE", "/v1/boundaries/build".to_owned()),
+    ];
+    for (method, path) in routes {
+        let answer = if path == "/v1/sessions" {
+            call_as(&endpoint, b(), &request(method, &path, &start_body)).await
+        } else {
+            call_as(&endpoint, b(), &request(method, &path, "")).await
+        };
+        assert_eq!(status(&answer), 403, "{method} {path} was not refused");
+        let error = failure(&answer);
+        assert_eq!(error.kind, "denied", "{method} {path}");
+        assert_eq!(error.field.as_deref(), Some("id"), "{method} {path}");
+    }
+
+    // Reading the owner's own state proves the refusals were a policy, not a broken endpoint.
+    let state = call_as(&endpoint, a(), &request("GET", session, "")).await;
+    assert_eq!(status(&state), 200);
+    assert_eq!(
+        status(&call_as(&endpoint, a(), &request("GET", &output, "")).await),
+        200
+    );
+    assert!(
+        calls.started.lock().unwrap().len() == 1,
+        "a refused start still reached the backend"
+    );
+}
+
+/// A session's owner is its boundary's owner, so a second identity that knows the session id still
+/// reaches nothing, while the identity that opened the boundary keeps the session.
+#[tokio::test]
+async fn a_reopened_boundary_owns_the_sessions_under_its_id() {
+    let (endpoint, _) = endpoint();
+    let a = Identity::Named("a".to_owned());
+    let b = Identity::Named("b".to_owned());
+    assert_eq!(status(&open_as(&endpoint, a.clone(), "build").await), 200);
+    assert_eq!(
+        status(&start_as(&endpoint, a.clone(), "build", "first").await),
+        200
+    );
+
+    // Closing the boundary ends what lived in it, so both ids are free for the next owner.
+    assert_eq!(
+        status(
+            &call_as(
+                &endpoint,
+                a.clone(),
+                &request("DELETE", "/v1/boundaries/build", "")
+            )
+            .await
+        ),
+        204
+    );
+    assert_eq!(status(&open_as(&endpoint, b.clone(), "build").await), 200);
+    assert_eq!(
+        status(&start_as(&endpoint, b.clone(), "build", "first").await),
+        200
+    );
+
+    let denied = call_as(
+        &endpoint,
+        a,
+        &request("GET", "/v1/sessions/first/output", ""),
+    )
+    .await;
+    assert_eq!(
+        status(&denied),
+        403,
+        "the old owner read the new owner's session"
+    );
+    assert_eq!(failure(&denied).kind, "denied");
+    assert_eq!(failure(&denied).field.as_deref(), Some("id"));
+
+    let read = call_as(
+        &endpoint,
+        b,
+        &request("GET", "/v1/sessions/first/output", ""),
+    )
+    .await;
+    assert_eq!(status(&read), 200);
+}
+
+/// `Anonymous` is an identity, not a wildcard: it owns what anonymous opened and nothing else.
+#[tokio::test]
+async fn an_anonymous_boundary_belongs_to_anonymous() {
+    let (endpoint, _) = endpoint();
+    open(&endpoint, "build").await;
+    start(&endpoint, "build", "first").await;
+
+    let named = Identity::Named("b".to_owned());
+    for (method, path) in [
+        ("GET", "/v1/sessions/first/output"),
+        ("DELETE", "/v1/sessions/first"),
+        ("DELETE", "/v1/boundaries/build"),
+    ] {
+        let denied = call_as(&endpoint, named.clone(), &request(method, path, "")).await;
+        assert_eq!(status(&denied), 403, "{method} {path} was not refused");
+        assert_eq!(failure(&denied).kind, "denied", "{method} {path}");
+        assert_eq!(
+            failure(&denied).field.as_deref(),
+            Some("id"),
+            "{method} {path}"
+        );
+    }
+
+    let written = call(
+        &endpoint,
+        &request("POST", "/v1/sessions/first/input", "ping"),
+    )
+    .await;
+    assert_eq!(status(&written), 204);
+}
+
+/// Ownership is checked before the close-replacement logic, so another identity cannot touch a close
+/// that is in flight, and the owner's own close still keeps the session that replaced it.
+#[tokio::test]
+async fn another_identity_cannot_touch_a_close_that_is_in_flight() {
+    let (endpoint, calls) = endpoint();
+    calls.hold_close.store(true, Ordering::Relaxed);
+    let a = Identity::Named("a".to_owned());
+    let b = Identity::Named("b".to_owned());
+    open_as(&endpoint, a.clone(), "build").await;
+    start_as(&endpoint, a.clone(), "build", "once").await;
+    wait_for_exit_as(&endpoint, a.clone(), "once").await;
+
+    let closing = calls.closing.notified();
+    tokio::pin!(closing);
+    closing.as_mut().enable();
+    let removing = {
+        let endpoint = Arc::clone(&endpoint);
+        let a = a.clone();
+        tokio::spawn(async move {
+            call_as(&endpoint, a, &request("DELETE", "/v1/sessions/once", "")).await
+        })
+    };
+    closing.await;
+
+    let started = start_as(&endpoint, a.clone(), "build", "once").await;
+    assert_eq!(status(&started), 200, "the ended session never came free");
+
+    let denied = call_as(&endpoint, b, &request("DELETE", "/v1/sessions/once", "")).await;
+    assert_eq!(status(&denied), 403);
+    assert_eq!(failure(&denied).kind, "denied");
+    assert_eq!(failure(&denied).field.as_deref(), Some("id"));
+
+    calls.released.0.add_permits(1);
+    let removed = removing.await.unwrap();
+    assert_eq!(
+        status(&removed),
+        409,
+        "a close of the old session answered for the new one"
+    );
+    assert_eq!(failure(&removed).field.as_deref(), Some("id"));
+
+    let alive = call_as(&endpoint, a, &request("GET", "/v1/sessions/once", "")).await;
+    assert_eq!(
+        status(&alive),
+        200,
+        "the session that replaced the closed one was dropped with it"
+    );
+}
+
 /// Wait until the endpoint records an exit for a session, so its id is free again.
 async fn wait_for_exit(endpoint: &Arc<Endpoint<Fake>>, id: &str) {
+    wait_for_exit_as(endpoint, Identity::Anonymous, id).await;
+}
+
+async fn wait_for_exit_as(endpoint: &Arc<Endpoint<Fake>>, identity: Identity, id: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let state = call(endpoint, &request("GET", &format!("/v1/sessions/{id}"), "")).await;
+        let state = call_as(
+            endpoint,
+            identity.clone(),
+            &request("GET", &format!("/v1/sessions/{id}"), ""),
+        )
+        .await;
         let state: crate::sandbox::proto::SessionState =
             serde_json::from_str(body(&state)).unwrap();
         if state.exit.is_some() {
@@ -823,4 +1111,100 @@ async fn wait_for_exit(endpoint: &Arc<Endpoint<Fake>>, id: &str) {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// A start that outlives its boundary must not be registered under the boundary that replaced it.
+///
+/// The window is real: `close_boundary` removes its entry before awaiting `close`, so while
+/// `manager.start` is awaiting a process, another identity can open the same id. Registering then
+/// would hand the new owner the old owner's process, because a session's owner is read through its
+/// boundary.
+#[tokio::test]
+async fn a_start_cannot_join_a_boundary_that_replaced_the_authorized_one() {
+    let (endpoint, calls) = endpoint();
+    let a = Identity::Named("a".to_owned());
+    let b = Identity::Named("b".to_owned());
+    open_as(&endpoint, a.clone(), "build").await;
+
+    calls.hold_start.store(true, Ordering::Relaxed);
+    let starting = calls.starting.notified();
+    tokio::pin!(starting);
+    starting.as_mut().enable();
+    let pending = {
+        let endpoint = Arc::clone(&endpoint);
+        let a = a.clone();
+        tokio::spawn(async move {
+            call_as_patient(
+                &endpoint,
+                a,
+                &request(
+                    "POST",
+                    "/v1/sessions",
+                    &serde_json::to_string(&crate::sandbox::proto::SessionRequest {
+                        boundary: "build".to_owned(),
+                        spec: SessionSpec {
+                            id: "late".to_owned(),
+                            argv: vec!["echo".to_owned(), "hi".to_owned()],
+                            tty: false,
+                            rows: 0,
+                            cols: 0,
+                            stdin: true,
+                            options: ExecOptions::default(),
+                        },
+                    })
+                    .unwrap(),
+                ),
+            )
+            .await
+        })
+    };
+    starting.await;
+    // Only the start under test parks, not every start the fixture makes afterwards.
+    calls.hold_start.store(false, Ordering::Relaxed);
+
+    let closed = call_as(
+        &endpoint,
+        a.clone(),
+        &request("DELETE", "/v1/boundaries/build", ""),
+    )
+    .await;
+    assert_eq!(status(&closed), 204);
+    open_as(&endpoint, b.clone(), "build").await;
+
+    calls.start_released.0.add_permits(1);
+    let started = tokio::time::timeout(Duration::from_secs(30), pending)
+        .await
+        .expect("the parked start never finished")
+        .unwrap();
+    assert_eq!(
+        status(&started),
+        409,
+        "a start under a replaced boundary answered as if nothing had changed: {started}"
+    );
+    assert_eq!(failure(&started).kind, "conflict");
+    assert_eq!(failure(&started).field.as_deref(), Some("boundary"));
+    assert_eq!(
+        calls.closes.load(Ordering::Relaxed),
+        1,
+        "the process that was started anyway must be closed, not abandoned"
+    );
+
+    for identity in [a, b.clone()] {
+        let answer = call_as(
+            &endpoint,
+            identity.clone(),
+            &request("GET", "/v1/sessions/late", ""),
+        )
+        .await;
+        assert_eq!(
+            status(&answer),
+            404,
+            "the session was registered under a boundary that replaced its own: {answer}"
+        );
+    }
+
+    // The replacement boundary is still usable by its own owner, which is what a caller who
+    // legitimately reuses an id needs.
+    let fresh = start_as(&endpoint, b, "build", "late").await;
+    assert_eq!(status(&fresh), 200, "{fresh}");
 }

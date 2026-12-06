@@ -93,7 +93,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              Backend · Sandbox · Credential
              proto/   CapabilityReport · BoundaryRequest · BoundaryAnswer
                       SessionRequest · SessionAnswer · SessionState · OutputPage · Failure
-             serve/   Endpoint           one sandbox, answered over one connection
+             serve/   Endpoint · Identity  one sandbox, answered over one connection, for one identity
              host/    Local              a process on this machine, confined by nothing
                       Bwrap              mounts and a network namespace drawn by bubblewrap
                       Remote             one boundary on the far side of a connection
@@ -131,13 +131,14 @@ inference/driver/    Auth              a credential shape: a bearer token, or a 
                      anthropic         one conversation, whole or streamed: prose, tool calls, thinking
 sandbox/proto/       mod               the protocol version and the header both halves carry
                      capability        what an endpoint can enforce, as the endpoint reports it
-                     credential        what a client proves it is, and the two kinds a target may carry
+                     credential        how a client on the same machine proves it may use an endpoint
                      boundary          a boundary request, and the id it is answered with
                      session           a session request, its answer and its state
                      output            one page: chunks, the cursor past them, and what was lost
                      failure           the one error, with a kind the wire spells
-sandbox/serve/       route             the routes, their statuses, and the endpoint's refusals
+sandbox/serve/       route             the routes, their statuses, the endpoint's refusals, and who owns a boundary
                      state             the boundaries and the sessions one endpoint holds open
+                     identity          who a connection serves, as the application that accepted it knows
 sandbox/host/        supervisor        one process per session: its pipes, its log by cursor, its exit, its lifecycle
                       managed           the manager whose lifetime is also its egress transport's
                      proxy             the host-side egress proxy behind AllowList and Proxy: policy, request parsing, relay
@@ -430,9 +431,17 @@ implementation that is not enabled out of the dependency graph entirely.
 and every optional dependency must be named by a feature as `dep:`, so none can sit in the manifest
 unreachable.
 
-`tokio` is also a development dependency for `#[tokio::test]`. Anything else arrives with an
-implementation, is named by a feature, and is compiled only when that feature is on: there is no
-implementation in this crate that an always-on core build carries.
+`tokio` is also a development dependency for `#[tokio::test]`. Two more are development-only, and
+exist for one test: `tests/remote_tls.rs` needs a handshake it can observe rather than a client it can
+build, so it terminates TLS on its own listener and mints the certificate that listener presents.
+
+| Crate (dev)    | Why                                                                                                                                                                                                                   |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tokio-rustls` | The server half of `tests/remote_tls.rs`. Default features are off because that set links aws-lc-rs, and the test only needs the provider `rustls` already names.                                                     |
+| `rcgen`        | The certificate that test presents and trusts. A committed fixture would be a key in the tree and an expiry date in the future; minting one per run keeps both out. Neither is a production dependency of this crate. |
+
+Anything else arrives with an implementation, is named by a feature, and is compiled only when that
+feature is on: there is no implementation in this crate that an always-on core build carries.
 
 One host is a process host, not a sandbox: `local` declares every boundary it cannot keep as `false`,
 and `Sandbox::open` therefore refuses a confinement it would only pretend to enforce. A host appears
@@ -610,14 +619,23 @@ because a caller who assumed it is the one it would surprise:
 
 - **A boundary does not outlive the connection that opened it.** It lives in the endpoint's memory,
   so a restart of the server loses it and a client that reconnects has to open another.
-- **Two clients do not see each other's sessions.** The protocol has no route that lists them, so
-  `SessionManager::list` answers with an empty list — which is the seam's own word for "no reliable
-  source" rather than a claim that no session is running.
-- **Nothing about the wire is a security boundary.** The endpoint compares a bearer token when it is
+- **One identity does not reach another's boundary or sessions.** A boundary records the identity that
+  opened it, a session belongs to its boundary's owner, and every route that names either answers
+  `403` to another identity before the route's own rules run. `SessionManager::list` still answers
+  with an empty list because the protocol has no route that lists sessions — the seam's own word for
+  "no reliable source" rather than a claim that none is running. A start that outlives its boundary is
+  refused and the process closed, rather than registered under the boundary that replaced it: a close
+  removes its entry before awaiting, so an id can change hands while a process is being started, and
+  what is compared is the manager that was authorized, not the id.
+- **The wire is not a security boundary by itself.** The endpoint compares a bearer token when it is
   given one, and plain HTTP is refused off loopback because a token and a boundary request must not
-  cross a network in the clear; TLS, if it is wanted, is the caller's, by handing `Endpoint::serve` a
-  stream it wrapped itself. A Unix socket's peer credentials are likewise the server half's caller's
-  business, because `serve` is given bytes and no peer.
+  cross a network in the clear; TLS, if it is wanted, is the caller's, by handing `Endpoint::serve_as`
+  a stream it wrapped itself. A Unix socket's peer credentials are likewise the server half's
+  caller's business, because `serve_as` is given bytes and no peer. What the endpoint does keep is
+  ownership: a connection serves as the `Identity` its caller named, and another identity's boundary
+  is refused with `403` rather than hidden, because hiding it would be a second policy and `401` is
+  the gateway's answer to a request that never reached here. A deployed endpoint is authenticated by
+  the gateway in front of it; `Credential` is for a client on the same machine.
 - **A pty, a deadline and a disk ceiling are still the far host's to refuse.** The protocol carries
   the same `SessionSpec` and `Confine` the in-process hosts take, so a session the endpoint's host
   cannot run is refused there, with the same `kind` a local caller would see.
