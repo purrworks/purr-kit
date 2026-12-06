@@ -104,8 +104,9 @@ questions differently.
 
 ## Examples
 
-Each directory under `examples/` is a program with its own README. The gate compiles every target and
-runs none of them: the ones that need a key or a package say so.
+Each directory under `examples/` is a program with its own README. The gate compiles every target, and
+`make examples` also runs `tools`, `skills` and `persona`, which need neither a key nor a network. The
+examples that need a live key or an external package are compiled but not run in the gate.
 
 | Example                  | Command                                                                                                                               | What it shows                                                                                                                                                                                                                     |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -129,7 +130,7 @@ between releases are in [CHANGELOG.md](https://github.com/purrworks/purr-kit/blo
 
 ## Status
 
-`0.1.0-rc.1`, the first release candidate. Module names and shapes may still move
+`0.1.0-rc.2`, the second release candidate. Module names and shapes may still move
 before `0.1.0`; moving a type between modules is a re-export.
 
 Built by [purrworks](https://github.com/purrworks).

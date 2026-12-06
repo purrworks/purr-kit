@@ -1,6 +1,6 @@
 [package]
 name = "purr-kit"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
@@ -27,9 +27,8 @@ exclude = [
     "rust-toolchain.toml",
 ]
 
-# docs.rs builds with the feature set a reader arrives with, and the default set is empty. Without this
-# the one implementation that ships — the directory catalogue — would be missing from the documentation
-# for the crate, which is the only place a reader looks for it.
+# docs.rs builds every implementation, because the default set is empty and a reader who arrived at
+# the default build would otherwise find none of the drivers, hosts, indexes or sources documented.
 [package.metadata.docs.rs]
 all-features = true
 
