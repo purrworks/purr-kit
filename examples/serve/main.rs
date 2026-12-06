@@ -1,31 +1,41 @@
 //! Serve one sandbox over a Unix socket, with an identity per peer.
 //!
-//! Run with `cargo run --example serve --features sandbox-local,sandbox-serve` (Linux with bubblewrap
-//! installed: `--features sandbox-bwrap,sandbox-serve` confines for real). This is an example and not
-//! a daemon: the accept loop, the socket's hygiene and shutdown belong to whoever runs it, which is
-//! the division `sandbox::serve` keeps. A production deployment puts a gateway in front of it, and
-//! that gateway is what authenticates a caller.
+//! Run with `cargo run --example serve --features sandbox-local,sandbox-serve`. A build with
+//! `sandbox-local,sandbox-bwrap,sandbox-serve` serves with bubblewrap instead of `Local`, which is
+//! what makes the client's `--confined` request enforceable. This is an example and not a daemon:
+//! the accept loop, the socket's hygiene and shutdown belong to whoever runs it, which is the
+//! division `sandbox::serve` keeps. A production deployment puts a gateway in front of it, and that
+//! gateway is what authenticates a caller.
 
 #[cfg(unix)]
 mod unix {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use purr_kit::sandbox::Sandbox;
+    // The module is gated on Linux as well as the feature, so a macOS build with `--all-features`
+    // has the feature on and no `Bwrap` to name. The example follows the same condition.
+    #[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+    use purr_kit::sandbox::host::bwrap::Bwrap;
+    #[cfg(not(all(feature = "sandbox-bwrap", target_os = "linux")))]
     use purr_kit::sandbox::host::local::Local;
     use purr_kit::sandbox::serve::{Endpoint, Identity};
+    use purr_kit::sandbox::{Backend, Sandbox};
     use tokio::net::{UnixListener, UnixStream};
 
-    pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let socket = directory().join("sandbox.sock");
         let listener = bind(&socket)?;
 
-        // `Local` runs a process on this machine. `Bwrap` is the same example with a real boundary
-        // behind it, and its `open` is where a host without bubblewrap is refused rather than quietly
-        // unconfined.
+        // `Local` runs a process on this machine and confines nothing. A build that enables
+        // `sandbox-bwrap` serves with a real boundary instead, and its `open` is where a host without
+        // bubblewrap is refused rather than quietly unconfined.
+        #[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+        let sandbox = Sandbox::new(Bwrap::new());
+        #[cfg(not(all(feature = "sandbox-bwrap", target_os = "linux")))]
         let sandbox = Sandbox::new(Local::new());
         // The capabilities are the host's own, so an operator sees what a client will be told before
-        // any boundary is opened.
+        // any boundary is opened. `filesystem_bounds` is what the mechanism can enforce, not a probe of
+        // this machine: bubblewrap is checked when the first boundary is opened.
         println!(
             "serving on {} (filesystem bounds: {})",
             socket.display(),
@@ -47,14 +57,17 @@ mod unix {
                     });
                 }
                 _ = signals.recv() => {
-                    println!("SIGTERM: no more connections, closing every boundary");
+                    println!("SIGTERM: no more connections; sessions already started keep running");
                     break;
                 }
             }
         }
-        // A boundary is closed when its client asks, or when the endpoint is dropped with it; the
-        // accept loop stopping is what makes "no new boundary" true from here on. The socket file is
-        // removed so the next start does not have to be the one that cleans up after this one.
+        // The accept loop stopping is what makes "no new boundary" true from here on. Dropping the
+        // endpoint does not end a session that is already running: the child belongs to the host, not
+        // to this accept loop, so stopping here leaves it to init. An operator that wants the process
+        // tree to go with the endpoint has to reap it, which is one of the things that makes this an
+        // example rather than a daemon. The socket file is removed so the next start does not have to
+        // be the one that cleans up after this one.
         drop(endpoint);
         let _ = std::fs::remove_file(&socket);
         Ok(())
@@ -98,14 +111,19 @@ mod unix {
     /// This is the whole of the ownership story: `serve` is handed bytes and cannot see a socket, so
     /// the peer's credential is read here, where the connection was accepted. Two users on one socket
     /// then get two identities, and neither can name the other's boundary.
-    async fn serve_peer(
-        endpoint: &Arc<Endpoint<Local>>,
+    async fn serve_peer<B: Backend + 'static>(
+        endpoint: &Arc<Endpoint<B>>,
         stream: UnixStream,
     ) -> purr_kit::error::Result<()> {
-        let identity = match stream.peer_cred() {
-            Ok(credential) => Identity::Named(format!("uid-{}", credential.uid())),
-            Err(_) => Identity::Anonymous,
-        };
+        // Refused rather than shared: `Anonymous` for every peer whose credential could not be read
+        // would put them all in one identity, and one of them could name the other's boundary.
+        let credential = stream.peer_cred().map_err(|error| {
+            purr_kit::error::Error::denied(format!(
+                "the peer's uid could not be read, so this connection has no identity: {error}"
+            ))
+            .at("peer")
+        })?;
+        let identity = Identity::Named(format!("uid-{}", credential.uid()));
         endpoint.serve_as(stream, identity).await
     }
 }

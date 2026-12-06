@@ -222,6 +222,33 @@ name = "serve-client"
 path = "examples/serve/client.rs"
 required-features = ["sandbox-remote"]
 
+# A skills root is data: the directory index parses frontmatter and leaves each body where it is.
+[[example]]
+name = "skills"
+path = "examples/skills/main.rs"
+required-features = ["skill-directory"]
+
+# Two tools and a registry, all core: no feature, because a tool is a value rather than a binding.
+[[example]]
+name = "tools"
+path = "examples/tools/main.rs"
+required-features = []
+
+# An MCP server is a child process this crate does not ship: the example names a public one and says
+# what to install, so a machine without it reads a refusal rather than a panic.
+[[example]]
+name = "mcp"
+path = "examples/mcp/main.rs"
+required-features = ["mcp"]
+
+# The acceptance example: every seam of an agent assembled by the application, with a scripted
+# provider so the run needs no key. `sandbox-local` is the host it can always build; `skill-directory`
+# is where the persona's instructions come from.
+[[example]]
+name = "persona"
+path = "examples/persona/main.rs"
+required-features = ["skill-directory", "sandbox-local"]
+
 [[bench]]
 name = "mcp"
 harness = false

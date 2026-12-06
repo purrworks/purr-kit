@@ -1,0 +1,3 @@
+A note from the workspace.
+
+The persona's read_file tool can see this because the application provided the files capability.
