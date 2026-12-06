@@ -54,8 +54,13 @@ async fn a_seatbelt_boundary_confines_a_session_reached_over_the_wire() {
         return;
     }
     tokio::time::timeout(Duration::from_secs(120), async {
-        let dir =
-            std::env::temp_dir().join(format!("purr-kit-remote-seatbelt-{}", std::process::id()));
+        // Not `temp_dir`: that answers `/var/folders/…`, and `/var` is a symlink to `/private/var`.
+        // The profile's grants are subpaths of the spelling it is given, so a directory reached
+        // through a symlink would be granted under one name and used under the other. The repository's
+        // own `target` is where `seatbelt_host.rs` puts its writable directory for the same reason.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("purr-kit-remote-seatbelt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let host = Seatbelt::new();
         let mut read: Vec<String> = host
