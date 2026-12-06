@@ -12,9 +12,11 @@ mod unix {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    #[cfg(feature = "sandbox-bwrap")]
+    // The module is gated on Linux as well as the feature, so a macOS build with `--all-features`
+    // has the feature on and no `Bwrap` to name. The example follows the same condition.
+    #[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
     use purr_kit::sandbox::host::bwrap::Bwrap;
-    #[cfg(not(feature = "sandbox-bwrap"))]
+    #[cfg(not(all(feature = "sandbox-bwrap", target_os = "linux")))]
     use purr_kit::sandbox::host::local::Local;
     use purr_kit::sandbox::serve::{Endpoint, Identity};
     use purr_kit::sandbox::{Backend, Sandbox};
@@ -27,9 +29,9 @@ mod unix {
         // `Local` runs a process on this machine and confines nothing. A build that enables
         // `sandbox-bwrap` serves with a real boundary instead, and its `open` is where a host without
         // bubblewrap is refused rather than quietly unconfined.
-        #[cfg(feature = "sandbox-bwrap")]
+        #[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
         let sandbox = Sandbox::new(Bwrap::new());
-        #[cfg(not(feature = "sandbox-bwrap"))]
+        #[cfg(not(all(feature = "sandbox-bwrap", target_os = "linux")))]
         let sandbox = Sandbox::new(Local::new());
         // The capabilities are the host's own, so an operator sees what a client will be told before
         // any boundary is opened.
