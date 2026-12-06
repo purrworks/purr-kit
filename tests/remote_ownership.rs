@@ -84,12 +84,17 @@ impl Socket {
     fn bind() -> Self {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
+        // A counter as well as the clock: two tests run in one process, and macOS's clock is
+        // coarser than a nanosecond, so two bindings in the same instant read the same directory
+        // and the second one finds a socket already there.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let directory =
-            std::env::temp_dir().join(format!("purr-peer-{}-{unique}", std::process::id()));
+            std::env::temp_dir().join(format!("purr-peer-{}-{unique}-{nonce}", std::process::id()));
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
