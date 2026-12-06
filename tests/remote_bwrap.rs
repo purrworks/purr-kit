@@ -55,6 +55,19 @@ fn find_program(name: &str) -> Option<PathBuf> {
         .and_then(|found| found.canonicalize().ok())
 }
 
+/// The program, or a skip — a failure when the gate says these tools have to be here.
+fn skip(name: &str) -> Option<PathBuf> {
+    let found = find_program(name);
+    if found.is_none() {
+        assert!(
+            std::env::var_os("PURR_KIT_REQUIRE_TOOLS").is_none(),
+            "`{name}` is not on PATH and PURR_KIT_REQUIRE_TOOLS is set: this test has to run here"
+        );
+        println!("skipping: `{name}` was not found, so this test cannot run");
+    }
+    found
+}
+
 /// A boundary that cannot write and cannot reach the network.
 fn confined() -> Confine {
     Confine {
@@ -75,8 +88,7 @@ async fn one_endpoint_serves_boundaries_that_do_not_agree() {
     // The reason a boundary is a resource rather than a setting on a session: one endpoint holds a
     // sealed boundary and a writable one at the same time, and a session in each gets what its own
     // boundary promised.
-    let Some(bwrap) = find_program("bwrap") else {
-        println!("skipping: `bwrap` was not found, so this test cannot run");
+    let Some(bwrap) = skip("bwrap") else {
         return;
     };
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -168,8 +180,7 @@ async fn read_stdout(session: &dyn Session) -> String {
 
 #[tokio::test]
 async fn a_real_bwrap_boundary_confines_a_session_reached_over_the_wire() {
-    let Some(bwrap) = find_program("bwrap") else {
-        println!("skipping: `bwrap` was not found, so this test cannot run");
+    let Some(bwrap) = skip("bwrap") else {
         return;
     };
     tokio::time::timeout(Duration::from_secs(120), async {

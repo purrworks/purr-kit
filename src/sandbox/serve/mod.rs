@@ -86,6 +86,10 @@ impl<B: Backend + 'static> Endpoint<B> {
         });
         http1::Builder::new()
             .keep_alive(true)
+            // A caller that finishes its request and shuts its write side is still owed an answer;
+            // without this, hyper reads the EOF as the end of the connection and drops the response,
+            // which a client sees as a connection closed with nothing in it.
+            .half_close(true)
             .serve_connection(TokioIo::new(io), service)
             .await
             .map_err(|error| {

@@ -250,6 +250,40 @@ async fn call_as_patient(
     exchange_patient(client, serving, request).await
 }
 
+/// The client writes its request, shuts its own write side, and still expects the answer.
+///
+/// This is what `socat -`, a shell pipeline or any HTTP/1.1 client that closes after sending does, and
+/// hyper's default is to read the EOF as the end of the connection and drop the response it had not
+/// written yet — a caller then sees a closed connection with nothing in it. `tests/bwrap_host.rs`
+/// found it first, through the egress proxy, and only on a machine that actually has `socat`.
+#[tokio::test]
+async fn a_client_that_shuts_its_write_side_still_gets_the_answer() {
+    let (endpoint, calls) = endpoint();
+    let (mut client, server) = duplex(64 * 1024);
+    let serving = tokio::spawn({
+        let endpoint = Arc::clone(&endpoint);
+        async move { endpoint.serve(server).await }
+    });
+
+    let request = request("GET", "/v1/capabilities", "");
+    client.write_all(request.as_bytes()).await.unwrap();
+    client.flush().await.unwrap();
+    // A half close, not a drop: the request is complete and the response has not been read yet.
+    client.shutdown().await.unwrap();
+
+    let response = read_response(&mut client).await;
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "the request was complete, so the answer owes nothing to the write side: {response:?}"
+    );
+    assert!(
+        calls.boundaries.lock().unwrap().is_empty(),
+        "a capability request opens no boundary"
+    );
+    serving.abort();
+    let _ = serving.await;
+}
+
 async fn exchange(
     mut client: DuplexStream,
     serving: tokio::task::JoinHandle<Result<()>>,

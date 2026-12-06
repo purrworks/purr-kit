@@ -305,6 +305,11 @@ pub(in crate::sandbox::host) async fn serve(
         // request a client pipelined behind the first, and in `Proxy` mode that request would name
         // a destination no rule here ever saw.
         .keep_alive(false)
+        // A client that finishes its request and shuts down its write side — `socat -`, a shell
+        // pipeline, any HTTP/1.1 client that closes after sending — is still owed an answer. Without
+        // this, hyper reads the EOF as the end of the connection and drops the response it was about
+        // to write, which a caller sees as a connection closed with nothing in it.
+        .half_close(true)
         .max_header_size(HEADER_LIMIT)
         .serve_connection(TokioIo::new(client), service)
         // A `CONNECT` ends by handing the socket over rather than by answering twice, and this is

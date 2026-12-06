@@ -46,6 +46,13 @@ fn find_program(name: &str) -> Option<PathBuf> {
 fn skip(name: &str) -> Option<PathBuf> {
     let found = find_program(name);
     if found.is_none() {
+        // A skipped test is a pass, and the gate must not report one it did not run: CI installs the
+        // tools these tests drive and sets this variable, so a missing one there is a failure rather
+        // than a green line nobody reads.
+        assert!(
+            std::env::var_os("PURR_KIT_REQUIRE_TOOLS").is_none(),
+            "`{name}` is not on PATH and PURR_KIT_REQUIRE_TOOLS is set: this test has to run here"
+        );
         println!("skipping: `{name}` was not found on PATH, so this test cannot run");
     }
     found
