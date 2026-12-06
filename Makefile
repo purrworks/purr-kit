@@ -109,6 +109,7 @@ bench:
 	cargo bench --features sandbox-local --bench hosts -- --host=local
 	cargo bench --features sandbox-bwrap --bench hosts -- --host=bwrap
 	cargo bench --features sandbox-seatbelt --bench hosts -- --host=seatbelt
+	cargo bench --features sandbox-bwrap --bench proxy
 
 doc:
 	cargo doc --no-deps --no-default-features

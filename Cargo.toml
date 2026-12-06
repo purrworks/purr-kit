@@ -279,6 +279,11 @@ name = "hosts"
 harness = false
 
 [[bench]]
+name = "proxy"
+harness = false
+required-features = ["sandbox-bwrap"]
+
+[[bench]]
 name = "registry"
 harness = false
 
