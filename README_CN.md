@@ -13,31 +13,33 @@
 它没有循环、没有守护进程、没有存储、也没有会话。对话归应用所有，什么时候调模型、什么时候
 跑工具，由应用决定。
 
-一个 crate：核心是你总会拿到的那部分，实现由你选择开启。`default = []` 意味着核心只需要三个
-依赖；一个实现就是一个你亲手写下的 feature 名字，没写下的那个不在你的依赖图里。实现放在它服务的
-能力内部——`inference/driver/`、`sandbox/host/`、`skill/index/`——所以驱动绑的是供应商，沙箱宿主
+一个 crate：核心是你总会拿到的那部分，实现由你选择开启。实现放在它服务的能力内部——
+`inference/driver/`、`sandbox/host/`、`skill/index/`——所以驱动绑的是供应商，沙箱宿主
 绑的是平台，两者互不渗漏。
 
-目前真正带着九个实现：`skill-directory`，从 `SKILL.md` 目录读出的一份目录册；`openai`，走
-OpenAI responses 面回答一个文本回合、在图像端点上生成或修改一张图、在音频端点合成语音或
-转写一段录音、在 `POST /embeddings` 上把一批文档变成向量、在 `POST /decisions` 上把一批带类型的
-问题变成判定的驱动；`anthropic`，走 `POST /v1/messages` 回答一次对话（一次性或流式）、
-带工具调用、也带回放所需的思考的驱动；`sandbox-local`，一个沙箱宿主：它启动一个真实进程，
-给它一份白名单环境变量，按游标读它的输出，也能杀掉它——但它不限制任何东西，而这它是说出来的，
-不是装出来的；`sandbox-bwrap`，第二个宿主：它把读、写挂载、一个空根文件系统和一个网络命名空间
-交给 bubblewrap，并通过一个 Unix socket 上的宿主侧代理实现 `AllowList` 与 `Proxy`——读或写列表
-留空就是整个宿主，只读或可写，因为 `Files` 说空列表就是这个意思；`sandbox-seatbelt`，macOS 宿主：
-它把 `(deny default)` 加读写子路径组成的策略交给 `sandbox-exec`，并让同一个代理走一个环回端口——
-端口写在策略里，令牌由每个边界自己抽——因为 macOS 上没有把 Unix socket 桥出来的 `socat`；以及 `mcp`，
-把一个 MCP 服务器当作工具来源来用：子进程、一对流或一个 Streamable HTTP 端点；`sandbox-remote`，
-边界在连接另一头的沙箱宿主，以及 `sandbox-serve`，把那边的边界放上去的端点——同一套 HTTP/1.1 协议
-的两半，所以在这台机器上打开的 `Sandbox` 和跨一个 socket 打开的 `Sandbox` 由同一份代码驱动。
-这九个都是 feature：实现绑的是这个 crate 之外的东西，对沙箱相关的 feature 和 MCP 来源来说那个东西里
-就有一个运行时，所以启用它们就意味着跑在 tokio 上。`sandbox-bwrap` 还需要外部的 `bwrap` 二进制；`AllowList` 或 `Proxy`
-还需要边界内有 `socat`。它只为 Linux 目标编译：命名空间、挂载和 `bwrap` 本身都是内核的东西。
-`sandbox-seatbelt` 需要平台自己的 `sandbox-exec`，打开边界时会先探测它，并且只为 macOS 编译：
-别的平台不带上一个拒绝每一次会话的宿主，而是什么都不带。`tracing` 是第十个 feature：它不启用任何实现，
-只打开这个 crate 对自己工作发出的事件，而没有它时，每一条事件都展开成空。
+| Feature            | 绑定什么                                          | 增加什么                                                                                                                                                                    |
+| ------------------ | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`  | 一个装着 `SKILL.md` 的目录                        | `skill::index::Directory`：从 frontmatter 解析、用 BM25 排序的目录册；以及 `Live`，同一份目录册在锁外重建、整体换掉                                                         |
+| `openai`           | 某个供应商的 HTTP 端点                            | `inference::driver::openai`：responses 面上的一个文本回合（整段或流式）、图像、语音与转写、向量、判定                                                                       |
+| `anthropic`        | 某个供应商的对话端点                              | `inference::driver::anthropic`：`POST /v1/messages`，整段或流式，带工具调用和回放所需的思考                                                                                 |
+| `sandbox-local`    | 这台机器上的一个进程                              | 一个宿主：启动真实进程，给它白名单环境变量，按游标读输出，也能杀掉它——但它不限制任何东西，而这它是说出来的，不是装出来的                                                    |
+| `sandbox-bwrap`    | Linux 命名空间、挂载与 `bwrap` 二进制             | 一个宿主：把读、写挂载、空根文件系统和一个网络命名空间交给 bubblewrap，并通过 Unix socket 上的宿主侧代理实现 `AllowList` 与 `Proxy`；读或写列表留空就是整个宿主，只读或可写 |
+| `sandbox-seatbelt` | 由 `sandbox-exec` 执行的 macOS Seatbelt 策略      | 一个宿主：把 `(deny default)` 加读写子路径交给 `sandbox-exec`，并让同一个代理走一个环回端口和每个边界自己抽的令牌                                                           |
+| `sandbox-remote`   | 一条连到替边界作答的端点的连接                    | 远端这一对的客户端那一半：`Backend`、`SessionManager` 与 `Session`，工作是连接另一头的请求                                                                                  |
+| `sandbox-serve`    | 一条被接受的字节流，在上面回答 HTTP/1.1           | 远端这一对的服务端那一半：`sandbox::serve::Endpoint`，一个 `Sandbox` 回答的那些路由，每条连接为一种 `Identity` 作答                                                         |
+| `mcp`              | 一个 MCP 服务器：子进程、一对流或 Streamable HTTP | `tool::Mcp`：一个服务器的工具作为 `Source`；结果逐块映射，或者拒绝                                                                                                          |
+| `tracing`          | `tracing` crate，订阅者留给应用                   | 这个 crate 对自己工作发出的事件：时长、线上过了什么、派发之前做的决定，以及安静地成功了的工作                                                                               |
+
+一个 feature 就是一个你亲手写下的名字：`default = []` 意味着核心只需要三个依赖，而没写下的实现
+根本不在你的依赖图里。
+
+`sandbox-bwrap` 需要外部的 `bwrap` 二进制，`AllowList` 与 `Proxy` 模式还需要边界内有 `socat`
+和一个 shell；它只为 Linux 目标编译。`sandbox-seatbelt` 需要平台自己的 `sandbox-exec`，打开边界
+时会先探测它，只为 macOS 编译。平台不对的构建不会带上一个拒绝每一次会话的宿主，而是什么都不带。
+
+`sandbox-serve` 是端点那一半，不是宿主：它编译的是 `sandbox-remote` 连过去的那台 HTTP/1.1
+服务器，所以只调模型的构建不会背上一个服务器。`tracing` 不启用任何实现；它打开这个 crate
+对自己工作发出的事件，没有它时每一条都展开成空。
 
 ## 模块
 
@@ -89,6 +91,21 @@ feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也�
 
 允许几轮、工具调用是否并行、什么时候停，这些都是应用的策略。用 `ModelRequest`、
 `GenerateResponse`、`ToolResult` 拼出循环只需要几十行，而每个应用对这些问题的答案都不同。
+
+## 示例
+
+`examples/` 下的每个目录都是一个程序，各自带 README。检查会编译每一个目标，但一个都不运行：
+需要密钥或需要安装包的示例会自己说明。
+
+| 示例                     | 命令                                                                                                                                  | 展示什么                                                                                                                                                                      |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `openai`                 | `cargo run --example openai --features openai`                                                                                        | 一个文本回合、工具的往返、一次流式回答、一张图、一段合成语音、一段转写、两个向量和一个选择题；需要真实密钥。                                                                  |
+| `anthropic`              | `cargo run --example anthropic --features anthropic`                                                                                  | 一个端点、三次调用：一个文本回合、工具的往返，以及由帧拼装出的流式回答；需要真实密钥。                                                                                        |
+| `persona`                | `cargo run --example persona --features sandbox-local,skill-directory`                                                                | 验收示例：一个 persona、三个应用侧工具和一个四步循环，跑在脚本化的 provider 上，不需要密钥也不需要网络。                                                                      |
+| `serve` + `serve-client` | `cargo run --example serve --features sandbox-local,sandbox-serve`，然后 `cargo run --example serve-client --features sandbox-remote` | 一个通过 Unix socket 作答的沙箱，每条连接一种身份；以及一个客户端：打开边界，在上面跑一个会话。给客户端加 `-- --confined`，就是要求服务端宿主必须守住一条边界——守不住就拒绝。 |
+| `skills`                 | `cargo run --example skills --features skill-directory`                                                                               | 一个装着 `SKILL.md` 的目录读成目录册：名字、描述、警告，以及每段正文在哪。                                                                                                    |
+| `tools`                  | `cargo run --example tools`                                                                                                           | 两个工具和一个注册表，不用任何 feature：类型声明的能力、装配时发现的缺口，以及把失败的调用变成 `is_error` 内容。                                                              |
+| `mcp`                    | `cargo run --example mcp --features mcp`                                                                                              | 一个作为子进程启动的 MCP 服务器，工具通过 `Source` 列出；需要 `PATH` 上有 Node.js 和 `npx`。                                                                                  |
 
 ## 延伸阅读
 
