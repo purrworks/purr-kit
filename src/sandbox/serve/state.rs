@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
 
 use super::super::proto::Credential;
+use super::Identity;
 use crate::sandbox::{Backend, Confine, Sandbox, Session, SessionExit, SessionManager};
 
 /// Everything one endpoint owns across connections.
@@ -16,10 +17,12 @@ pub(super) struct State<B> {
     next_id: AtomicU64,
 }
 
-/// An open boundary: what it enforces, and the manager that runs what lives in it.
+/// An open boundary: what it enforces, the manager that runs what lives in it, and whose it is.
 pub(super) struct Boundary {
     pub(super) manager: Arc<dyn SessionManager>,
     pub(super) confine: Confine,
+    /// Who opened it; a session's owner is this field, read through its boundary id.
+    pub(super) owner: Identity,
 }
 
 /// One session, and the exit the watcher records when it ends.

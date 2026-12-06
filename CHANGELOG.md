@@ -51,11 +51,27 @@ caller has to act on is named with the shape it changed.
   because `ErrorKind` has no catch-all and a failure read as the wrong kind is worse than a refusal.
 
   What the pair does not promise is part of it: a boundary does not outlive the connection that opened
-  it, two clients do not see each other's sessions (`SessionManager::list` answers empty, the seam's
-  word for "no reliable source"), and the wire is not a security boundary — TLS and peer credentials
-  are the caller's. `sandbox-remote` names `reqwest`, `rustls`, `tokio` and `base64`; `sandbox-serve`
-  names `hyper`, `hyper-util`, `http-body-util`, `tokio` and the same `base64`, because the page's
-  encoding is the protocol's rather than either half's.
+  it, and `SessionManager::list` answers empty because the protocol has no route that lists sessions
+  — the seam's word for "no reliable source". The wire is not a security boundary by itself: TLS,
+  peer credentials and the gateway's authentication are the caller's, while the identity ownership
+  the endpoint does keep is the next entry. `sandbox-remote` names `reqwest`, `rustls`, `tokio` and
+  `base64`; `sandbox-serve` names `hyper`, `hyper-util`, `http-body-util`, `tokio` and the same
+  `base64`, because the page's encoding is the protocol's rather than either half's.
+
+- `sandbox::serve::Identity` and `Endpoint::serve_as`, the ownership rule of the remote pair. A
+  connection serves as the identity the application that accepted it named, because the gateway in
+  front of a deployed endpoint is what authenticated the caller and how it says so is the
+  application's business. A boundary records the identity that opened it, a session belongs to its
+  boundary's owner, and every route that names a boundary or a session answers `403` to another
+  identity before its own rules run — `401` is the gateway's answer, and hiding existence would be a
+  second policy. `Endpoint::serve` is `serve_as` with `Identity::Anonymous`, so a one-tenant
+  deployment is unchanged. `Credential` keeps its shape and now says who it is for: a client on the
+  same machine, by Unix socket peer credentials or a loopback token.
+
+- A TLS proof for the remote pair, in `tests/remote_tls.rs`: a self-signed certificate minted in the
+  test, an acceptor built from it on `127.0.0.1:0`, and a `Remote` that runs capabilities, a
+  boundary, a session and its output to an exit through the handshake. The test's `tokio-rustls` and
+  `rcgen` are development-only dependencies, so they add nothing to what an implementation enables.
 
 - `sandbox::host::local`: the first sandbox host. `Local` implements `Backend` over `tokio::process`,
   so a session is a real OS process: `LocalManager::start` builds the
