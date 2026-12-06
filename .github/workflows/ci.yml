@@ -46,8 +46,8 @@ jobs:
       - name: Install prettier
         run: make setup
 
-      - name: make fmt-check lint doc deny package
-        run: make fmt-check lint doc deny package
+      - name: make fmt-check lint doc deny package examples
+        run: make fmt-check lint doc deny package examples
 
   # `rust-version` is a promise to anyone on an older compiler, and nothing above keeps it: the gate runs
   # the pinned toolchain, which is the newest one. One job, on one platform, because a compiler's age is

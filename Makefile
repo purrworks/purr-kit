@@ -25,7 +25,7 @@ export RUSTDOCFLAGS := -D warnings
 
 .DEFAULT_GOAL := help
 
-.PHONY: help fmt fmt-check fmt-rust fmt-docs lint test bench doc deny package msrv msrv-toolchain ci setup
+.PHONY: help fmt fmt-check fmt-rust fmt-docs lint test bench doc deny package msrv examples msrv-toolchain ci setup
 
 help:
 	@echo "make fmt        write formatting (Rust, then documents)"
@@ -36,11 +36,12 @@ help:
 	@echo "make deny       licenses, advisories, banned crates"
 	@echo "make package    the tarball a registry would receive, built and verified"
 	@echo "make msrv       the suite on the compiler `rust-version` promises"
+	@echo "make examples   the examples that need neither a key nor a network"
 	@echo "make ci         everything a pull request must pass"
 	@echo "make setup      install the tools these rules need"
 
 # Everything a pull request must pass.
-ci: fmt-check lint test doc deny package msrv
+ci: fmt-check lint test doc deny package msrv examples
 
 # Format everything: sources, then documents.
 fmt: fmt-rust fmt-docs
@@ -146,6 +147,14 @@ msrv:
 		echo "the $(MSRV) toolchain is not installed. Run: make setup"; exit 1; }
 	cargo +$(MSRV) test --no-default-features
 	cargo +$(MSRV) test --all-features
+
+# The examples that need neither a key nor a network. `openai`, `anthropic` and `mcp` are built by
+# `make lint` and run by hand: a live key and an npm package are not a gate's business. These three
+# run in the gate because an example that compiles and panics is still a broken example.
+examples:
+	cargo run -q --example tools
+	cargo run -q --example skills --features skill-directory
+	cargo run -q --example persona --features sandbox-local,skill-directory
 
 # The compiler the rule above needs, installed. Idempotent, so a workflow can call it unconditionally.
 msrv-toolchain:
