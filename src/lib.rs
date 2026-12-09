@@ -8,7 +8,7 @@
 //! | [`error`] | One failure shape, with a coordinate in the request. |
 //! | [`message`] | Messages, their parts, and the tool definitions that ride beside them. |
 //! | [`inference`] | Model identity, capabilities, the call shapes, the driver traits, and what a call cost. |
-//! | [`inference::driver`] | Vendors, over a network, with one credential shape, one configuration shape, one model-reference rule, one URL-joining rule and one transport rule shared above them. Three ship: `openai`, `anthropic` and `dashscope`, each behind its own feature. |
+//! | [`inference::driver`] | Vendors, over a network, with one credential shape, one configuration shape, one model-reference rule, one URL-joining rule and one transport rule shared above them. Four ship: `openai`, `anthropic`, `dashscope` and `minimax`, each behind its own feature. |
 //! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, a registry that can be refreshed from sources, an index over what it serves, and a wrapper that replaces the description a model reads. |
 //! | `tool::mcp` | An MCP server as a source of tools, behind `mcp`: a child process, a pair of streams, or a Streamable HTTP endpoint. That one directory sits under `tool/` because a source is what it produces, not because it is a tool. |
 //! | [`sandbox`] | Four independent boundary dimensions, and what a backend can enforce. |
@@ -21,8 +21,10 @@
 //! What is absent is as deliberate as what is present. There is no loop, no storage and no session:
 //! the application owns the conversation and decides when to call a model or run a tool. An
 //! implementation of a seam — a driver, a sandbox host, a skill index — is a feature a caller enables,
-//! so a build that enables none of them carries no vendor interface at all. `openai`, `anthropic` and
-//! `dashscope` are such features, and each carries the routes its own vendor serves; `sandbox-local`,
+//! so a build that enables none of them carries no vendor interface at all. `openai`, `anthropic`,
+//! `dashscope` and `minimax` are such features, and each carries the routes its own vendor serves;
+//! `minimax` is the media half of its vendor — H3 images and T2A speech — while its conversations
+//! belong to `anthropic`; `sandbox-local`,
 //! `sandbox-bwrap`, `sandbox-seatbelt` and `sandbox-remote` are ones too, because a host binds a
 //! runtime — a connection for the last — and a caller
 //! who does not want a process host should not compile one; and `mcp` is one because a protocol client is a thing a build

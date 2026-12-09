@@ -23,6 +23,7 @@
 | `openai`           | 某个供应商的 HTTP 端点                            | `inference::driver::openai`：responses 面上的一个文本回合（整段或流式）、图像、语音与转写、向量、判定                                                                           |
 | `anthropic`        | 某个供应商的对话端点                              | `inference::driver::anthropic`：`POST /v1/messages`，整段或流式，带工具调用和回放所需的思考                                                                                     |
 | `dashscope`        | 某个供应商的原生 `/api/v1` 接口                   | `inference::driver::dashscope`：原生对话（文本或媒体，整段或流式，带工具、思考、搜索和逐内容项媒体参数）、同步图片、Qwen-TTS 与 Qwen-Audio-TTS、短音频转写，以及文本/多模态向量 |
+| `minimax`          | 某个供应商的媒体接口                              | `inference::driver::minimax`：H3 文生图与图片编辑（`ImagesOptions`），以及 T2A 语音合成（`SpeechOptions`），整段或流式；对话仍归 `anthropic`，视频返回 `Unsupported`            |
 | `sandbox-local`    | 这台机器上的一个进程                              | 一个宿主：启动真实进程，给它白名单环境变量，按游标读输出，也能杀掉它——但它不限制任何东西，而这它是说出来的，不是装出来的                                                        |
 | `sandbox-bwrap`    | Linux 命名空间、挂载与 `bwrap` 二进制             | 一个宿主：把读、写挂载、空根文件系统和一个网络命名空间交给 bubblewrap，并通过 Unix socket 上的宿主侧代理实现 `AllowList` 与 `Proxy`；读或写列表留空就是整个宿主，只读或可写     |
 | `sandbox-seatbelt` | 由 `sandbox-exec` 执行的 macOS Seatbelt 策略      | 一个宿主：把 `(deny default)` 加读写子路径交给 `sandbox-exec`，并让同一个代理走一个环回端口和每个边界自己抽的令牌                                                               |
@@ -70,9 +71,10 @@ error ← message ← inference ← tool
 ## 不包含什么
 
 没有循环、没有存储、没有会话服务，也没有工具：工具是你自己的代码，这个 crate 提供跑工具的机制而
-不提供任何工具。驱动有三个——`openai`，覆盖一个供应商的几个端点；`anthropic`，覆盖那个
-供应商唯一算得上「一次对话」的端点；以及 `dashscope`，覆盖该供应商原生的对话、图片、语音、转写和向量操作——
-都藏在 feature 后面，代码属于 `inference/driver/`，挨着它们实现的那些 trait。沙箱宿主有四个——`sandbox-local`，启动一个进程、不限制任何东西；`sandbox-bwrap`，把读、写根
+不提供任何工具。驱动有四个——`openai`，覆盖一个供应商的几个端点；`anthropic`，覆盖那个
+供应商唯一算得上「一次对话」的端点；`dashscope`，覆盖该供应商原生的对话、图片、语音、转写和向量操作；
+以及 `minimax`，覆盖该供应商的图片生成与编辑，以及语音合成——都藏在 feature 后面，代码属于
+`inference/driver/`，挨着它们实现的那些 trait。沙箱宿主有四个——`sandbox-local`，启动一个进程、不限制任何东西；`sandbox-bwrap`，把读、写根
 目录和一个网络命名空间交给 bubblewrap；`sandbox-seatbelt`，把读、写子路径交给一份 macOS
 Seatbelt 策略；以及 `sandbox-remote`，自己什么也不限制，端点报什么它就报什么——各自藏在自己的
 feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也有一个——`mcp`：它通过
@@ -104,6 +106,7 @@ feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也�
 | `openai`                 | `cargo run --example openai --features openai`                                                                                        | 一个文本回合、工具的往返、一次流式回答、一张图、一段合成语音、一段转写、两个向量和一个选择题；需要真实密钥。                                                                  |
 | `anthropic`              | `cargo run --example anthropic --features anthropic`                                                                                  | 一个端点、三次调用：一个文本回合、工具的往返，以及由帧拼装出的流式回答；需要真实密钥。                                                                                        |
 | `dashscope`              | `cargo run --example dashscope --features dashscope`                                                                                  | 各自独立的调用：文本、工具往返、流式回答、原生多候选、内联图片回合、向量、生成图片、TTS 与 ASR；需要真实密钥。                                                                |
+| `minimax`                | `cargo run --example minimax --features minimax`                                                                                      | 一张整段和一张流式的 H3 图片，以及一段整段和一段流式的 T2A 语音（带字幕）；需要真实密钥。                                                                                     |
 | `persona`                | `cargo run --example persona --features sandbox-local,skill-directory`                                                                | 验收示例：一个 persona、三个应用侧工具和一个四步循环，跑在脚本化的 provider 上，不需要密钥也不需要网络。                                                                      |
 | `serve` + `serve-client` | `cargo run --example serve --features sandbox-local,sandbox-serve`，然后 `cargo run --example serve-client --features sandbox-remote` | 一个通过 Unix socket 作答的沙箱，每条连接一种身份；以及一个客户端：打开边界，在上面跑一个会话。给客户端加 `-- --confined`，就是要求服务端宿主必须守住一条边界——守不住就拒绝。 |
 | `skills`                 | `cargo run --example skills --features skill-directory`                                                                               | 一个装着 `SKILL.md` 的目录读成目录册：名字、描述、警告，以及每段正文在哪。                                                                                                    |

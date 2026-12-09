@@ -91,6 +91,16 @@ dashscope = [
     "dep:rustls",
     "dep:tokio",
 ]
+# The media half of a fourth vendor, over the same crates. It carries H3 image generation and
+# editing and T2A speech, whole or streamed; the vendor's conversations belong to `anthropic`.
+minimax = [
+    "dep:base64",
+    "dep:eventsource-stream",
+    "dep:futures-util",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:tokio",
+]
 # An MCP server is a tool source, and reaching one is a protocol rather than a vendor, so the feature
 # covers both transports: a capability is one name here, and a caller who wants one server does not
 # choose between two spellings of the same idea. `base64` and `tokio` are what the two transports and
@@ -226,6 +236,13 @@ required-features = ["anthropic"]
 name = "dashscope"
 path = "examples/dashscope/main.rs"
 required-features = ["dashscope"]
+
+# The media half of one vendor, run by hand: an image and a speech call, each whole or streamed.
+# Every call spends money, so nothing in the gate runs it.
+[[example]]
+name = "minimax"
+path = "examples/minimax/main.rs"
+required-features = ["minimax"]
 
 # The accept loop the serve kit leaves to its caller, written out once: socket hygiene, an identity per
 # peer, and shutdown. Unix only, because the socket is the transport it demonstrates.
