@@ -175,6 +175,9 @@ where
             return None;
         }
         loop {
+            if let Some(event) = self.assembler.drain() {
+                return Some(event);
+            }
             let frame = match timeout(self.idle, self.source.next()).await {
                 Err(_) => {
                     self.finish();
@@ -189,7 +192,20 @@ where
             match frame {
                 // An empty event is a keep-alive, not a fragment: the driver skips it and waits for
                 // the next frame, because a stream that is quiet is not a stream that ended.
-                Ok(event) if event.data.is_empty() || event.data == "[DONE]" => continue,
+                Ok(event) if event.data.is_empty() => continue,
+                Ok(event) if event.data == "[DONE]" => {
+                    if let Err(error) = self.assembler.done() {
+                        self.finish();
+                        return Some(Err(error));
+                    }
+                    if let Some(event) = self.assembler.drain() {
+                        return Some(event);
+                    }
+                    if self.assembler.settled() {
+                        return None;
+                    }
+                    continue;
+                }
                 Ok(event) => {
                     self.frames = self.frames.saturating_add(1);
                     self.bytes = self
@@ -229,6 +245,24 @@ where
 pub(crate) trait StreamAssembler: Send {
     /// One frame, if it is worth showing.
     fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>>;
+
+    /// An event this assembler produced but has not handed over yet.
+    ///
+    /// One frame can carry several increments — a parallel tool-call turn names all of its calls in
+    /// one frame — and an assembler that keeps the extras here lets the loop hand them over before it
+    /// reads another frame. The default is `None`, which is what an assembler that emits at most one
+    /// event per frame needs.
+    fn drain(&mut self) -> Option<Result<StreamEvent>> {
+        None
+    }
+
+    /// The wire's explicit end marker arrived.
+    ///
+    /// Most assemblers settle on a terminal frame before this; an audio stream may use `[DONE]` as
+    /// its only end, so the default does nothing and an assembler that can settle there does.
+    fn done(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Whether the answer is settled, so a stream that ends early is reported rather than lost.
     fn settled(&self) -> bool;
