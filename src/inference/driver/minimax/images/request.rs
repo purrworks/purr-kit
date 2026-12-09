@@ -234,6 +234,17 @@ fn check_shape(
         ))
         .at("messages[0].content"));
     }
+    if !images.is_empty() && options.disable_prompt_enhanced.is_some() {
+        // The edit endpoint always enhances the prompt and has no field to turn it off. Sending one
+        // would either be refused or ignored, and the latter is a setting that silently did nothing.
+        return Err(Error::invalid(
+            "an image edit always applies prompt enhancement, so it cannot be disabled",
+        )
+        .at(format!(
+            "options.{}.disable_prompt_enhanced",
+            ImagesOptions::ID
+        )));
+    }
     if let Some(n) = options.n
         && !(1..=10).contains(&n)
     {
@@ -375,6 +386,33 @@ mod tests {
         assert!(body.get("images").is_none());
         assert!(body.get("stream").is_none());
         assert_eq!(prepared.output_format, Some(ImageOutputFormat::Webp));
+    }
+
+    #[test]
+    fn an_edit_cannot_ask_to_disable_prompt_enhancement() {
+        for disable in [true, false] {
+            let mut request = request(Content::new([
+                Part::Text {
+                    text: "make it blue".to_owned(),
+                },
+                Part::Image {
+                    source: MediaSource::Url {
+                        media_type: "image/png".to_owned(),
+                        url: "https://example.com/ref.png".to_owned(),
+                    },
+                },
+            ]));
+            request.options.insert(ImagesOptions {
+                disable_prompt_enhanced: Some(disable),
+                ..ImagesOptions::default()
+            });
+            let error = build(&request, &config(), false).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Invalid);
+            assert_eq!(
+                error.field.as_deref(),
+                Some("options.minimax/images.disable_prompt_enhanced")
+            );
+        }
     }
 
     #[test]

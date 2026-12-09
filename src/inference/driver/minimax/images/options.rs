@@ -24,6 +24,9 @@ pub struct ImagesOptions {
     /// Whether the answer carries a URL or inline base64.
     pub response_format: Option<ImageResponseFormat>,
     /// Whether to skip the vendor's prompt enhancement.
+    ///
+    /// Text-to-image only: an image edit always enhances the prompt and has no field to turn it off,
+    /// so setting this beside reference images is refused rather than silently ignored.
     pub disable_prompt_enhanced: Option<bool>,
     /// Parameters this driver has no typed field for, sent verbatim beside the typed ones.
     pub additional_parameters: BTreeMap<String, serde_json::Value>,
