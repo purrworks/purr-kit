@@ -7,6 +7,32 @@ caller has to act on is named with the shape it changed.
 
 ### Added
 
+- `inference::driver::minimax`, behind `minimax`, serves the media half of the vendor and
+  deliberately not the conversation half: H3 text-to-image and image edits over
+  `POST /v1/images/generations` and `POST /v1/images/edits` with `ImagesOptions`, and T2A speech over
+  `POST /v1/t2a_v2` with `SpeechOptions`, each whole or streamed. `MiniMax::provider` serves only a
+  `Generator`; no embedder and no decider. The options select the operation, never a model name, and
+  `Output::Text`, `Output::Video` and a call naming neither option set are `Unsupported` before any
+  socket is opened. The vendor's conversations belong to the Anthropic-compatible driver; video is a
+  task API this crate does not model, so it is not polled inside `generate`.
+- Image answers keep a partial success: every successful image is a part of one assistant turn, a
+  failed item becomes a warning with its index, code and message, and a call in which every item
+  failed is an error rather than an empty turn. `ImagesGenerated` counts the images that succeeded.
+  The image stream reorders completion events by `image_index`; a stream that ends without
+  `completed` is `Truncated`.
+- Speech answers decode the vendor's hexadecimal payload rather than base64, keep
+  `audio_length` as the part's duration and `usage_characters` as `InputCharacters`, and return
+  `subtitle_file` as a URL part. A stream keeps the first chunk's audio template, replaces the
+  accumulated bytes with the final complete payload, and replaces a subtitle segment by its
+  `text_begin` rather than appending the same sentence again. `base_resp.status_code != 0` is an
+  error even under HTTP `200`.
+- `Endpoint` is the international or China host, with a complete custom prefix for a gateway, the
+  historical `api.minimaxi.com` host or the `https://api-uw.minimax.io` TTS host. A whole image call
+  needs a deadline that covers the vendor's ten-minute wait; this driver does not retry a
+  non-idempotent generation.
+- `examples/minimax`, run by hand with a live key: a whole and a streamed image, and a whole and a
+  streamed speech clip with subtitles.
+
 - `inference::driver::dashscope`, behind `dashscope`, speaks the vendor's own `/api/v1` surface and
   nothing else. `DashScope::provider` serves `Generator` and `Embedder`: conversations (prose,
   pictures, audio, video and files, by URL or inline base64) over the multimodal-generation resource,
