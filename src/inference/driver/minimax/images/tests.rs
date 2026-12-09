@@ -302,6 +302,40 @@ async fn a_completed_event_without_a_success_is_the_failure_it_reported() {
 }
 
 #[tokio::test]
+async fn a_completed_frame_tolerates_a_zero_base_resp_and_a_trace_id() {
+    let frames = vec![
+        json!({
+            "type": "image_generation.partial_succeeded",
+            "image_index": 0,
+            "url": "https://example.com/0.jpg",
+            "base_resp": {"status_code": 0, "status_msg": "success"},
+            "trace_id": "t1"
+        }),
+        json!({
+            "type": "image_generation.completed",
+            "base_resp": {"status_code": 0, "status_msg": "success"},
+            "trace_id": "t1",
+            "usage": {"generated_images": 1}
+        }),
+    ];
+    let mut stream = stream(frames, Some(1), false);
+    let mut ended = false;
+    while let Some(event) = stream.next().await {
+        if matches!(event.unwrap(), StreamEvent::End { .. }) {
+            ended = true;
+        }
+    }
+    assert!(ended);
+    let answer = stream.result().unwrap();
+    assert!(matches!(
+        &answer.message.content.0[0],
+        Part::Image {
+            source: MediaSource::Url { .. }
+        }
+    ));
+}
+
+#[tokio::test]
 async fn a_silent_image_stream_is_a_timeout() {
     let mut stream = Box::new(ResponseStream::new(
         assembler(Some(1), false),

@@ -2,11 +2,13 @@
 //!
 //! One assistant turn carries every successful image. A failed item is not dropped: it becomes a
 //! warning that names its index, code and message, and a call in which every item failed is an error
-//! rather than an empty turn.
+//! rather than an empty turn. A `base_resp` and `trace_id` pair is tolerated defensively at the top
+//! level; the H3 documentation does not promise one, and a zero status says nothing about the images.
 
 use serde_json::{Map, Value, json};
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::inference::driver::minimax::error::validate_envelope;
 use crate::inference::driver::minimax::media;
 use crate::inference::{
     Details, Field, FinishReason, GenerateResponse, ModelRef, Outcome, Receipt, Usage, Warning,
@@ -28,9 +30,10 @@ pub(crate) fn parse(
     let object = body.as_object().ok_or_else(|| {
         Error::new(ErrorKind::Unusable, "the image answer is not an object").at("body")
     })?;
+    validate_envelope(body, "body")?;
     for key in object.keys() {
         match key.as_str() {
-            "created" | "data" | "output_format" | "usage" => {}
+            "created" | "data" | "output_format" | "usage" | "base_resp" | "trace_id" => {}
             "request_id" | "model" => {
                 if object[key].as_str().is_none() && !object[key].is_null() {
                     return Err(Error::new(
@@ -548,6 +551,29 @@ mod tests {
             } if media_type == "image/webp" && bytes == &[1, 2, 3]
         ));
         assert!(answer.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_zero_base_resp_and_a_trace_id_do_not_fail_a_successful_answer() {
+        // H3 does not document these fields, but a gateway or the vendor's shared envelope may
+        // carry them. A zero status must not turn a successful answer into an unknown-field error.
+        let body = json!({
+            "base_resp": {"status_code": 0, "status_msg": "success"},
+            "trace_id": "t1",
+            "data": [{"url": "https://example.com/a.jpg", "size": "1024x1024"}],
+            "usage": {"generated_images": 1}
+        });
+        let answer = parse_body(body).unwrap();
+        assert!(matches!(
+            &answer.message.content.0[0],
+            Part::Image {
+                source: MediaSource::Url { .. }
+            }
+        ));
+        assert_eq!(
+            answer.outcome.usage.work.get(&WorkKind::ImagesGenerated),
+            Some(&1)
+        );
     }
 
     #[test]

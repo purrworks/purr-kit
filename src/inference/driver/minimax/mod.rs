@@ -34,6 +34,8 @@
 //!     endpoint: Endpoint::China,
 //!     // H3 generation waits up to ten minutes; a whole call needs a deadline that can.
 //!     timeout: std::time::Duration::from_secs(600),
+//!     // A streamed image can be silent longer than the shared idle window, so widen it too.
+//!     stream_idle_timeout: std::time::Duration::from_secs(600),
 //!     ..Config::new(
 //!         Auth::Bearer(std::env::var("MINIMAX_API_KEY").unwrap_or_default()),
 //!         Extra::default(),

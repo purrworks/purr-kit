@@ -11,7 +11,7 @@
 
 use serde_json::Value;
 
-use crate::error::{Error, ErrorKind};
+use crate::error::{Error, ErrorKind, Result};
 
 /// One refusal from a status and the body that came with it.
 pub(crate) fn status_error(status: u16, body: &str) -> Error {
@@ -69,6 +69,40 @@ pub(crate) fn body_error(body: &Value) -> Option<Error> {
                 .and_then(|code| code.parse::<u16>().ok()),
         )),
     }
+}
+
+/// Validate the two envelope fields this vendor sometimes carries beside a successful answer.
+///
+/// H3 image documentation does not promise `base_resp` or `trace_id`, but the same vendor's other
+/// media surface uses both, and a gateway in front of H3 may pass them through. They are tolerated
+/// here rather than rejected as unknown: a zero `status_code` says nothing about the images, while a
+/// status that is not an integer and a trace id that is not a string are malformed envelopes.
+pub(crate) fn validate_envelope(value: &Value, at: &str) -> Result<()> {
+    if let Some(base) = value.get("base_resp").filter(|value| !value.is_null()) {
+        let base = base.as_object().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unusable,
+                "the answer's base_resp is not an object",
+            )
+            .at(format!("{at}.base_resp"))
+        })?;
+        if base.get("status_code").and_then(Value::as_i64).is_none() {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                "the answer's base_resp carries no integer status_code",
+            )
+            .at(format!("{at}.base_resp.status_code")));
+        }
+    }
+    if let Some(trace) = value.get("trace_id").filter(|value| !value.is_null())
+        && trace.as_str().is_none()
+    {
+        return Err(
+            Error::new(ErrorKind::Unusable, "the answer's trace_id is not a string")
+                .at(format!("{at}.trace_id")),
+        );
+    }
+    Ok(())
 }
 
 /// One image item's own failure, as an error for the all-failed case.
@@ -301,6 +335,28 @@ mod tests {
         let error = item_error("1027", "withheld");
         assert_eq!(error.kind, ErrorKind::Denied);
         assert!(error.message.contains("1027"), "{error:?}");
+    }
+
+    #[test]
+    fn a_successful_envelope_tolerates_a_zero_status_and_a_trace_id() {
+        let body = serde_json::json!({
+            "base_resp": {"status_code": 0, "status_msg": "success"},
+            "trace_id": "t1"
+        });
+        validate_envelope(&body, "body").unwrap();
+    }
+
+    #[test]
+    fn a_malformed_envelope_is_unusable() {
+        for body in [
+            serde_json::json!({"base_resp": {"status_msg": "success"}}),
+            serde_json::json!({"base_resp": {"status_code": "0"}}),
+            serde_json::json!({"base_resp": "success"}),
+            serde_json::json!({"trace_id": 1}),
+        ] {
+            let error = validate_envelope(&body, "body").unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{body}");
+        }
     }
 
     #[test]

@@ -15,7 +15,8 @@ use crate::inference::driver::minimax::config::{Config, Resource};
 use crate::inference::{ModelRef, ModelRequest, ProviderOptions};
 use crate::message::{Part, Role};
 
-/// The most characters one call accepts; the vendor recommends streaming above 3,000.
+/// The exclusive character bound: a call carries fewer than this many characters, and the vendor
+/// recommends streaming above 3,000.
 const TEXT_LIMIT: usize = 10_000;
 
 /// The sample rates the vendor documents.

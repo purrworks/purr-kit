@@ -50,7 +50,7 @@ const OWNED: &[&str] = &[
 pub(crate) struct PreparedImages {
     /// What the transport sends.
     pub(crate) prepared: Prepared,
-    /// The prompt as the caller sent it, for comparing a revised prompt back to it.
+    /// The prompt with surrounding whitespace removed, for comparing a revised prompt back to it.
     pub(crate) prompt: String,
     /// The output format the caller asked for, when they named one.
     pub(crate) output_format: Option<ImageOutputFormat>,
@@ -77,6 +77,7 @@ pub(crate) fn build(
         )?);
     }
     check_shape(&prompt, &images, &options, streaming)?;
+    let comparison_prompt = prompt.trim().to_owned();
 
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(model.name()));
@@ -103,7 +104,14 @@ pub(crate) fn build(
     if let Some(format) = options.output_format {
         body.insert("output_format".to_owned(), json!(format.as_str()));
     }
-    if let Some(format) = options.response_format {
+    let response_format = match (options.response_format, streaming) {
+        (Some(format), _) => Some(format),
+        // Streaming carries URLs; asking for the vendor's default would make the answer depend on
+        // a value this driver does not read at build time.
+        (None, true) => Some(ImageResponseFormat::Url),
+        (None, false) => None,
+    };
+    if let Some(format) = response_format {
         body.insert("response_format".to_owned(), json!(format.as_str()));
     }
     if let Some(disable) = options.disable_prompt_enhanced {
@@ -148,7 +156,7 @@ pub(crate) fn build(
             body,
             model,
         },
-        prompt,
+        prompt: comparison_prompt,
         output_format: options.output_format,
     })
 }
@@ -444,14 +452,11 @@ mod tests {
     }
 
     #[test]
-    fn a_streaming_build_sets_the_driver_owned_stream_flag() {
-        let mut request = request(Content::text("a cat"));
-        request.options.insert(ImagesOptions {
-            response_format: Some(ImageResponseFormat::Url),
-            ..ImagesOptions::default()
-        });
+    fn a_streaming_build_sets_the_driver_owned_stream_flag_and_url_format() {
+        let request = request(Content::text("a cat"));
         let prepared = build(&request, &config(), true).unwrap();
         assert_eq!(prepared.prepared.body["stream"], true);
+        assert_eq!(prepared.prepared.body["response_format"], "url");
     }
 
     #[test]

@@ -161,7 +161,9 @@ fn image_answer() -> String {
             "input_tokens_details": {"text_tokens": 3174, "image_tokens": 0},
             "output_tokens_details": {"image_tokens": 4080}
         },
-        "request_id": "021792308678142a2c883cf675b9804d"
+        "request_id": "021792308678142a2c883cf675b9804d",
+        "base_resp": {"status_code": 0, "status_msg": "success"},
+        "trace_id": "t1"
     })
     .to_string()
 }
@@ -394,6 +396,42 @@ async fn text_to_image_posts_to_generations_and_reads_a_partial_success() {
 }
 
 #[tokio::test]
+async fn a_revised_prompt_equal_to_the_trimmed_request_is_not_a_warning() {
+    let body = json!({
+        "data": [{
+            "url": "https://example.com/output-0.jpg",
+            "revised_prompt": "an orange cat"
+        }],
+        "usage": {"generated_images": 1}
+    })
+    .to_string();
+    let (base, server) = serve("200 OK", "application/json", body);
+    let driver = driver(&base);
+    let mut request = image_request();
+    request.messages = std::sync::Arc::from([Message::user("an orange cat\n")]);
+    let answer = driver.provider().generate(request).await.unwrap();
+    assert!(
+        !answer
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "prompt_revised"),
+        "the vendor echoed the trimmed prompt, not a different one"
+    );
+    assert!(
+        answer
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "expiring_url")
+    );
+    let sent = server.join().unwrap();
+    assert_eq!(
+        body_of(&sent)["prompt"],
+        "an orange cat\n",
+        "the request body still carries the caller's prompt unchanged"
+    );
+}
+
+#[tokio::test]
 async fn an_edit_posts_reference_data_uris_to_the_edits_resource() {
     let body = json!({
         "created": 1,
@@ -615,7 +653,9 @@ async fn streamed_image_events_reach_the_caller_and_assemble_in_order() {
             "type": "image_generation.partial_failed",
             "image_index": 2,
             "code": "1027",
-            "message": "withheld"
+            "message": "withheld",
+            "base_resp": {"status_code": 0, "status_msg": "success"},
+            "trace_id": "t1"
         }),
         json!({
             "type": "image_generation.partial_succeeded",
@@ -625,7 +665,9 @@ async fn streamed_image_events_reach_the_caller_and_assemble_in_order() {
         json!({
             "type": "image_generation.completed",
             "usage": {"generated_images": 2},
-            "request_id": "body-1"
+            "request_id": "body-1",
+            "base_resp": {"status_code": 0, "status_msg": "success"},
+            "trace_id": "t1"
         }),
     ]
     .iter()
@@ -655,6 +697,13 @@ async fn streamed_image_events_reach_the_caller_and_assemble_in_order() {
         answer.outcome.usage.work.get(&WorkKind::ImagesGenerated),
         Some(&2)
     );
+    assert!(
+        answer
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "expiring_url"),
+        "a streamed successful image is still a URL that expires"
+    );
     let sent = server.join().unwrap();
     assert!(
         path_of(&sent).starts_with("POST /v1/images/generations HTTP/1.1"),
@@ -663,6 +712,125 @@ async fn streamed_image_events_reach_the_caller_and_assemble_in_order() {
     );
     assert!(headers_of(&sent).contains("accept: text/event-stream"));
     assert_eq!(body_of(&sent)["stream"], true);
+}
+
+#[tokio::test]
+async fn a_streamed_edit_posts_references_and_uses_image_edit_events() {
+    let body = [
+        json!({
+            "type": "image_edit.partial_succeeded",
+            "image_index": 0,
+            "url": "https://example.com/edited.png"
+        }),
+        json!({
+            "type": "image_edit.completed",
+            "usage": {"generated_images": 1},
+            "request_id": "body-2"
+        }),
+    ]
+    .iter()
+    .map(|frame| format!("data: {frame}\n\n"))
+    .collect::<String>();
+    let (base, server) = serve("200 OK", "text/event-stream", body);
+    let driver = driver(&base);
+    let mut request = ModelRequest {
+        model: Some(ModelRef::new("minimax/MiniMax-H3-Image").unwrap()),
+        messages: std::sync::Arc::from([Message {
+            role: crate::Role::User,
+            content: Content::new([
+                Part::Text {
+                    text: "make it blue".to_owned(),
+                },
+                Part::Image {
+                    source: MediaSource::Inline {
+                        media_type: "image/png".to_owned(),
+                        bytes: vec![1, 2, 3],
+                    },
+                },
+            ]),
+            metadata: None,
+        }]),
+        output: Some(Output::Image),
+        ..ModelRequest::default()
+    };
+    request.options.insert(ImagesOptions {
+        n: Some(1),
+        output_format: Some(ImageOutputFormat::Png),
+        ..ImagesOptions::default()
+    });
+    let mut stream = driver.provider().generate_stream(request).await.unwrap();
+    let mut parts = 0;
+    let mut ended = false;
+    while let Some(event) = stream.next().await {
+        match event.unwrap() {
+            StreamEvent::Part { .. } => parts += 1,
+            StreamEvent::End { .. } => ended = true,
+            _ => {}
+        }
+    }
+    assert_eq!(parts, 1);
+    assert!(ended);
+    let answer = stream.result().unwrap();
+    assert!(
+        answer
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "expiring_url")
+    );
+    assert_eq!(answer.outcome.receipt.request_id.as_deref(), Some("body-2"));
+
+    let sent = server.join().unwrap();
+    assert!(
+        path_of(&sent).starts_with("POST /v1/images/edits HTTP/1.1"),
+        "{}",
+        path_of(&sent)
+    );
+    let body = body_of(&sent);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["response_format"], "url");
+    assert_eq!(body["images"][0]["image_url"], "data:image/png;base64,AQID");
+}
+
+#[tokio::test]
+async fn generate_stream_refuses_text_video_and_no_options_before_the_socket() {
+    let driver = driver("http://127.0.0.1:1");
+
+    let no_options = ModelRequest {
+        model: Some(ModelRef::new("minimax/MiniMax-H3-Image").unwrap()),
+        messages: std::sync::Arc::from([Message::user("a cat")]),
+        ..ModelRequest::default()
+    };
+    let error = driver
+        .provider()
+        .generate_stream(no_options)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(error.field.as_deref(), Some("options"));
+
+    for output in [Output::Text, Output::Video] {
+        let mut request = image_request();
+        request.output = Some(output);
+        let error = driver
+            .provider()
+            .generate_stream(request)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{output:?}");
+        assert_eq!(error.field.as_deref(), Some("output"), "{output:?}");
+    }
+
+    let mut speech_video = speech_request();
+    speech_video.output = Some(Output::Video);
+    let error = driver
+        .provider()
+        .generate_stream(speech_video)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
 }
 
 #[tokio::test]

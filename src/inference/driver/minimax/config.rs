@@ -112,6 +112,12 @@ impl crate::inference::driver::config::Vendor for Extra {
                     Error::invalid("a custom base URL needs a host").at("endpoint.base_url")
                 );
             }
+            if base_url.trim_end_matches('/').rsplit('/').next() == Some("v1") {
+                return Err(Error::invalid(
+                    "a custom base URL stops before /v1, because this driver appends /v1 to it",
+                )
+                .at("endpoint.base_url"));
+            }
         }
         Ok(())
     }
@@ -186,7 +192,7 @@ mod tests {
         for base_url in [
             "https://api-uw.minimax.io",
             "https://api-uw.minimax.io/",
-            "https://gateway.internal/minimax/v1",
+            "https://gateway.internal/minimax",
         ] {
             let endpoint = Endpoint::Custom {
                 base_url: base_url.to_owned(),
@@ -196,6 +202,28 @@ mod tests {
                 format!("{}/v1/t2a_v2", base_url.trim_end_matches('/'))
             );
             assert!(config(endpoint).validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn a_custom_prefix_that_already_ends_in_v1_is_refused_before_a_doubled_path() {
+        for base_url in [
+            "https://gateway.internal/v1",
+            "https://gateway.internal/v1/",
+            "https://gateway.internal/minimax/v1/",
+        ] {
+            let error = config(Endpoint::Custom {
+                base_url: base_url.to_owned(),
+            })
+            .validate()
+            .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Invalid, "{base_url:?}");
+            assert_eq!(
+                error.field.as_deref(),
+                Some("endpoint.base_url"),
+                "{base_url:?}"
+            );
+            assert!(error.message.contains("appends /v1"), "{error:?}");
         }
     }
 
@@ -210,6 +238,9 @@ mod tests {
             "https://gateway.internal/v1?region=x",
             "https://gateway.internal/v1#fragment",
             "https://gateway internal/v1",
+            "https://gateway.internal/v1",
+            "https://gateway.internal/v1/",
+            "https://api.minimax.io/v1",
         ] {
             let error = config(Endpoint::Custom {
                 base_url: base_url.to_owned(),

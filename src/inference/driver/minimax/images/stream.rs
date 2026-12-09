@@ -3,7 +3,8 @@
 //! The vendor pushes completions in the order they finish, not in the order they were asked for. The
 //! `image_index` on each event is the image's place in the answer, so the assembler keys its results
 //! by that index and the final turn is sorted rather than appended. A failed image is a warning, not
-//! an `Image` part, and a stream with no `completed` event is `Truncated`.
+//! an `Image` part, and a stream with no `completed` event is `Truncated`. A `base_resp` and
+//! `trace_id` pair is tolerated defensively; the H3 documentation does not promise one.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -11,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::frames::StreamAssembler;
+use crate::inference::driver::minimax::error::validate_envelope;
 use crate::inference::driver::minimax::media;
 use crate::inference::{GenerateResponse, ModelRef, StreamEvent};
 use crate::message::{Content, MediaSource, Message, Part, Role};
@@ -178,6 +180,7 @@ impl Assembler {
 
     /// The fields every event may carry.
     fn common(&mut self, frame: &Value) -> Result<()> {
+        validate_envelope(frame, "event")?;
         if let Some(created) = frame.get("created").filter(|value| !value.is_null()) {
             if !created.is_u64() {
                 return Err(Error::new(
@@ -214,6 +217,8 @@ impl Assembler {
                 "size",
                 "output_format",
                 "revised_prompt",
+                "base_resp",
+                "trace_id",
             ],
             "event",
         )?;
@@ -324,7 +329,16 @@ impl Assembler {
     fn failed(&mut self, frame: &Value) -> Result<()> {
         only_fields(
             frame,
-            &["type", "created", "model", "image_index", "code", "message"],
+            &[
+                "type",
+                "created",
+                "model",
+                "image_index",
+                "code",
+                "message",
+                "base_resp",
+                "trace_id",
+            ],
             "event",
         )?;
         let index = self.index(frame)?;
@@ -400,7 +414,15 @@ impl Assembler {
     fn completed(&mut self, frame: &Value) -> Result<()> {
         only_fields(
             frame,
-            &["type", "created", "model", "usage", "request_id"],
+            &[
+                "type",
+                "created",
+                "model",
+                "usage",
+                "request_id",
+                "base_resp",
+                "trace_id",
+            ],
             "event",
         )?;
         if let Some(expected) = self.expected
