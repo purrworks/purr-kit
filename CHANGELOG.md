@@ -3,6 +3,34 @@
 One section per release, newest first. What moved and why, not every commit: a change a
 caller has to act on is named with the shape it changed.
 
+## Unreleased
+
+### Added
+
+- `inference::driver::dashscope`, behind `dashscope`, speaks the vendor's own `/api/v1` surface and
+  nothing else. `DashScope::provider` serves `Generator` and `Embedder`: conversations (prose,
+  pictures, audio, video and files, by URL or inline base64) over the multimodal-generation resource,
+  whole or streamed; synchronous image generation and editing with `ImagesOptions`; Qwen-TTS and
+  Qwen-Audio-TTS with a two-dialect `SpeechOptions`; short-audio transcription with
+  `TranscriptionOptions`; and text or multimodal embeddings through `TextEmbeddingOptions` or
+  `MultiModalEmbeddingOptions`. `DashScope::embed_native` keeps sparse entries and modality labels.
+  The options select the operation; neither a model name nor the media a request happens to carry
+  does. Rerank, asynchronous tasks, Filetrans, embedding batches and Realtime are absent.
+
+- `DashScope::generate_native` returns every choice a native call produced in
+  `NativeGenerationResponse`; the canonical `GenerateResponse` has one assistant turn, so `n` other
+  than `None`/`1` is refused before dispatch through `Provider`. Usage is the call's and is not copied
+  into each choice.
+
+- `Endpoint` carries a `Region` and an optional `WorkspaceId` for the shared, workspace and trial
+  hosts, with `Custom` as the escape hatch for a gateway. A region or workspace that cannot form the
+  selected host is refused in `DashScope::new`, before any request. Native errors are read from the
+  vendor's own `{ code, message, request_id }` envelope, including an error code carried by an HTTP
+  `200`, and a stream that ends without a terminal frame is `Truncated`.
+
+- `examples/dashscope`, run by hand with a live key: independent calls covering text, the tool round
+  trip, a stream, native choices, an inline-image turn, embeddings, a generated image, TTS and ASR.
+
 ## 0.1.0-rc.2 - 2026-12-06
 
 **Upgrading from `0.1.0-rc.1`.** The main source-compatibility changes are:

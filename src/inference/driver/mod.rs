@@ -16,19 +16,22 @@ mod auth;
 #[cfg(feature = "anthropic")]
 pub mod anthropic;
 
-#[cfg(any(feature = "openai", feature = "anthropic"))]
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "dashscope"))]
 mod config;
 
-#[cfg(any(feature = "openai", feature = "anthropic"))]
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "dashscope"))]
 mod frames;
 
-#[cfg(any(feature = "openai", feature = "anthropic"))]
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "dashscope"))]
 mod model;
+
+#[cfg(feature = "dashscope")]
+pub mod dashscope;
 
 #[cfg(feature = "openai")]
 pub mod openai;
 
-#[cfg(any(feature = "openai", feature = "anthropic"))]
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "dashscope"))]
 mod transport;
 
 pub use auth::Auth;

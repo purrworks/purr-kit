@@ -175,6 +175,13 @@ where
             return None;
         }
         loop {
+            if let Some(event) = self.assembler.drain() {
+                return Some(event);
+            }
+            if self.assembler.settled() {
+                self.finish();
+                return None;
+            }
             let frame = match timeout(self.idle, self.source.next()).await {
                 Err(_) => {
                     self.finish();
@@ -189,7 +196,20 @@ where
             match frame {
                 // An empty event is a keep-alive, not a fragment: the driver skips it and waits for
                 // the next frame, because a stream that is quiet is not a stream that ended.
-                Ok(event) if event.data.is_empty() || event.data == "[DONE]" => continue,
+                Ok(event) if event.data.is_empty() => continue,
+                Ok(event) if event.data == "[DONE]" => {
+                    if let Err(error) = self.assembler.done() {
+                        self.finish();
+                        return Some(Err(error));
+                    }
+                    if let Some(event) = self.assembler.drain() {
+                        return Some(event);
+                    }
+                    if self.assembler.settled() {
+                        return None;
+                    }
+                    continue;
+                }
                 Ok(event) => {
                     self.frames = self.frames.saturating_add(1);
                     self.bytes = self
@@ -229,6 +249,24 @@ where
 pub(crate) trait StreamAssembler: Send {
     /// One frame, if it is worth showing.
     fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>>;
+
+    /// An event this assembler produced but has not handed over yet.
+    ///
+    /// One frame can carry several increments — a parallel tool-call turn names all of its calls in
+    /// one frame — and an assembler that keeps the extras here lets the loop hand them over before it
+    /// reads another frame. The default is `None`, which is what an assembler that emits at most one
+    /// event per frame needs.
+    fn drain(&mut self) -> Option<Result<StreamEvent>> {
+        None
+    }
+
+    /// The wire's explicit end marker arrived.
+    ///
+    /// Most assemblers settle on a terminal frame before this; an audio stream may use `[DONE]` as
+    /// its only end, so the default does nothing and an assembler that can settle there does.
+    fn done(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Whether the answer is settled, so a stream that ends early is reported rather than lost.
     fn settled(&self) -> bool;
@@ -310,6 +348,77 @@ mod tests {
         assert_eq!(
             stream.next().await.unwrap().unwrap_err().kind,
             ErrorKind::Truncated
+        );
+    }
+
+    /// A source that yields one terminal frame and then never answers again.
+    struct TerminalThenNever {
+        sent: bool,
+    }
+
+    impl Source for TerminalThenNever {
+        fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Event>> + Send + '_>> {
+            if self.sent {
+                return Box::pin(std::future::pending());
+            }
+            self.sent = true;
+            Box::pin(async {
+                Ok(Event {
+                    data: "terminal".to_owned(),
+                    ..Event::default()
+                })
+            })
+        }
+    }
+
+    /// An assembler that settles on its first frame.
+    struct Settling {
+        done: bool,
+    }
+
+    impl StreamAssembler for Settling {
+        fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>> {
+            assert_eq!(data, "terminal");
+            self.done = true;
+            Ok(Some(StreamEvent::End {
+                finish: FinishReason::Stop,
+            }))
+        }
+
+        fn settled(&self) -> bool {
+            self.done
+        }
+
+        fn result(self: Box<Self>) -> Result<GenerateResponse> {
+            Ok(GenerateResponse {
+                model: ModelRef::new("openai/gpt-5").unwrap(),
+                message: crate::message::Message::assistant("done"),
+                finish: FinishReason::Stop,
+                outcome: Outcome::default(),
+                warnings: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_settled_stream_does_not_wait_for_another_frame() {
+        let mut stream = ResponseStream::new(
+            Settling { done: false },
+            TerminalThenNever { sent: false },
+            Duration::from_millis(50),
+        );
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(StreamEvent::End {
+                finish: FinishReason::Stop
+            }))
+        ));
+        let next = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .unwrap();
+        assert!(
+            next.is_none(),
+            "a settled stream ends before the source goes idle"
         );
     }
 

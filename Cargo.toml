@@ -80,6 +80,17 @@ anthropic = [
     "dep:rustls",
     "dep:tokio",
 ]
+# The same crates again, because they are what any driver over HTTP needs. What this feature adds is
+# the vendor's own `/api/v1` surface: text and multimodal generation, whole or streamed, with the
+# options, errors and stream assembly that wire spells rather than another vendor's.
+dashscope = [
+    "dep:base64",
+    "dep:eventsource-stream",
+    "dep:futures-util",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:tokio",
+]
 # An MCP server is a tool source, and reaching one is a protocol rather than a vendor, so the feature
 # covers both transports: a capability is one name here, and a caller who wants one server does not
 # choose between two spellings of the same idea. `base64` and `tokio` are what the two transports and
@@ -208,6 +219,13 @@ required-features = ["openai"]
 name = "anthropic"
 path = "examples/anthropic/main.rs"
 required-features = ["anthropic"]
+
+# The vendor's native surface, run by hand: every call spends money, and a model an account has not
+# opened reports its own error rather than hiding the calls after it.
+[[example]]
+name = "dashscope"
+path = "examples/dashscope/main.rs"
+required-features = ["dashscope"]
 
 # The accept loop the serve kit leaves to its caller, written out once: socket hygiene, an identity per
 # peer, and shutdown. Unix only, because the socket is the transport it demonstrates.
