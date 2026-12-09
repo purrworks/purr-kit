@@ -33,7 +33,7 @@ call still runs.
 | `DASHSCOPE_ENDPOINT`         | A complete native `/api/v1` prefix, for a gateway. It wins over the region and workspace. |
 | `DASHSCOPE_REGION`           | `beijing` (the default), `singapore`, `us-east-1`, `hongkong`, `frankfurt` or `tokyo`.    |
 | `DASHSCOPE_WORKSPACE`        | A workspace, which selects the workspace host unless `DASHSCOPE_ENDPOINT` is set.         |
-| `DASHSCOPE_MODEL`            | The conversation model; defaults to `qwen-plus`.                                          |
+| `DASHSCOPE_MODEL`            | The conversation model; defaults to `qwen3-vl-plus`.                                      |
 | `DASHSCOPE_MULTIMODAL_MODEL` | The multimodal model; defaults to `qwen3-vl-plus`.                                        |
 | `DASHSCOPE_EMBEDDING_MODEL`  | The embedding model; defaults to `text-embedding-v4`.                                     |
 | `DASHSCOPE_IMAGE_MODEL`      | The image model; defaults to `qwen-image-plus`.                                           |
@@ -45,3 +45,7 @@ call still runs.
 The region, workspace and endpoint are one fact about the host rather than a knob on each call, which
 is why they configure `Endpoint` and not `GenerationOptions`. A bare model name gets the `dashscope/`
 half added; a name that already carries a vendor is used as written.
+
+Every conversation call — text-only or media — uses the native multimodal-generation resource.
+`DASHSCOPE_MODEL` therefore defaults to `qwen3-vl-plus`, a documented multimodal-generation model.
+Model IDs that only serve the separate text-generation resource are outside this driver's scope.

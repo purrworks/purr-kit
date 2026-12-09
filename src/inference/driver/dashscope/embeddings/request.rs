@@ -21,6 +21,10 @@ pub(crate) struct PreparedEmbedding {
     pub(crate) prepared: Prepared,
     /// How many vectors the answer must carry.
     pub(crate) expected: usize,
+    /// The width every dense vector must have, when one was requested.
+    pub(crate) dimensions: Option<u32>,
+    /// Which vector kinds the request asked for.
+    pub(crate) output: Option<EmbeddingOutput>,
 }
 
 /// Which embedding resource a call names.
@@ -71,10 +75,13 @@ pub(crate) fn build(
 ) -> Result<PreparedEmbedding> {
     let model = resolve_model(request, config)?;
     let dimension = dimension(request)?;
-    match route {
-        Route::Text => text(request, model, dimension),
-        Route::MultiModal => multimodal(request, model, dimension),
-    }
+    let mut prepared = match route {
+        Route::Text => text(request, model, dimension)?,
+        Route::MultiModal => multimodal(request, model, dimension)?,
+    };
+    prepared.dimensions = dimension;
+    prepared.output = output(request);
+    Ok(prepared)
 }
 
 /// The model reference a call resolves to.
@@ -141,6 +148,8 @@ fn text(
             model,
         },
         expected: request.input.len(),
+        dimensions: None,
+        output: None,
     })
 }
 
@@ -232,6 +241,8 @@ fn multimodal(
             model,
         },
         expected,
+        dimensions: None,
+        output: None,
     })
 }
 

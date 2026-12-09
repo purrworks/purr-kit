@@ -47,6 +47,113 @@ impl AudioParts {
     }
 }
 
+/// One speech audio value, after the speech wire's own string rules are applied.
+#[derive(Debug)]
+pub(crate) enum SpeechAudio {
+    /// No audio in this value, which is a valid no-op for an empty terminal payload.
+    None,
+    /// Decoded inline bytes.
+    Inline {
+        /// The media type the bytes claim.
+        media_type: String,
+        /// The bytes.
+        bytes: Vec<u8>,
+        /// The container, when the wire named one.
+        format: Option<String>,
+    },
+    /// A URL the caller fetches.
+    Url {
+        /// Where it lives.
+        url: String,
+        /// The container, when the wire named one.
+        format: Option<String>,
+    },
+}
+
+/// Read a speech audio value.
+///
+/// The speech wire has one shape the generic media parser must not adopt: a bare string is base64
+/// bytes, not a URL. A data URI and an HTTP URL still travel as themselves; an empty string or an
+/// object with empty data is a zero-length no-op, which is how a terminal frame says "no more audio".
+pub(crate) fn read_audio(
+    value: &Value,
+    default_format: Option<&str>,
+    at: &str,
+) -> Result<SpeechAudio> {
+    match value {
+        Value::String(text) if text.is_empty() => Ok(SpeechAudio::None),
+        Value::String(text)
+            if text.starts_with("data:")
+                || text.starts_with("http://")
+                || text.starts_with("https://")
+                || text.starts_with("fileid://") =>
+        {
+            let media = media::read(value, MediaKind::Audio, at)?;
+            Ok(match media.source {
+                MediaSource::Inline { media_type, bytes } => SpeechAudio::Inline {
+                    media_type,
+                    bytes,
+                    format: media.format,
+                },
+                MediaSource::Url { url, .. } => SpeechAudio::Url {
+                    url,
+                    format: media.format,
+                },
+            })
+        }
+        Value::String(text) => {
+            let bytes = media::decode_base64(text, at)?;
+            let format = default_format.map(str::to_owned);
+            Ok(SpeechAudio::Inline {
+                media_type: media_type_for_format(format.as_deref()).to_owned(),
+                bytes,
+                format,
+            })
+        }
+        Value::Object(object) => {
+            let media_value = media_value(value, at)?;
+            let data = object
+                .get("data")
+                .or_else(|| object.get("b64_json"))
+                .and_then(Value::as_str);
+            let url = object.get("url").and_then(Value::as_str);
+            if data.is_some_and(str::is_empty) {
+                if let Some(url) = url {
+                    return Ok(SpeechAudio::Url {
+                        url: url.to_owned(),
+                        format: object
+                            .get("format")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| default_format.map(str::to_owned)),
+                    });
+                }
+                return Ok(SpeechAudio::None);
+            }
+            if data.is_none() && url.is_none() {
+                return Ok(SpeechAudio::None);
+            }
+            let media = media::read(&media_value, MediaKind::Audio, at)?;
+            Ok(match media.source {
+                MediaSource::Inline { media_type, bytes } => SpeechAudio::Inline {
+                    media_type,
+                    bytes,
+                    format: media.format.or_else(|| default_format.map(str::to_owned)),
+                },
+                MediaSource::Url { url, .. } => SpeechAudio::Url {
+                    url,
+                    format: media.format.or_else(|| default_format.map(str::to_owned)),
+                },
+            })
+        }
+        _ => Err(Error::new(
+            ErrorKind::Unusable,
+            "a speech audio value is not a string or an object",
+        )
+        .at(at)),
+    }
+}
+
 /// Read one whole speech answer.
 pub(crate) fn parse(
     body: &Value,
@@ -58,23 +165,31 @@ pub(crate) fn parse(
     let (audio, at) = audio_value(body).ok_or_else(|| {
         Error::new(ErrorKind::Unusable, "the speech answer carries no audio").at("output")
     })?;
-    let media_value = media_value(audio, &at)?;
-    let media = media::read(&media_value, MediaKind::Audio, &at)?;
+    let speech = read_audio(audio, audio["format"].as_str(), &at)?;
     let mut parts = AudioParts::new(body["usage"].clone());
     parts.id = audio["id"]
         .as_str()
         .or_else(|| body["output"]["audio_id"].as_str())
         .map(str::to_owned);
-    match media.source {
-        MediaSource::Inline { media_type, bytes } => {
+    match speech {
+        SpeechAudio::None => {}
+        SpeechAudio::Inline {
+            media_type,
+            bytes,
+            format,
+        } => {
             parts.bytes = bytes;
             parts.media_type = Some(media_type);
+            parts.format = format;
         }
-        MediaSource::Url { url, .. } => parts.url = Some(url),
+        SpeechAudio::Url { url, format } => {
+            parts.url = Some(url);
+            parts.format = format;
+        }
     }
-    parts.format = media
-        .format
-        .or_else(|| audio["format"].as_str().map(str::to_owned));
+    if parts.format.is_none() {
+        parts.format = audio["format"].as_str().map(str::to_owned);
+    }
     if word_timestamps {
         collect_words(audio, &mut parts.data);
         collect_words(&body["output"], &mut parts.data);
@@ -323,6 +438,23 @@ mod tests {
             Some(&2)
         );
         assert_eq!(answer.model.as_str(), "dashscope/qwen-tts-2026-01-01");
+    }
+
+    #[test]
+    fn a_bare_base64_whole_audio_value_is_inline_bytes() {
+        let body = json!({
+            "output": {"audio": "AQID"},
+            "usage": {"characters": 2}
+        });
+        let answer = parse(&body, "dashscope", &requested(), None, false).unwrap();
+        assert!(matches!(
+            &answer.message.content.0[0],
+            Part::Audio {
+                source: MediaSource::Inline { bytes, .. },
+                ..
+            } if bytes == &[1, 2, 3]
+        ));
+        assert!(answer.warnings.is_empty());
     }
 
     #[test]

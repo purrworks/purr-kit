@@ -35,7 +35,7 @@ fn driver(base_url: &str) -> DashScope {
 
 fn request() -> ModelRequest {
     ModelRequest {
-        model: Some(ModelRef::new("dashscope/qwen-plus").unwrap()),
+        model: Some(ModelRef::new("dashscope/qwen3-vl-plus").unwrap()),
         messages: std::sync::Arc::from([Message::user("hi")]),
         ..ModelRequest::default()
     }
@@ -93,7 +93,7 @@ fn text_answer() -> String {
             }]
         },
         "usage": {"input_tokens": 4, "output_tokens": 2},
-        "model": "qwen-plus-2026-01-01",
+        "model": "qwen3-vl-plus-2026-01-01",
         "request_id": "body-1"
     })
     .to_string()
@@ -122,7 +122,7 @@ fn terminal_frame() -> String {
                 "message": {"role": "assistant", "content": ""}
             }]},
             "usage": {"input_tokens": 4, "output_tokens": 2},
-            "model": "qwen-plus-2026-01-01"
+            "model": "qwen3-vl-plus-2026-01-01"
         })
     )
 }
@@ -202,7 +202,7 @@ async fn a_whole_call_posts_the_conversation_body_to_the_multimodal_route() {
     });
     let answer = driver.provider().generate(request).await.unwrap();
     assert_eq!(answer.message.content.as_text(), "hello");
-    assert_eq!(answer.model.as_str(), "dashscope/qwen-plus-2026-01-01");
+    assert_eq!(answer.model.as_str(), "dashscope/qwen3-vl-plus-2026-01-01");
     assert_eq!(answer.outcome.usage.input_tokens, 4);
     assert_eq!(answer.outcome.receipt.request_id.as_deref(), Some("body-1"));
 
@@ -227,7 +227,7 @@ async fn a_whole_call_posts_the_conversation_body_to_the_multimodal_route() {
         "{sent}"
     );
     let body: Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(body["model"], "qwen-plus");
+    assert_eq!(body["model"], "qwen3-vl-plus");
     assert_eq!(body["input"]["messages"][0]["content"], "hi");
     assert_eq!(body["parameters"]["result_format"], "message");
     assert_eq!(body["parameters"]["temperature"], 0.2);
@@ -687,10 +687,11 @@ async fn a_sparse_canonical_embedding_is_refused_before_the_socket_is_opened() {
 }
 
 #[tokio::test]
-async fn a_native_sparse_embedding_keeps_its_entries() {
+async fn a_native_dense_and_sparse_embedding_keeps_both_components() {
     let body = json!({
         "output": {"embeddings": [{
             "index": 0,
+            "embedding": [0.5, 0.25],
             "sparse_embedding": [{"index": 3, "value": 0.75, "token": "cat"}]
         }]},
         "usage": {"total_tokens": 1}
@@ -711,7 +712,92 @@ async fn a_native_sparse_embedding_keeps_its_entries() {
     };
     let answer = driver.embed_native(request).await.unwrap();
     assert_eq!(answer.embeddings[0].sparse[0].token.as_deref(), Some("cat"));
+    assert_eq!(answer.embeddings[0].vector, Some(vec![0.5, 0.25]));
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_native_response_missing_a_requested_component_is_refused() {
+    let body = json!({
+        "output": {"embeddings": [{
+            "index": 0,
+            "sparse_embedding": [{"index": 3, "value": 0.75}]
+        }]},
+        "usage": {"total_tokens": 1}
+    })
+    .to_string();
+    let (base, server) = serve("200 OK", "application/json", body);
+    let driver = driver(&base);
+    let mut options = crate::inference::Options::new();
+    options.insert(TextEmbeddingOptions {
+        output_type: Some(EmbeddingOutput::DenseAndSparse),
+        ..TextEmbeddingOptions::default()
+    });
+    let request = EmbedRequest {
+        model: Some(ModelRef::new("dashscope/text-embedding-v4").unwrap()),
+        input: vec![Content::text("one")],
+        options,
+        ..EmbedRequest::default()
+    };
+    let error = driver.embed_native(request).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(
+        error.field.as_deref(),
+        Some("output.embeddings[0].embedding")
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_native_dense_width_that_differs_from_the_request_is_refused() {
+    let body = json!({
+        "output": {"embeddings": [{"index": 0, "embedding": vec![0.5_f32; 128]}]},
+        "usage": {"total_tokens": 1}
+    })
+    .to_string();
+    let (base, server) = serve("200 OK", "application/json", body);
+    let driver = driver(&base);
+    let request = EmbedRequest {
+        model: Some(ModelRef::new("dashscope/text-embedding-v4").unwrap()),
+        input: vec![Content::text("one")],
+        dimensions: Some(64),
+        ..EmbedRequest::default()
+    };
+    let error = driver.embed_native(request).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(
+        error.field.as_deref(),
+        Some("output.embeddings[0].embedding")
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_native_sparse_only_embedding_needs_no_dense_width_check() {
+    let body = json!({
+        "output": {"embeddings": [{
+            "index": 0,
+            "sparse_embedding": [{"index": 3, "value": 0.75, "token": "cat"}]
+        }]},
+        "usage": {"total_tokens": 1}
+    })
+    .to_string();
+    let (base, server) = serve("200 OK", "application/json", body);
+    let driver = driver(&base);
+    let mut options = crate::inference::Options::new();
+    options.insert(TextEmbeddingOptions {
+        output_type: Some(EmbeddingOutput::Sparse),
+        ..TextEmbeddingOptions::default()
+    });
+    let request = EmbedRequest {
+        model: Some(ModelRef::new("dashscope/text-embedding-v4").unwrap()),
+        input: vec![Content::text("one")],
+        dimensions: Some(64),
+        options,
+    };
+    let answer = driver.embed_native(request).await.unwrap();
     assert_eq!(answer.embeddings[0].vector, None);
+    assert_eq!(answer.embeddings[0].sparse.len(), 1);
     server.join().unwrap();
 }
 

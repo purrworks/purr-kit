@@ -92,6 +92,8 @@ pub(crate) fn parse(
     requested: &ModelRef,
     header_request_id: Option<String>,
     expected: usize,
+    output: Option<super::options::EmbeddingOutput>,
+    dimensions: Option<u32>,
 ) -> Result<NativeEmbeddingResponse> {
     let embeddings = body["output"]["embeddings"].as_array().ok_or_else(|| {
         Error::new(
@@ -143,6 +145,55 @@ pub(crate) fn parse(
             format!("the answer names embedding index {index}, outside the input range"),
         )
         .at("output.embeddings"));
+    }
+
+    for embedding in indexed.values() {
+        let at = format!("output.embeddings[{}]", embedding.index);
+        match output {
+            Some(super::options::EmbeddingOutput::Dense) if embedding.vector.is_none() => {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    "the answer carries no dense vector, which this request asked for",
+                )
+                .at(format!("{at}.embedding")));
+            }
+            Some(super::options::EmbeddingOutput::Sparse) if embedding.sparse.is_empty() => {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    "the answer carries no sparse entries, which this request asked for",
+                )
+                .at(format!("{at}.sparse_embedding")));
+            }
+            Some(super::options::EmbeddingOutput::DenseAndSparse) if embedding.vector.is_none() => {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    "the answer carries no dense vector, which this request asked for",
+                )
+                .at(format!("{at}.embedding")));
+            }
+            Some(super::options::EmbeddingOutput::DenseAndSparse)
+                if embedding.sparse.is_empty() =>
+            {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    "the answer carries no sparse entries, which this request asked for",
+                )
+                .at(format!("{at}.sparse_embedding")));
+            }
+            Some(_) | None => {}
+        }
+        if let (Some(width), Some(vector)) = (dimensions, &embedding.vector)
+            && vector.len() != width as usize
+        {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                format!(
+                    "the vector has {} dimensions, and {width} were requested",
+                    vector.len()
+                ),
+            )
+            .at(format!("{at}.embedding")));
+        }
     }
 
     let model = match body["model"].as_str() {
@@ -431,12 +482,23 @@ mod tests {
     }
 
     fn parse_body(body: Value, expected: usize) -> Result<NativeEmbeddingResponse> {
+        parse_with(body, expected, None, None)
+    }
+
+    fn parse_with(
+        body: Value,
+        expected: usize,
+        output: Option<super::super::options::EmbeddingOutput>,
+        dimensions: Option<u32>,
+    ) -> Result<NativeEmbeddingResponse> {
         parse(
             &body,
             "dashscope",
             &requested(),
             Some("req-1".to_owned()),
             expected,
+            output,
+            dimensions,
         )
     }
 
@@ -608,6 +670,105 @@ mod tests {
 
         let empty = usage(&Value::Null).unwrap();
         assert_eq!(empty, Usage::default());
+    }
+
+    #[test]
+    fn requested_output_kinds_are_enforced_per_embedding() {
+        use super::super::options::EmbeddingOutput;
+
+        let sparse_only = json!({
+            "output": {"embeddings": [{"index": 0, "sparse_embedding": [
+                {"index": 0, "value": 1.0}
+            ]}]},
+            "usage": {"total_tokens": 1}
+        });
+        let error = parse_with(sparse_only, 1, Some(EmbeddingOutput::Dense), None).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(
+            error.field.as_deref(),
+            Some("output.embeddings[0].embedding")
+        );
+
+        let dense_only = json!({
+            "output": {"embeddings": [{"index": 0, "embedding": [1.0]}]},
+            "usage": {"total_tokens": 1}
+        });
+        let error = parse_with(dense_only, 1, Some(EmbeddingOutput::Sparse), None).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(
+            error.field.as_deref(),
+            Some("output.embeddings[0].sparse_embedding")
+        );
+
+        let both = json!({
+            "output": {"embeddings": [{"index": 0, "embedding": [1.0],
+                "sparse_embedding": [{"index": 0, "value": 1.0}]}]},
+            "usage": {"total_tokens": 1}
+        });
+        assert!(parse_with(both.clone(), 1, Some(EmbeddingOutput::DenseAndSparse), None).is_ok());
+        assert!(parse_with(both.clone(), 1, Some(EmbeddingOutput::Sparse), None).is_ok());
+        assert!(parse_with(both, 1, Some(EmbeddingOutput::Dense), None).is_ok());
+
+        let missing_dense = json!({
+            "output": {"embeddings": [{"index": 0, "sparse_embedding": [
+                {"index": 0, "value": 1.0}
+            ]}]},
+            "usage": {"total_tokens": 1}
+        });
+        assert_eq!(
+            parse_with(
+                missing_dense,
+                1,
+                Some(EmbeddingOutput::DenseAndSparse),
+                None
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Unusable
+        );
+        let missing_sparse = json!({
+            "output": {"embeddings": [{"index": 0, "embedding": [1.0]}]},
+            "usage": {"total_tokens": 1}
+        });
+        assert_eq!(
+            parse_with(
+                missing_sparse,
+                1,
+                Some(EmbeddingOutput::DenseAndSparse),
+                None
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Unusable
+        );
+    }
+
+    #[test]
+    fn requested_width_is_checked_for_every_dense_vector() {
+        let too_wide = json!({
+            "output": {"embeddings": [{"index": 0, "embedding": [1.0, 2.0]}]},
+            "usage": {"total_tokens": 1}
+        });
+        let error = parse_with(too_wide, 1, None, Some(1)).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(
+            error.field.as_deref(),
+            Some("output.embeddings[0].embedding")
+        );
+
+        let right = json!({
+            "output": {"embeddings": [{"index": 0, "embedding": [1.0, 2.0]}]},
+            "usage": {"total_tokens": 1}
+        });
+        assert!(parse_with(right, 1, None, Some(2)).is_ok());
+
+        let sparse = json!({
+            "output": {"embeddings": [{"index": 0, "sparse_embedding": [
+                {"index": 0, "value": 1.0}
+            ]}]},
+            "usage": {"total_tokens": 1}
+        });
+        assert!(parse_with(sparse, 1, None, Some(64)).is_ok());
     }
 
     #[test]

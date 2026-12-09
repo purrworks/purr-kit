@@ -12,7 +12,7 @@
 //! DASHSCOPE_REGION=singapore|beijing|us-east-1|hongkong|frankfurt|tokyo
 //! DASHSCOPE_WORKSPACE=<workspace>
 //! DASHSCOPE_ENDPOINT=https://gateway.example/api/v1
-//! DASHSCOPE_MODEL=qwen-plus
+//! DASHSCOPE_MODEL=qwen3-vl-plus
 //! DASHSCOPE_MULTIMODAL_MODEL=qwen3-vl-plus
 //! DASHSCOPE_EMBEDDING_MODEL=text-embedding-v4
 //! DASHSCOPE_IMAGE_MODEL=qwen-image-plus
@@ -24,6 +24,11 @@
 //!
 //! `DASHSCOPE_ENDPOINT` wins over the region and workspace when it is set: it is a complete native
 //! `/api/v1` prefix, which is what a gateway in front of the vendor publishes.
+//!
+//! Every conversation call uses the native multimodal-generation resource, including text-only
+//! turns. `DASHSCOPE_MODEL` therefore defaults to `qwen3-vl-plus`, a documented multimodal-generation
+//! model. Model IDs that only serve the separate text-generation resource are outside this driver's
+//! scope; point the environment at a multimodal-generation model instead.
 
 use std::sync::Arc;
 
@@ -70,7 +75,7 @@ async fn main() {
         }
     };
     let provider = driver.provider();
-    let model = model_name("DASHSCOPE_MODEL", "qwen-plus");
+    let model = model_name("DASHSCOPE_MODEL", "qwen3-vl-plus");
     let multimodal = model_name("DASHSCOPE_MULTIMODAL_MODEL", "qwen3-vl-plus");
     let embedding = model_name("DASHSCOPE_EMBEDDING_MODEL", "text-embedding-v4");
     let image = model_name("DASHSCOPE_IMAGE_MODEL", "qwen-image-plus");

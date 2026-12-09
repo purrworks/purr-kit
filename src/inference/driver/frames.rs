@@ -178,6 +178,10 @@ where
             if let Some(event) = self.assembler.drain() {
                 return Some(event);
             }
+            if self.assembler.settled() {
+                self.finish();
+                return None;
+            }
             let frame = match timeout(self.idle, self.source.next()).await {
                 Err(_) => {
                     self.finish();
@@ -344,6 +348,77 @@ mod tests {
         assert_eq!(
             stream.next().await.unwrap().unwrap_err().kind,
             ErrorKind::Truncated
+        );
+    }
+
+    /// A source that yields one terminal frame and then never answers again.
+    struct TerminalThenNever {
+        sent: bool,
+    }
+
+    impl Source for TerminalThenNever {
+        fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Event>> + Send + '_>> {
+            if self.sent {
+                return Box::pin(std::future::pending());
+            }
+            self.sent = true;
+            Box::pin(async {
+                Ok(Event {
+                    data: "terminal".to_owned(),
+                    ..Event::default()
+                })
+            })
+        }
+    }
+
+    /// An assembler that settles on its first frame.
+    struct Settling {
+        done: bool,
+    }
+
+    impl StreamAssembler for Settling {
+        fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>> {
+            assert_eq!(data, "terminal");
+            self.done = true;
+            Ok(Some(StreamEvent::End {
+                finish: FinishReason::Stop,
+            }))
+        }
+
+        fn settled(&self) -> bool {
+            self.done
+        }
+
+        fn result(self: Box<Self>) -> Result<GenerateResponse> {
+            Ok(GenerateResponse {
+                model: ModelRef::new("openai/gpt-5").unwrap(),
+                message: crate::message::Message::assistant("done"),
+                finish: FinishReason::Stop,
+                outcome: Outcome::default(),
+                warnings: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_settled_stream_does_not_wait_for_another_frame() {
+        let mut stream = ResponseStream::new(
+            Settling { done: false },
+            TerminalThenNever { sent: false },
+            Duration::from_millis(50),
+        );
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(StreamEvent::End {
+                finish: FinishReason::Stop
+            }))
+        ));
+        let next = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .unwrap();
+        assert!(
+            next.is_none(),
+            "a settled stream ends before the source goes idle"
         );
     }
 

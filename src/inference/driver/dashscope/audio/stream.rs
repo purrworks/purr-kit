@@ -11,7 +11,6 @@ use serde_json::Value;
 use super::options::AudioFormat;
 use super::response::{self, AudioParts};
 use crate::error::{Error, ErrorKind, Result};
-use crate::inference::driver::dashscope::media::{self, MediaKind};
 use crate::inference::driver::frames::StreamAssembler;
 use crate::inference::{GenerateResponse, ModelRef, StreamEvent};
 use crate::message::{MediaSource, Part};
@@ -240,13 +239,18 @@ impl Assembler {
 
     /// Append the audio one frame carries.
     fn audio(&mut self, value: &Value, at: &str) -> Result<()> {
-        let media = media::read(&response::media_value(value, at)?, MediaKind::Audio, at)?;
+        let speech = response::read_audio(value, self.format.as_deref(), at)?;
         if let Some(id) = value["id"].as_str() {
             self.audio_id = Some(id.to_owned());
         }
-        match media.source {
-            MediaSource::Inline { media_type, bytes } => {
-                let format = media.format.or_else(|| self.format.clone());
+        match speech {
+            response::SpeechAudio::None => {}
+            response::SpeechAudio::Inline {
+                media_type,
+                bytes,
+                format,
+            } => {
+                let format = format.or_else(|| self.format.clone());
                 let media_type = if media_type == "audio/*" {
                     response::media_type_for_format(format.as_deref()).to_owned()
                 } else {
@@ -269,10 +273,10 @@ impl Assembler {
                     }),
                 });
             }
-            MediaSource::Url { url, .. } => {
+            response::SpeechAudio::Url { url, format } => {
                 if self.bytes.is_empty() {
                     self.url = Some(url);
-                    self.format = media.format.or_else(|| self.format.clone());
+                    self.format = format.or_else(|| self.format.clone());
                 }
             }
         }
@@ -449,6 +453,79 @@ mod tests {
     }
 
     #[test]
+    fn bare_base64_sentence_audio_is_inline_bytes() {
+        let mut assembler = assembler(false);
+        let begin = frame(json!({"output": {"type": "sentence-begin"}}));
+        assert!(matches!(
+            assembler.apply(&begin).unwrap().unwrap(),
+            StreamEvent::Start { .. }
+        ));
+        let synthesis = frame(json!({
+            "output": {
+                "type": "sentence-synthesis",
+                "audio": "AQID",
+                "sentence": {"words": [{"word": "hi", "start": 0, "end": 1}]}
+            }
+        }));
+        let event = assembler.apply(&synthesis).unwrap().unwrap();
+        assert!(matches!(
+            &event,
+            StreamEvent::Chunk { bytes, template: Some(Part::Audio { .. }), .. }
+                if bytes == &[1, 2, 3]
+        ));
+        let stop = frame(json!({"output": {"finish_reason": "stop"}}));
+        assembler.apply(&stop).unwrap();
+        let answer = assembler.result().unwrap();
+        assert!(matches!(
+            &answer.message.content.0[0],
+            Part::Audio {
+                source: MediaSource::Inline { bytes, media_type },
+                ..
+            } if bytes == &[1, 2, 3] && media_type == "audio/wav"
+        ));
+        assert!(answer.warnings.is_empty());
+    }
+
+    #[test]
+    fn an_empty_terminal_audio_payload_does_not_change_assembled_bytes() {
+        let mut assembler = assembler(false);
+        let chunk = frame(json!({"output": {"audio": {"data": "AQID", "format": "wav"}}}));
+        assembler.apply(&chunk).unwrap();
+        assembler.drain().unwrap().unwrap();
+        let stop = frame(json!({
+            "output": {
+                "audio": {"data": ""},
+                "finish_reason": "stop"
+            }
+        }));
+        assert!(matches!(
+            assembler.apply(&stop).unwrap().unwrap(),
+            StreamEvent::End {
+                finish: FinishReason::Stop
+            }
+        ));
+        let answer = assembler.result().unwrap();
+        assert!(matches!(
+            &answer.message.content.0[0],
+            Part::Audio {
+                source: MediaSource::Inline { bytes, .. },
+                ..
+            } if bytes == &[1, 2, 3]
+        ));
+    }
+
+    #[test]
+    fn an_empty_terminal_payload_with_no_earlier_audio_is_still_unusable() {
+        let mut assembler = assembler(false);
+        let stop = frame(json!({
+            "output": {"audio": {"data": ""}, "finish_reason": "stop"}
+        }));
+        let error = assembler.apply(&stop).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Unusable);
+    }
+
+    #[test]
     fn a_null_finish_reason_does_not_end_a_speech_stream() {
         let mut assembler = assembler(false);
         let first = frame(json!({
@@ -582,6 +659,48 @@ mod tests {
             .apply(r#"{"code":"InvalidParameter","message":"bad"}"#)
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
+    }
+
+    #[tokio::test]
+    async fn the_shared_frame_loop_accepts_an_empty_terminal_audio_payload() {
+        use crate::inference::driver::frames::{List, ResponseStream};
+        use eventsource_stream::Event;
+
+        let frames = vec![
+            Event {
+                data: frame(json!({"output": {"audio": {"data": "AQID", "format": "wav"}}})),
+                ..Event::default()
+            },
+            Event {
+                data: frame(json!({
+                    "output": {
+                        "audio": {"data": ""},
+                        "finish_reason": "stop"
+                    }
+                })),
+                ..Event::default()
+            },
+        ];
+        let mut stream = ResponseStream::new(
+            assembler(false),
+            List::new(frames),
+            std::time::Duration::from_secs(1),
+        );
+        let mut ended = false;
+        while let Some(event) = stream.next().await {
+            if let StreamEvent::End { .. } = event.unwrap() {
+                ended = true;
+            }
+        }
+        assert!(ended);
+        let answer = Box::new(stream).result().unwrap();
+        assert!(matches!(
+            &answer.message.content.0[0],
+            Part::Audio {
+                source: MediaSource::Inline { bytes, .. },
+                ..
+            } if bytes == &[1, 2, 3]
+        ));
     }
 
     #[tokio::test]

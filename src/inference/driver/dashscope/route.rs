@@ -124,7 +124,7 @@ mod tests {
 
     fn request() -> ModelRequest {
         ModelRequest {
-            model: Some(ModelRef::new("dashscope/qwen-plus").unwrap()),
+            model: Some(ModelRef::new("dashscope/qwen3-vl-plus").unwrap()),
             ..ModelRequest::default()
         }
     }

@@ -47,6 +47,8 @@ pub(crate) async fn embed(driver: &DashScope, request: EmbedRequest) -> Result<E
         &posted.model,
         posted.request_id,
         prepared.expected,
+        prepared.output,
+        prepared.dimensions,
     )?;
     let mut vectors = Vec::with_capacity(native.embeddings.len());
     for embedding in native.embeddings {
@@ -81,6 +83,8 @@ pub(crate) async fn embed_native(
         &posted.model,
         posted.request_id,
         prepared.expected,
+        prepared.output,
+        prepared.dimensions,
     )
 }
 

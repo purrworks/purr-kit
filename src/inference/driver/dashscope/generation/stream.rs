@@ -793,7 +793,7 @@ mod tests {
     use crate::inference::{FinishReason, Stream as _};
 
     fn requested() -> ModelRef {
-        ModelRef::new("dashscope/qwen-plus").unwrap()
+        ModelRef::new("dashscope/qwen3-vl-plus").unwrap()
     }
 
     fn assembler() -> Assembler {
@@ -822,7 +822,7 @@ mod tests {
                 "message": {"role": "assistant", "content": ""}
             }]},
             "usage": {"input_tokens": 3, "output_tokens": 2},
-            "model": "qwen-plus-2026-01-01",
+            "model": "qwen3-vl-plus-2026-01-01",
             "request_id": "body-1"
         }))
     }
@@ -847,7 +847,7 @@ mod tests {
         assert!(assembler.settled());
         let answer = assembler.result().unwrap();
         assert_eq!(answer.message.content.as_text(), "hello");
-        assert_eq!(answer.model.as_str(), "dashscope/qwen-plus-2026-01-01");
+        assert_eq!(answer.model.as_str(), "dashscope/qwen3-vl-plus-2026-01-01");
         assert_eq!(answer.outcome.receipt.request_id.as_deref(), Some("body-1"));
         assert_eq!(answer.outcome.usage.input_tokens, 3);
     }

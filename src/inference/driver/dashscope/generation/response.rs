@@ -555,7 +555,7 @@ mod tests {
     use super::*;
 
     fn requested() -> ModelRef {
-        ModelRef::new("dashscope/qwen-plus").unwrap()
+        ModelRef::new("dashscope/qwen3-vl-plus").unwrap()
     }
 
     fn parse_body(body: Value) -> Result<NativeGenerationResponse> {
@@ -580,7 +580,7 @@ mod tests {
                 "input_tokens_details": {"text_tokens": 12},
                 "output_tokens_details": {"text_tokens": 7, "reasoning_tokens": 2}
             },
-            "model": "qwen-plus-2026-01-01",
+            "model": "qwen3-vl-plus-2026-01-01",
             "request_id": "body-1"
         })
     }
@@ -592,7 +592,7 @@ mod tests {
         assert_eq!(answer.choices[0].message.role, Role::Assistant);
         assert_eq!(answer.choices[0].message.content.as_text(), "hello");
         assert_eq!(answer.choices[0].finish, FinishReason::Stop);
-        assert_eq!(answer.model.as_str(), "dashscope/qwen-plus-2026-01-01");
+        assert_eq!(answer.model.as_str(), "dashscope/qwen3-vl-plus-2026-01-01");
         assert_eq!(answer.outcome.receipt.request_id.as_deref(), Some("body-1"));
     }
 

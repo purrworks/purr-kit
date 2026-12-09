@@ -17,6 +17,10 @@
 //! Their bodies differ; the endpoint does not. Speech selects the synthesiser resource by its variant,
 //! and embeddings use their own resources through [`Embedder`](crate::inference::Embedder).
 //!
+//! Every ordinary conversation uses the multimodal-generation resource, including a text-only one.
+//! Model IDs that serve only DashScope's separate text-generation resource are outside this driver's
+//! scope; callers choose a documented multimodal-generation model.
+//!
 //! The media those routes carry is a picture, an audio clip, a video or a file, by URL or as inline
 //! base64; the driver turns inline bytes into a data URI and never fetches a URL itself.
 //!

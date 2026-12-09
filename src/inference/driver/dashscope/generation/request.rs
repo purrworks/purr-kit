@@ -922,7 +922,7 @@ mod tests {
 
     fn request(messages: Vec<Message>) -> ModelRequest {
         ModelRequest {
-            model: Some(ModelRef::new("dashscope/qwen-plus").unwrap()),
+            model: Some(ModelRef::new("dashscope/qwen3-vl-plus").unwrap()),
             messages: Arc::from(messages),
             ..ModelRequest::default()
         }
@@ -947,7 +947,7 @@ mod tests {
     #[test]
     fn a_text_turn_is_one_string_message_with_the_drivers_own_result_format() {
         let body = body(&request(vec![Message::user("hi")]));
-        assert_eq!(body["model"], "qwen-plus");
+        assert_eq!(body["model"], "qwen3-vl-plus");
         assert_eq!(body["input"]["messages"][0]["role"], "user");
         assert_eq!(body["input"]["messages"][0]["content"], "hi");
         assert_eq!(body["parameters"]["result_format"], "message");
