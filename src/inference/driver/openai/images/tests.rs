@@ -25,9 +25,12 @@ fn config() -> Config {
     )
 }
 
+fn model() -> ModelRef {
+    ModelRef::new("openai/gpt-image-1").unwrap()
+}
+
 fn request(messages: Vec<Message>) -> ModelRequest {
     ModelRequest {
-        model: Some(ModelRef::new("openai/gpt-image-1").unwrap()),
         messages: Arc::from(messages),
         ..ModelRequest::default()
     }
@@ -55,6 +58,7 @@ fn the_ids_name_the_two_routes() {
 #[test]
 fn a_generation_is_a_prompt_and_the_knobs_that_were_set() {
     let prepared = generations(
+        &model(),
         &request(vec![Message::user("a quiet harbour")]),
         &config(),
         &ImagesOptions {
@@ -78,6 +82,7 @@ fn a_conversation_that_is_not_one_sentence_is_refused_by_field() {
     // This wire has no field for a conversation, and inventing a flattening rule would be a
     // request the caller cannot see afterwards.
     let error = generations(
+        &model(),
         &request(vec![Message::user("a"), Message::user("b")]),
         &config(),
         &ImagesOptions::default(),
@@ -91,6 +96,7 @@ fn a_conversation_that_is_not_one_sentence_is_refused_by_field() {
 #[test]
 fn a_tool_call_in_an_image_prompt_is_refused_where_it_was_written() {
     let error = generations(
+        &model(),
         &request(vec![Message {
             role: Role::User,
             content: Content::new([Part::ToolCall {
@@ -118,6 +124,7 @@ fn an_edit_carries_its_images_a_prompt_and_a_mask() {
         text: "make it winter".to_owned(),
     });
     let prepared = edits(
+        &model(),
         &request(vec![message]),
         &config(),
         &ImageEditOptions {
@@ -139,6 +146,7 @@ fn an_edit_carries_its_images_a_prompt_and_a_mask() {
 #[test]
 fn an_edit_without_an_image_is_refused() {
     let error = edits(
+        &model(),
         &request(vec![Message::user("make it winter")]),
         &config(),
         &ImageEditOptions::default(),
@@ -152,6 +160,7 @@ fn an_edit_without_an_image_is_refused() {
 #[test]
 fn an_edit_whose_image_is_a_url_is_refused_rather_than_fetched() {
     let error = edits(
+        &model(),
         &request(vec![Message {
             role: Role::User,
             content: Content::new([
@@ -300,4 +309,30 @@ fn a_call_that_names_one_image_route_gets_it() {
     let mut edit = request(vec![Message::user("a")]);
     edit.options.insert(ImageEditOptions::default());
     assert_eq!(named(&edit).unwrap(), Some(Named::Edit));
+}
+
+#[test]
+fn a_model_from_another_vendor_is_refused_by_both_image_routes() {
+    let wrong = ModelRef::new("azure/gpt-image-1").unwrap();
+    let error = generations(
+        &wrong,
+        &request(vec![Message::user("a cat")]),
+        &config(),
+        &ImagesOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("model"));
+
+    let error = edits(
+        &wrong,
+        &request(vec![Message::user("a cat")]),
+        &config(),
+        &ImageEditOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("model"));
 }

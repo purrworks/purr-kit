@@ -341,33 +341,37 @@ impl Generator for MiniMax {
         ACCEPTS
     }
 
-    async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
+    async fn generate(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
         accept(&request.options, ACCEPTS)?;
         let route = route(&request)?;
         event!(
             info,
             route = crate::tracing::debug(route),
-            model = crate::tracing::debug(request.model.as_ref()),
+            model = crate::tracing::debug(model),
             "driver.route"
         );
         match route {
-            Route::Images => images::generate(self, request).await,
-            Route::Speech => speech::generate(self, request).await,
+            Route::Images => images::generate(self, model, request).await,
+            Route::Speech => speech::generate(self, model, request).await,
         }
     }
 
-    async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
+    async fn generate_stream(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
         accept(&request.options, ACCEPTS)?;
         let route = route(&request)?;
         event!(
             info,
             route = crate::tracing::debug(route),
-            model = crate::tracing::debug(request.model.as_ref()),
+            model = crate::tracing::debug(model),
             "driver.route"
         );
         match route {
-            Route::Images => images::stream(self, request).await,
-            Route::Speech => speech::stream(self, request).await,
+            Route::Images => images::stream(self, model, request).await,
+            Route::Speech => speech::stream(self, model, request).await,
         }
     }
 }

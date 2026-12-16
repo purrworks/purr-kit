@@ -9,8 +9,6 @@ use crate::message::Content;
 /// A document is content, not an utterance: it has no role and may contain several parts.
 #[derive(Debug, Clone, Default)]
 pub struct EmbedRequest {
-    /// Which model embeds.
-    pub model: Option<ModelRef>,
     /// One element per document.
     pub input: Vec<Content>,
     /// A requested width. `None` means the model's declared default.

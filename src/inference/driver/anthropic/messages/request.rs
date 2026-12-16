@@ -41,7 +41,7 @@ pub(crate) struct Prepared {
 /// The body a bench needs, without the transport.
 #[doc(hidden)]
 #[must_use]
-pub fn messages_body_for_bench(request: &ModelRequest) -> Value {
+pub fn messages_body_for_bench(model: &ModelRef, request: &ModelRequest) -> Value {
     let config = Config::new(
         crate::inference::driver::Auth::Header {
             name: "x-api-key".to_owned(),
@@ -49,7 +49,7 @@ pub fn messages_body_for_bench(request: &ModelRequest) -> Value {
         },
         Default::default(),
     );
-    build(request, &config, false)
+    build(model, request, &config, false)
         .map(|prepared| prepared.body)
         .unwrap_or(Value::Null)
 }
@@ -58,8 +58,13 @@ pub fn messages_body_for_bench(request: &ModelRequest) -> Value {
 ///
 /// `streaming` adds `stream: true`. Its absence is the wire's default and therefore what a whole
 /// answer sends: a call that will not read a stream does not ask for one.
-pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) -> Result<Prepared> {
-    let model = crate::inference::driver::anthropic::model_of(request, config)?;
+pub(crate) fn build(
+    model: &ModelRef,
+    request: &ModelRequest,
+    config: &Config,
+    streaming: bool,
+) -> Result<Prepared> {
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     // This route answers with prose and tool calls, so a shape it does not produce is refused before
     // the call is spent: the alternative is a caller paying for an image and receiving a paragraph.
     if let Some(output) = request.output
@@ -135,7 +140,7 @@ pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) ->
 
     Ok(Prepared {
         body: Value::Object(body),
-        model,
+        model: model.clone(),
         warnings,
     })
 }

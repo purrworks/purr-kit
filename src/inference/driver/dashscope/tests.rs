@@ -35,7 +35,6 @@ fn driver(base_url: &str) -> DashScope {
 
 fn request() -> ModelRequest {
     ModelRequest {
-        model: Some(ModelRef::new("dashscope/qwen3-vl-plus").unwrap()),
         messages: std::sync::Arc::from([Message::user("hi")]),
         ..ModelRequest::default()
     }
@@ -160,17 +159,22 @@ async fn a_decision_answers_unsupported_and_an_empty_embedding_is_invalid() {
     let provider = driver.provider();
     assert_eq!(
         provider
-            .decide(crate::inference::DecisionRequest::default())
+            .decide(
+                &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+                crate::inference::DecisionRequest::default()
+            )
             .await
             .unwrap_err()
             .kind,
         ErrorKind::Unsupported
     );
     let request = EmbedRequest {
-        model: Some(ModelRef::new("dashscope/text-embedding-v4").unwrap()),
         ..EmbedRequest::default()
     };
-    let error = provider.embed(request).await.unwrap_err();
+    let error = provider
+        .embed(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("input"));
 }
@@ -179,7 +183,14 @@ async fn a_decision_answers_unsupported_and_an_empty_embedding_is_invalid() {
 async fn a_default_pure_text_call_uses_the_multimodal_route() {
     let (base, server) = serve("200 OK", "application/json", text_answer());
     let driver = driver(&base);
-    driver.provider().generate(request()).await.unwrap();
+    driver
+        .provider()
+        .generate(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request(),
+        )
+        .await
+        .unwrap();
 
     let sent = String::from_utf8(server.join().unwrap()).unwrap();
     assert!(
@@ -200,7 +211,11 @@ async fn a_whole_call_posts_the_conversation_body_to_the_multimodal_route() {
         temperature: Some(0.2),
         ..GenerationOptions::default()
     });
-    let answer = driver.provider().generate(request).await.unwrap();
+    let answer = driver
+        .provider()
+        .generate(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
     assert_eq!(answer.message.content.as_text(), "hello");
     assert_eq!(answer.model.as_str(), "dashscope/qwen3-vl-plus-2026-01-01");
     assert_eq!(answer.outcome.usage.input_tokens, 4);
@@ -239,7 +254,6 @@ async fn a_picture_call_uses_the_same_route_and_carries_inline_media_as_a_data_u
     let (base, server) = serve("200 OK", "application/json", text_answer());
     let driver = driver(&base);
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("dashscope/qwen3-vl-plus").unwrap()),
         messages: std::sync::Arc::from([Message {
             role: crate::message::Role::User,
             content: Content::new([
@@ -261,7 +275,11 @@ async fn a_picture_call_uses_the_same_route_and_carries_inline_media_as_a_data_u
         temperature: Some(0.2),
         ..GenerationOptions::default()
     });
-    driver.provider().generate(request).await.unwrap();
+    driver
+        .provider()
+        .generate(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
 
     let sent = String::from_utf8(server.join().unwrap()).unwrap();
     assert!(
@@ -291,7 +309,14 @@ async fn a_streamed_call_sets_the_header_the_route_owns_and_ends_with_an_answer(
         ..Config::default()
     };
     let driver = DashScope::new(config).unwrap();
-    let mut stream = driver.provider().generate_stream(request()).await.unwrap();
+    let mut stream = driver
+        .provider()
+        .generate_stream(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request(),
+        )
+        .await
+        .unwrap();
     let mut text = String::new();
     let mut ended = false;
     while let Some(event) = stream.next().await {
@@ -323,7 +348,14 @@ async fn a_streamed_call_sets_the_header_the_route_owns_and_ends_with_an_answer(
 async fn a_stream_that_ends_without_a_terminal_frame_is_truncated() {
     let (base, server) = serve("200 OK", "text/event-stream", text_frame("half"));
     let driver = driver(&base);
-    let mut stream = driver.provider().generate_stream(request()).await.unwrap();
+    let mut stream = driver
+        .provider()
+        .generate_stream(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request(),
+        )
+        .await
+        .unwrap();
     let mut failure = None;
     while let Some(event) = stream.next().await {
         if let Err(error) = event {
@@ -357,7 +389,14 @@ async fn a_native_refusal_keeps_its_kind_and_the_delay_it_named() {
         stream.write_all(response.as_bytes()).unwrap();
     });
     let driver = driver(&format!("http://{address}/api/v1"));
-    let error = driver.provider().generate(request()).await.unwrap_err();
+    let error = driver
+        .provider()
+        .generate(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request(),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Budget);
     assert_eq!(error.retry_after_millis, Some(5_000));
     assert!(error.message.contains("r1"), "{error:?}");
@@ -374,7 +413,14 @@ async fn a_success_status_with_an_error_body_is_not_read_as_an_answer() {
     .to_string();
     let (base, server) = serve("200 OK", "application/json", body);
     let driver = driver(&base);
-    let error = driver.provider().generate(request()).await.unwrap_err();
+    let error = driver
+        .provider()
+        .generate(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request(),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert!(error.message.contains("r2"), "{error:?}");
     server.join().unwrap();
@@ -384,7 +430,13 @@ async fn a_success_status_with_an_error_body_is_not_read_as_an_answer() {
 async fn an_answer_that_is_not_json_is_unusable_at_the_body() {
     let (base, server) = serve("200 OK", "application/json", "no!".to_owned());
     let driver = driver(&base);
-    let error = driver.generate_native(request()).await.unwrap_err();
+    let error = driver
+        .generate_native(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request(),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unusable);
     assert_eq!(error.field.as_deref(), Some("body"));
     server.join().unwrap();
@@ -408,14 +460,24 @@ async fn several_choices_are_available_natively_and_refused_by_the_canonical_doo
         n: Some(2),
         ..GenerationOptions::default()
     });
-    let native = live.generate_native(request.clone()).await.unwrap();
+    let native = live
+        .generate_native(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request.clone(),
+        )
+        .await
+        .unwrap();
     assert_eq!(native.choices.len(), 2);
     assert_eq!(native.outcome.usage.input_tokens, 3);
     server.join().unwrap();
 
     // The canonical door is checked before a socket is opened: the base URL points nowhere.
     let unreachable = driver("http://127.0.0.1:1/api/v1");
-    let error = unreachable.provider().generate(request).await.unwrap_err();
+    let error = unreachable
+        .provider()
+        .generate(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(
         error.field.as_deref(),
@@ -431,7 +493,10 @@ async fn n_zero_is_refused_even_natively() {
         n: Some(0),
         ..GenerationOptions::default()
     });
-    let error = driver.generate_native(request).await.unwrap_err();
+    let error = driver
+        .generate_native(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(
         error.field.as_deref(),
@@ -447,7 +512,11 @@ async fn a_visual_only_option_on_pure_text_is_refused_before_the_socket_is_opene
         vl_high_resolution_images: Some(true),
         ..GenerationOptions::default()
     });
-    let error = driver.provider().generate(request).await.unwrap_err();
+    let error = driver
+        .provider()
+        .generate(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(
         error.field.as_deref(),
@@ -466,7 +535,11 @@ async fn the_old_multimodal_option_id_is_not_accepted() {
     let driver = driver("http://127.0.0.1:1/api/v1");
     let mut request = request();
     request.options.insert(OldMultiModalOptions);
-    let error = driver.provider().generate(request).await.unwrap_err();
+    let error = driver
+        .provider()
+        .generate(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(
         error.field.as_deref(),
@@ -477,9 +550,12 @@ async fn the_old_multimodal_option_id_is_not_accepted() {
 #[tokio::test]
 async fn a_model_from_another_vendor_is_refused_before_dispatch() {
     let driver = driver("http://127.0.0.1:1/api/v1");
-    let mut request = request();
-    request.model = Some(ModelRef::new("openai/gpt-5").unwrap());
-    let error = driver.provider().generate(request).await.unwrap_err();
+    let request = request();
+    let error = driver
+        .provider()
+        .generate(&ModelRef::new("openai/gpt-5").unwrap(), request)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("model"));
 }
@@ -495,7 +571,11 @@ async fn an_option_this_driver_does_not_declare_is_refused_by_the_provider() {
     let driver = driver("http://127.0.0.1:1/api/v1");
     let mut request = request();
     request.options.insert(Foreign);
-    let error = driver.provider().generate(request).await.unwrap_err();
+    let error = driver
+        .provider()
+        .generate(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("options.test/foreign"));
 }
@@ -640,12 +720,15 @@ async fn a_text_embedding_posts_texts_and_restores_dense_vectors_by_index() {
         ..TextEmbeddingOptions::default()
     });
     let request = EmbedRequest {
-        model: Some(ModelRef::new("dashscope/text-embedding-v4").unwrap()),
         input: vec![Content::text("one"), Content::text("two")],
         dimensions: Some(1),
         options: input,
     };
-    let answer = driver.provider().embed(request).await.unwrap();
+    let answer = driver
+        .provider()
+        .embed(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
     assert_eq!(answer.vectors, vec![vec![0.25], vec![0.5]]);
     assert_eq!(answer.outcome.usage.input_tokens, 2);
     assert_eq!(
@@ -673,12 +756,15 @@ async fn a_sparse_canonical_embedding_is_refused_before_the_socket_is_opened() {
         ..TextEmbeddingOptions::default()
     });
     let request = EmbedRequest {
-        model: Some(ModelRef::new("dashscope/text-embedding-v4").unwrap()),
         input: vec![Content::text("one")],
         options,
         ..EmbedRequest::default()
     };
-    let error = driver.provider().embed(request).await.unwrap_err();
+    let error = driver
+        .provider()
+        .embed(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert_eq!(
         error.field.as_deref(),
@@ -705,12 +791,14 @@ async fn a_native_dense_and_sparse_embedding_keeps_both_components() {
         ..TextEmbeddingOptions::default()
     });
     let request = EmbedRequest {
-        model: Some(ModelRef::new("dashscope/text-embedding-v4").unwrap()),
         input: vec![Content::text("one")],
         options,
         ..EmbedRequest::default()
     };
-    let answer = driver.embed_native(request).await.unwrap();
+    let answer = driver
+        .embed_native(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
     assert_eq!(answer.embeddings[0].sparse[0].token.as_deref(), Some("cat"));
     assert_eq!(answer.embeddings[0].vector, Some(vec![0.5, 0.25]));
     server.join().unwrap();
@@ -734,12 +822,14 @@ async fn a_native_response_missing_a_requested_component_is_refused() {
         ..TextEmbeddingOptions::default()
     });
     let request = EmbedRequest {
-        model: Some(ModelRef::new("dashscope/text-embedding-v4").unwrap()),
         input: vec![Content::text("one")],
         options,
         ..EmbedRequest::default()
     };
-    let error = driver.embed_native(request).await.unwrap_err();
+    let error = driver
+        .embed_native(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unusable);
     assert_eq!(
         error.field.as_deref(),
@@ -758,12 +848,14 @@ async fn a_native_dense_width_that_differs_from_the_request_is_refused() {
     let (base, server) = serve("200 OK", "application/json", body);
     let driver = driver(&base);
     let request = EmbedRequest {
-        model: Some(ModelRef::new("dashscope/text-embedding-v4").unwrap()),
         input: vec![Content::text("one")],
         dimensions: Some(64),
         ..EmbedRequest::default()
     };
-    let error = driver.embed_native(request).await.unwrap_err();
+    let error = driver
+        .embed_native(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unusable);
     assert_eq!(
         error.field.as_deref(),
@@ -790,12 +882,14 @@ async fn a_native_sparse_only_embedding_needs_no_dense_width_check() {
         ..TextEmbeddingOptions::default()
     });
     let request = EmbedRequest {
-        model: Some(ModelRef::new("dashscope/text-embedding-v4").unwrap()),
         input: vec![Content::text("one")],
         dimensions: Some(64),
         options,
     };
-    let answer = driver.embed_native(request).await.unwrap();
+    let answer = driver
+        .embed_native(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
     assert_eq!(answer.embeddings[0].vector, None);
     assert_eq!(answer.embeddings[0].sparse.len(), 1);
     server.join().unwrap();
@@ -819,7 +913,6 @@ async fn a_multimodal_embedding_posts_contents_and_returns_one_vector_per_docume
         ..MultiModalEmbeddingOptions::default()
     });
     let request = EmbedRequest {
-        model: Some(ModelRef::new("dashscope/multimodal-embedding-v1").unwrap()),
         input: vec![
             Content::text("one"),
             Content::new([Part::Image {
@@ -832,7 +925,11 @@ async fn a_multimodal_embedding_posts_contents_and_returns_one_vector_per_docume
         options,
         ..EmbedRequest::default()
     };
-    let answer = driver.provider().embed(request).await.unwrap();
+    let answer = driver
+        .provider()
+        .embed(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
     assert_eq!(answer.vectors, vec![vec![0.5], vec![0.25]]);
     let sent = server.join().unwrap();
     assert!(path_of(sent.clone()).starts_with(
@@ -861,7 +958,6 @@ async fn an_image_call_uses_the_conversation_resource_and_returns_image_parts() 
     let (base, server) = serve("200 OK", "application/json", body);
     let driver = driver(&base);
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("dashscope/qwen-image").unwrap()),
         messages: std::sync::Arc::from([Message::user("a cat")]),
         output: Some(crate::inference::Output::Image),
         ..ModelRequest::default()
@@ -874,7 +970,11 @@ async fn an_image_call_uses_the_conversation_resource_and_returns_image_parts() 
         }),
         ..ImagesOptions::default()
     });
-    let answer = driver.provider().generate(request).await.unwrap();
+    let answer = driver
+        .provider()
+        .generate(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
     assert!(matches!(
         answer.message.content.0[0],
         Part::Image {
@@ -904,7 +1004,6 @@ async fn an_image_call_uses_the_conversation_resource_and_returns_image_parts() 
 async fn an_image_stream_is_refused_before_the_socket_is_opened() {
     let driver = driver("http://127.0.0.1:1/api/v1");
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("dashscope/qwen-image").unwrap()),
         messages: std::sync::Arc::from([Message::user("a cat")]),
         output: Some(crate::inference::Output::Image),
         ..ModelRequest::default()
@@ -912,7 +1011,7 @@ async fn an_image_stream_is_refused_before_the_socket_is_opened() {
     request.options.insert(ImagesOptions::default());
     let error = driver
         .provider()
-        .generate_stream(request)
+        .generate_stream(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
         .await
         .err()
         .unwrap();
@@ -930,13 +1029,16 @@ async fn qwen_tts_uses_the_conversation_resource_and_returns_audio() {
     let (base, server) = serve("200 OK", "application/json", body);
     let driver = driver(&base);
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("dashscope/qwen-tts").unwrap()),
         messages: std::sync::Arc::from([Message::user("speak")]),
         output: Some(crate::inference::Output::Audio),
         ..ModelRequest::default()
     };
     request.options.insert(SpeechOptions::qwen_tts("Cherry"));
-    let answer = driver.provider().generate(request).await.unwrap();
+    let answer = driver
+        .provider()
+        .generate(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
     assert!(matches!(
         answer.message.content.0[0],
         Part::Audio {
@@ -974,13 +1076,16 @@ async fn qwen_audio_tts_uses_the_speech_synthesizer_resource() {
     let (base, server) = serve("200 OK", "application/json", body);
     let driver = driver(&base);
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("dashscope/qwen-audio-tts").unwrap()),
         messages: std::sync::Arc::from([Message::user("speak")]),
         output: Some(crate::inference::Output::Audio),
         ..ModelRequest::default()
     };
     request.options.insert(SpeechOptions::audio_tts("Ethan"));
-    let answer = driver.provider().generate(request).await.unwrap();
+    let answer = driver
+        .provider()
+        .generate(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
     assert_eq!(answer.warnings[0].code, "expiring_url");
     let sent = server.join().unwrap();
     assert!(
@@ -1003,13 +1108,16 @@ async fn a_tts_stream_emits_audio_chunks_and_ends() {
     let (base, server) = serve("200 OK", "text/event-stream", body);
     let driver = driver(&base);
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("dashscope/qwen-tts").unwrap()),
         messages: std::sync::Arc::from([Message::user("speak")]),
         output: Some(crate::inference::Output::Audio),
         ..ModelRequest::default()
     };
     request.options.insert(SpeechOptions::qwen_tts("Cherry"));
-    let mut stream = driver.provider().generate_stream(request).await.unwrap();
+    let mut stream = driver
+        .provider()
+        .generate_stream(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
     let mut chunks = 0;
     let mut ended = false;
     while let Some(event) = stream.next().await {
@@ -1050,7 +1158,6 @@ async fn transcription_posts_the_audio_turn_and_keeps_annotations() {
     let (base, server) = serve("200 OK", "application/json", body);
     let driver = driver(&base);
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("dashscope/qwen3-asr-flash").unwrap()),
         messages: std::sync::Arc::from([Message {
             role: crate::message::Role::User,
             content: Content::new([Part::Audio {
@@ -1070,7 +1177,11 @@ async fn transcription_posts_the_audio_turn_and_keeps_annotations() {
         enable_itn: Some(true),
         ..TranscriptionOptions::default()
     });
-    let answer = driver.provider().generate(request).await.unwrap();
+    let answer = driver
+        .provider()
+        .generate(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
     assert_eq!(answer.message.content.as_text(), "hello");
     assert!(answer.message.content.0.iter().any(|part| matches!(
         part,
@@ -1114,7 +1225,6 @@ async fn a_transcription_stream_emits_text_and_collects_annotations() {
     let (base, server) = serve("200 OK", "text/event-stream", body);
     let driver = driver(&base);
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("dashscope/qwen3-asr-flash").unwrap()),
         messages: std::sync::Arc::from([Message {
             role: crate::message::Role::User,
             content: Content::new([Part::Audio {
@@ -1130,7 +1240,11 @@ async fn a_transcription_stream_emits_text_and_collects_annotations() {
         ..ModelRequest::default()
     };
     request.options.insert(TranscriptionOptions::default());
-    let mut stream = driver.provider().generate_stream(request).await.unwrap();
+    let mut stream = driver
+        .provider()
+        .generate_stream(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap();
     let mut text = String::new();
     while let Some(event) = stream.next().await {
         if let StreamEvent::Text { text: fragment, .. } = event.unwrap() {

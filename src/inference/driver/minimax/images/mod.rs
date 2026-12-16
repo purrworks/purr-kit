@@ -20,11 +20,15 @@ pub use options::{
 use super::MiniMax;
 use crate::error::Result;
 use crate::inference::driver::frames::{Network, ResponseStream};
-use crate::inference::{GenerateResponse, ModelRequest, Stream};
+use crate::inference::{GenerateResponse, ModelRef, ModelRequest, Stream};
 
 /// One whole image call.
-pub(crate) async fn generate(driver: &MiniMax, request: ModelRequest) -> Result<GenerateResponse> {
-    let prepared = request::build(&request, driver.config(), false)?;
+pub(crate) async fn generate(
+    driver: &MiniMax,
+    model: &ModelRef,
+    request: ModelRequest,
+) -> Result<GenerateResponse> {
+    let prepared = request::build(model, &request, driver.config(), false)?;
     let posted = driver.post(prepared.prepared).await?;
     response::parse(
         &posted.body,
@@ -37,8 +41,12 @@ pub(crate) async fn generate(driver: &MiniMax, request: ModelRequest) -> Result<
 }
 
 /// One streamed image call.
-pub(crate) async fn stream(driver: &MiniMax, request: ModelRequest) -> Result<Box<dyn Stream>> {
-    let prepared = request::build(&request, driver.config(), true)?;
+pub(crate) async fn stream(
+    driver: &MiniMax,
+    model: &ModelRef,
+    request: ModelRequest,
+) -> Result<Box<dyn Stream>> {
+    let prepared = request::build(model, &request, driver.config(), true)?;
     let options = request
         .options
         .get::<ImagesOptions>()

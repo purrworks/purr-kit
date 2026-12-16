@@ -1,9 +1,9 @@
 //! Every knob `POST /v1/messages` has at the request level, typed.
 //!
 //! One type per endpoint rather than one per vendor, because a knob's name belongs to the endpoint it
-//! is sent to. Fields a [`ModelRequest`](crate::inference::ModelRequest) already carries — `model`,
-//! `messages`, `instructions`, `tools` and `max_output_tokens` — are not repeated here: one fact with
-//! two homes is one fact that can disagree with itself.
+//! is sent to. Fields a [`ModelRequest`](crate::inference::ModelRequest) already carries — `messages`,
+//! `instructions`, `tools` and `max_output_tokens` — are not repeated here, and the model is the
+//! call's first argument: one fact with two homes is one fact that can disagree with itself.
 //!
 //! Nothing here is per block. The wire lets a caller hang `cache_control` on a single content block,
 //! and that is a knob on a part rather than on a call: [`Part`](crate::message::Part) has no field for

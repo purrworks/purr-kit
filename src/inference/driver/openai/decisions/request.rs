@@ -22,11 +22,12 @@ pub(crate) struct PreparedDecisions {
 
 /// Build the body for one batch, refusing a shape the endpoint would reject.
 pub(crate) fn build(
+    model: &ModelRef,
     request: &DecisionRequest,
     config: &Config,
     options: &DecisionsOptions,
 ) -> Result<PreparedDecisions> {
-    let model = crate::inference::driver::openai::resolve_model(request.model.as_ref(), config)?;
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     if request.questions.is_empty() || request.questions.len() > 400 {
         return Err(
             Error::invalid("a decision call needs between 1 and 400 questions").at("questions"),
@@ -135,6 +136,6 @@ pub(crate) fn build(
     }
     Ok(PreparedDecisions {
         body: Value::Object(body),
-        model,
+        model: model.clone(),
     })
 }

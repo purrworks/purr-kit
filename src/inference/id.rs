@@ -5,7 +5,7 @@
 //! between two deployments that both serve `gpt-5`.
 //!
 //! There is nothing else here: a session has no identity in this crate, because a session is the
-//! application's. A `ModelRef` is the only name a request carries.
+//! application's. A `ModelRef` is the only name a call carries.
 
 use serde::{Deserialize, Serialize};
 

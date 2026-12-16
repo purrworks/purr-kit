@@ -225,27 +225,25 @@ fn main() {
     // ------------------------------------------------------------------ request building
     for (messages, bytes) in [(4, 256), (40, 256), (200, 256)] {
         let mut request = ModelRequest {
-            model: Some(model.clone()),
             messages: conversation(messages, bytes),
             ..ModelRequest::default()
         };
         request.options.insert(MessagesOptions::default());
         report(
             &format!("build body, {messages} messages × {bytes}B"),
-            time(200, || messages_body_for_bench(&request)),
+            time(200, || messages_body_for_bench(&model, &request)),
         );
     }
 
     // Two calls answered in one turn, because this wire puts both results in one user message.
     let mut request = ModelRequest {
-        model: Some(model.clone()),
         messages: tool_round_trip(),
         ..ModelRequest::default()
     };
     request.options.insert(MessagesOptions::default());
     report(
         "build body, two tool results in one message",
-        time(200, || messages_body_for_bench(&request)),
+        time(200, || messages_body_for_bench(&model, &request)),
     );
 
     // ------------------------------------------------------------------ response parsing

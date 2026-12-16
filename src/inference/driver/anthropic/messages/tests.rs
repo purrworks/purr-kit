@@ -40,7 +40,6 @@ fn driver() -> Anthropic {
 
 fn request(messages: Vec<Message>) -> ModelRequest {
     ModelRequest {
-        model: Some(ModelRef::new("anthropic/claude-sonnet-4-5").unwrap()),
         messages: Arc::from(messages),
         max_output_tokens: Some(1024),
         ..ModelRequest::default()
@@ -54,7 +53,7 @@ fn with(options: MessagesOptions) -> ModelRequest {
 }
 
 fn body(request: &ModelRequest) -> Value {
-    build(request, &config(), false).unwrap().body
+    build(&requested(), request, &config(), false).unwrap().body
 }
 
 fn call(id: &str, arguments: &str) -> ToolCall {
@@ -116,6 +115,7 @@ fn a_system_role_message_is_refused_because_system_is_a_field_here() {
     // The host keeps its system prompt beside the conversation, not inside it: hoisting a system
     // message would move it, and dropping one would change what the model was told.
     let error = build(
+        &requested(),
         &request(vec![Message::system("be terse")]),
         &config(),
         false,
@@ -200,6 +200,7 @@ fn a_reasoning_part_without_a_signature_is_dropped_and_warned_about() {
     // A thinking block without its signature is a fragment the host refuses, so it is dropped out
     // loud rather than sent and rejected.
     let prepared = build(
+        &requested(),
         &request(vec![
             Message::user("hi"),
             assistant([Part::Reasoning {
@@ -242,6 +243,7 @@ fn redacted_thinking_is_replayed_verbatim() {
     );
 
     let replayed = build(
+        &requested(),
         &request(vec![
             Message::user("hi"),
             assistant([answered.message.content.0[0].clone()]),
@@ -276,12 +278,18 @@ fn a_missing_max_tokens_defaults_and_says_so() {
     // there is; the substitution is reported instead.
     let mut unnamed = request(vec![Message::user("hi")]);
     unnamed.max_output_tokens = None;
-    let prepared = build(&unnamed, &config(), false).unwrap();
+    let prepared = build(&requested(), &unnamed, &config(), false).unwrap();
     assert_eq!(prepared.body["max_tokens"], 4096);
     assert_eq!(prepared.warnings.len(), 1);
     assert_eq!(prepared.warnings[0].code, "max_tokens_defaulted");
 
-    let named = build(&request(vec![Message::user("hi")]), &config(), false).unwrap();
+    let named = build(
+        &requested(),
+        &request(vec![Message::user("hi")]),
+        &config(),
+        false,
+    )
+    .unwrap();
     assert_eq!(named.body["max_tokens"], 1024);
     assert!(named.warnings.is_empty());
 }
@@ -289,6 +297,7 @@ fn a_missing_max_tokens_defaults_and_says_so() {
 #[test]
 fn a_thinking_budget_below_the_floor_is_refused_by_field() {
     let error = build(
+        &requested(),
         &with(MessagesOptions {
             thinking: Some(Thinking::Enabled {
                 budget_tokens: 1023,
@@ -312,6 +321,7 @@ fn a_thinking_budget_at_or_above_max_tokens_is_refused() {
     // Thinking counts toward the answer's ceiling, so a budget at it leaves no room for the answer.
     for budget in [1024, 2048] {
         let error = build(
+            &requested(),
             &with(MessagesOptions {
                 thinking: Some(Thinking::Enabled {
                     budget_tokens: budget,
@@ -340,7 +350,7 @@ fn a_thinking_budget_at_or_above_max_tokens_is_refused() {
         ..MessagesOptions::default()
     });
     roomy.max_output_tokens = Some(1025);
-    let body = build(&roomy, &config(), false).unwrap().body;
+    let body = build(&requested(), &roomy, &config(), false).unwrap().body;
     assert_eq!(body["thinking"]["type"], "enabled");
     assert_eq!(body["thinking"]["budget_tokens"], 1024);
     assert_eq!(body["thinking"]["display"], "omitted");
@@ -349,6 +359,7 @@ fn a_thinking_budget_at_or_above_max_tokens_is_refused() {
 #[test]
 fn temperature_with_thinking_is_refused_because_the_wire_requires_one() {
     let error = build(
+        &requested(),
         &with(MessagesOptions {
             temperature: Some(0.2),
             thinking: Some(Thinking::Adaptive),
@@ -376,7 +387,10 @@ fn temperature_with_thinking_is_refused_because_the_wire_requires_one() {
             ..MessagesOptions::default()
         });
         request.max_output_tokens = Some(4096);
-        assert!(build(&request, &config(), false).is_ok(), "{thinking:?}");
+        assert!(
+            build(&requested(), &request, &config(), false).is_ok(),
+            "{thinking:?}"
+        );
     }
 }
 
@@ -402,6 +416,7 @@ fn a_video_or_audio_part_is_refused_by_its_coordinate() {
     ] {
         let kind = part.kind();
         let error = build(
+            &requested(),
             &request(vec![Message {
                 role: Role::User,
                 content: Content::new([part]),
@@ -451,6 +466,7 @@ fn an_image_travels_inline_as_base64_and_by_url_as_a_url() {
 #[test]
 fn a_document_is_a_pdf_or_plain_text_and_anything_else_is_refused() {
     let pdf = build(
+        &requested(),
         &request(vec![Message {
             role: Role::User,
             content: Content::new([Part::File {
@@ -473,6 +489,7 @@ fn a_document_is_a_pdf_or_plain_text_and_anything_else_is_refused() {
     assert_eq!(block["title"], "brief.pdf");
 
     let text = build(
+        &requested(),
         &request(vec![Message {
             role: Role::User,
             content: Content::new([Part::File {
@@ -494,6 +511,7 @@ fn a_document_is_a_pdf_or_plain_text_and_anything_else_is_refused() {
     );
 
     let error = build(
+        &requested(),
         &request(vec![Message {
             role: Role::User,
             content: Content::new([Part::File {
@@ -516,6 +534,7 @@ fn a_document_is_a_pdf_or_plain_text_and_anything_else_is_refused() {
 #[test]
 fn a_plain_text_document_that_is_not_utf8_is_unusable_rather_than_lossy() {
     let error = build(
+        &requested(),
         &request(vec![Message {
             role: Role::User,
             content: Content::new([Part::File {
@@ -596,6 +615,7 @@ fn an_unset_option_is_absent_rather_than_null() {
 #[test]
 fn a_temperature_and_a_top_p_together_are_sent_with_a_warning() {
     let prepared = build(
+        &requested(),
         &with(MessagesOptions {
             temperature: Some(0.2),
             top_p: Some(0.9),
@@ -617,9 +637,14 @@ fn a_temperature_and_a_top_p_together_are_sent_with_a_warning() {
 
 #[test]
 fn a_call_that_names_another_vendor_is_refused_by_field() {
-    let mut request = request(vec![Message::user("hi")]);
-    request.model = Some(ModelRef::new("openai/gpt-5").unwrap());
-    let error = build(&request, &config(), false).unwrap_err();
+    let wrong = ModelRef::new("openai/gpt-5").unwrap();
+    let error = build(
+        &wrong,
+        &request(vec![Message::user("hi")]),
+        &config(),
+        false,
+    )
+    .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("model"));
 }
@@ -635,7 +660,7 @@ fn a_shape_this_driver_does_not_answer_is_refused_by_field() {
     {
         let mut request = request(vec![Message::user("a cat")]);
         request.output = Some(*shape);
-        let error = build(&request, &config(), false).unwrap_err();
+        let error = build(&requested(), &request, &config(), false).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported, "{shape:?}");
         assert_eq!(error.field.as_deref(), Some("output"), "{shape:?}");
         refused += 1;
@@ -646,22 +671,25 @@ fn a_shape_this_driver_does_not_answer_is_refused_by_field() {
     for accepted in [None, Some(Output::Text)] {
         let mut request = request(vec![Message::user("hi")]);
         request.output = accepted;
-        assert!(build(&request, &config(), false).is_ok(), "{accepted:?}");
+        assert!(
+            build(&requested(), &request, &config(), false).is_ok(),
+            "{accepted:?}"
+        );
     }
 }
 
 #[test]
-fn a_request_naming_no_model_falls_back_to_the_configured_one() {
-    let mut fallback = config();
-    fallback.default_model = Some(crate::inference::ModelId::new("claude-haiku-4-5").unwrap());
-    let mut unnamed = request(vec![Message::user("hi")]);
-    unnamed.model = None;
-    let prepared = build(&unnamed, &fallback, false).unwrap();
+fn the_model_argument_is_the_one_the_body_names() {
+    let model = ModelRef::new("anthropic/claude-haiku-4-5").unwrap();
+    let prepared = build(
+        &model,
+        &request(vec![Message::user("hi")]),
+        &config(),
+        false,
+    )
+    .unwrap();
     assert_eq!(prepared.body["model"], "claude-haiku-4-5");
     assert_eq!(prepared.model.as_str(), "anthropic/claude-haiku-4-5");
-
-    let error = build(&unnamed, &config(), false).unwrap_err();
-    assert_eq!(error.field.as_deref(), Some("model"));
 }
 
 #[test]
@@ -705,10 +733,22 @@ fn the_provider_declares_the_one_route_this_driver_serves() {
 fn a_streaming_call_asks_for_a_stream_and_a_whole_one_does_not() {
     // The absent spelling is the wire's own default, so a caller that will not read a stream does not
     // ask for one; the rest of the body is the same in both.
-    let whole = build(&request(vec![Message::user("hi")]), &config(), false).unwrap();
+    let whole = build(
+        &requested(),
+        &request(vec![Message::user("hi")]),
+        &config(),
+        false,
+    )
+    .unwrap();
     assert!(whole.body.get("stream").is_none(), "{}", whole.body);
 
-    let streaming = build(&request(vec![Message::user("hi")]), &config(), true).unwrap();
+    let streaming = build(
+        &requested(),
+        &request(vec![Message::user("hi")]),
+        &config(),
+        true,
+    )
+    .unwrap();
     assert_eq!(streaming.body["stream"], json!(true));
     assert_eq!(streaming.body["messages"], whole.body["messages"]);
     assert_eq!(streaming.body["max_tokens"], whole.body["max_tokens"]);

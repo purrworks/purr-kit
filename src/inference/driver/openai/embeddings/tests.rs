@@ -11,7 +11,7 @@ use super::*;
 use crate::error::ErrorKind;
 use crate::inference::driver::Auth;
 use crate::inference::driver::openai::Config;
-use crate::inference::{EmbedRequest, ModelId, ModelRef, ProviderOptions};
+use crate::inference::{EmbedRequest, ModelRef, ProviderOptions};
 use crate::message::{Content, MediaSource, Part};
 
 fn config() -> Config {
@@ -24,7 +24,6 @@ fn model() -> ModelRef {
 
 fn request(documents: &[&str]) -> EmbedRequest {
     EmbedRequest {
-        model: Some(model()),
         input: documents.iter().map(|text| Content::text(*text)).collect(),
         ..EmbedRequest::default()
     }
@@ -50,6 +49,7 @@ fn the_id_names_the_endpoint() {
 #[test]
 fn the_body_is_the_model_the_documents_and_the_encoding_this_driver_reads() {
     let prepared = build(
+        &model(),
         &request(&["a", "b"]),
         &config(),
         &EmbeddingsOptions::default(),
@@ -74,6 +74,7 @@ fn dimensions_and_the_user_ride_along_only_when_they_were_named() {
         ..request(&["a document"])
     };
     let prepared = build(
+        &model(),
         &request,
         &config(),
         &EmbeddingsOptions {
@@ -94,7 +95,7 @@ fn a_document_that_is_not_text_is_refused_at_its_coordinate() {
             bytes: vec![1, 2, 3],
         },
     }]);
-    let error = build(&request, &config(), &EmbeddingsOptions::default()).unwrap_err();
+    let error = build(&model(), &request, &config(), &EmbeddingsOptions::default()).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert_eq!(error.field.as_deref(), Some("input[1]"));
 }
@@ -104,8 +105,8 @@ fn an_empty_batch_is_refused_before_it_reaches_the_wire() {
     // The door compares vectors with documents, and zero of each agrees, so this is the driver's
     // check to make.
     let error = build(
+        &model(),
         &EmbedRequest {
-            model: Some(model()),
             ..EmbedRequest::default()
         },
         &config(),
@@ -237,24 +238,27 @@ fn a_body_that_names_no_model_falls_back_to_the_one_the_call_named() {
 
 #[test]
 fn a_model_from_another_vendor_is_refused_at_the_model() {
-    let request = EmbedRequest {
-        model: Some(ModelRef::new("azure/text-embedding-3-small").unwrap()),
-        ..request(&["a document"])
-    };
-    let error = build(&request, &config(), &EmbeddingsOptions::default()).unwrap_err();
+    let wrong = ModelRef::new("azure/text-embedding-3-small").unwrap();
+    let error = build(
+        &wrong,
+        &request(&["a document"]),
+        &config(),
+        &EmbeddingsOptions::default(),
+    )
+    .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("model"));
 }
 
 #[test]
-fn a_call_that_names_no_model_uses_the_drivers_default() {
-    let mut config = config();
-    config.default_model = Some(ModelId::new("text-embedding-3-small").unwrap());
-    let request = EmbedRequest {
-        model: None,
-        ..request(&["a document"])
-    };
-    let prepared = build(&request, &config, &EmbeddingsOptions::default()).unwrap();
+fn the_model_the_call_names_is_the_one_built_into_the_body() {
+    let prepared = build(
+        &model(),
+        &request(&["a document"]),
+        &config(),
+        &EmbeddingsOptions::default(),
+    )
+    .unwrap();
     assert_eq!(prepared.body["model"], "text-embedding-3-small");
     assert_eq!(prepared.model, model());
 }

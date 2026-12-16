@@ -20,6 +20,14 @@ use super::*;
 use crate::inference::{DecisionRequest, EmbedRequest, ModelRef, Output, StreamEvent, WorkKind};
 use crate::message::{Content, MediaSource, Message, Part};
 
+fn model() -> ModelRef {
+    ModelRef::new("minimax/MiniMax-H3-Image").unwrap()
+}
+
+fn speech_model() -> ModelRef {
+    ModelRef::new("minimax/speech-2.8-hd").unwrap()
+}
+
 fn driver(base_url: &str) -> MiniMax {
     let config = Config {
         endpoint: Endpoint::Custom {
@@ -33,7 +41,6 @@ fn driver(base_url: &str) -> MiniMax {
 
 fn image_request() -> ModelRequest {
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("minimax/MiniMax-H3-Image").unwrap()),
         messages: std::sync::Arc::from([Message::user("an orange cat")]),
         output: Some(Output::Image),
         ..ModelRequest::default()
@@ -60,7 +67,6 @@ fn speech_request() -> ModelRequest {
         channel: Some(1),
     });
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("minimax/speech-2.8-hd").unwrap()),
         messages: std::sync::Arc::from([Message::user("say this")]),
         output: Some(Output::Audio),
         ..ModelRequest::default()
@@ -209,7 +215,7 @@ async fn the_generator_declares_images_and_speech_and_no_other_door() {
     );
     assert_eq!(
         provider
-            .embed(EmbedRequest::default())
+            .embed(&model(), EmbedRequest::default())
             .await
             .unwrap_err()
             .kind,
@@ -217,7 +223,7 @@ async fn the_generator_declares_images_and_speech_and_no_other_door() {
     );
     assert_eq!(
         provider
-            .decide(DecisionRequest::default())
+            .decide(&model(), DecisionRequest::default())
             .await
             .unwrap_err()
             .kind,
@@ -231,11 +237,13 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
 
     let error = driver
         .provider()
-        .generate(ModelRequest {
-            model: Some(ModelRef::new("minimax/MiniMax-H3-Image").unwrap()),
-            messages: std::sync::Arc::from([Message::user("hello")]),
-            ..ModelRequest::default()
-        })
+        .generate(
+            &model(),
+            ModelRequest {
+                messages: std::sync::Arc::from([Message::user("hello")]),
+                ..ModelRequest::default()
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
@@ -243,13 +251,21 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
 
     let mut text = image_request();
     text.output = Some(Output::Text);
-    let error = driver.provider().generate(text).await.unwrap_err();
+    let error = driver
+        .provider()
+        .generate(&model(), text)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert_eq!(error.field.as_deref(), Some("output"));
 
     let mut video = image_request();
     video.output = Some(Output::Video);
-    let error = driver.provider().generate(video).await.unwrap_err();
+    let error = driver
+        .provider()
+        .generate(&model(), video)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert_eq!(error.field.as_deref(), Some("output"));
 
@@ -258,7 +274,7 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     assert_eq!(
         driver
             .provider()
-            .generate(video_speech)
+            .generate(&speech_model(), video_speech)
             .await
             .unwrap_err()
             .kind,
@@ -266,7 +282,6 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     );
 
     let mut image_without_options = ModelRequest {
-        model: Some(ModelRef::new("minimax/MiniMax-H3-Image").unwrap()),
         messages: std::sync::Arc::from([Message::user("a cat")]),
         output: Some(Output::Image),
         ..ModelRequest::default()
@@ -274,7 +289,7 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     assert_eq!(
         driver
             .provider()
-            .generate(image_without_options.clone())
+            .generate(&model(), image_without_options.clone())
             .await
             .unwrap_err()
             .kind,
@@ -283,7 +298,11 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
 
     let mut both = image_request();
     both.options.insert(SpeechOptions::new("voice"));
-    let error = driver.provider().generate(both).await.unwrap_err();
+    let error = driver
+        .provider()
+        .generate(&model(), both)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("options"));
 
@@ -291,7 +310,7 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     image_as_audio.output = Some(Output::Audio);
     let error = driver
         .provider()
-        .generate(image_as_audio)
+        .generate(&model(), image_as_audio)
         .await
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
@@ -301,7 +320,7 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     speech_as_image.output = Some(Output::Image);
     let error = driver
         .provider()
-        .generate(speech_as_image)
+        .generate(&speech_model(), speech_as_image)
         .await
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
@@ -310,20 +329,17 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     image_without_options.output = Some(Output::ToolCall);
     let error = driver
         .provider()
-        .generate(image_without_options)
+        .generate(&model(), image_without_options)
         .await
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
 
-    let mut wrong_vendor = image_request();
-    wrong_vendor.model = Some(ModelRef::new("openai/gpt-5").unwrap());
-    let error = driver.provider().generate(wrong_vendor).await.unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Invalid);
-    assert_eq!(error.field.as_deref(), Some("model"));
-
-    let mut no_model = image_request();
-    no_model.model = None;
-    let error = driver.provider().generate(no_model).await.unwrap_err();
+    let wrong_vendor = image_request();
+    let error = driver
+        .provider()
+        .generate(&ModelRef::new("openai/gpt-5").unwrap(), wrong_vendor)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("model"));
 }
@@ -344,7 +360,7 @@ async fn text_to_image_posts_to_generations_and_reads_a_partial_success() {
         additional_parameters: BTreeMap::from([("output_compression".to_owned(), json!(80))]),
         ..ImagesOptions::default()
     });
-    let answer = driver.provider().generate(request).await.unwrap();
+    let answer = driver.provider().generate(&model(), request).await.unwrap();
     assert!(matches!(
         &answer.message.content.0[0],
         Part::Image {
@@ -409,7 +425,7 @@ async fn a_revised_prompt_equal_to_the_trimmed_request_is_not_a_warning() {
     let driver = driver(&base);
     let mut request = image_request();
     request.messages = std::sync::Arc::from([Message::user("an orange cat\n")]);
-    let answer = driver.provider().generate(request).await.unwrap();
+    let answer = driver.provider().generate(&model(), request).await.unwrap();
     assert!(
         !answer
             .warnings
@@ -444,7 +460,6 @@ async fn an_edit_posts_reference_data_uris_to_the_edits_resource() {
     let (base, server) = serve("200 OK", "application/json", body);
     let driver = driver(&base);
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("minimax/MiniMax-H3-Image").unwrap()),
         messages: std::sync::Arc::from([Message {
             role: crate::Role::User,
             content: Content::new([
@@ -468,7 +483,7 @@ async fn an_edit_posts_reference_data_uris_to_the_edits_resource() {
         response_format: Some(ImageResponseFormat::B64Json),
         ..ImagesOptions::default()
     });
-    let answer = driver.provider().generate(request).await.unwrap();
+    let answer = driver.provider().generate(&model(), request).await.unwrap();
     assert!(matches!(
         &answer.message.content.0[0],
         Part::Image {
@@ -509,7 +524,7 @@ async fn an_image_refusal_keeps_its_kind_and_the_delay_it_named() {
     let driver = driver(&base);
     let error = driver
         .provider()
-        .generate(image_request())
+        .generate(&model(), image_request())
         .await
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Denied);
@@ -535,7 +550,11 @@ async fn speech_whole_posts_the_typed_body_and_decodes_hex() {
     options.subtitle_type = Some(SubtitleType::Sentence);
     options.output_format = Some(SpeechOutputFormat::Hex);
     request.options.insert(options);
-    let answer = driver.provider().generate(request).await.unwrap();
+    let answer = driver
+        .provider()
+        .generate(&speech_model(), request)
+        .await
+        .unwrap();
     assert!(matches!(
         &answer.message.content.0[0],
         Part::Audio {
@@ -594,7 +613,7 @@ async fn a_speech_refusal_can_arrive_under_http_200() {
     let driver = driver(&base);
     let error = driver
         .provider()
-        .generate(speech_request())
+        .generate(&speech_model(), speech_request())
         .await
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Budget);
@@ -610,7 +629,12 @@ async fn streaming_combinations_are_refused_before_the_socket_is_opened() {
     let mut options = SpeechOptions::new("voice");
     options.output_format = Some(SpeechOutputFormat::Url);
     url.options.insert(options);
-    let error = driver.provider().generate_stream(url).await.err().unwrap();
+    let error = driver
+        .provider()
+        .generate_stream(&speech_model(), url)
+        .await
+        .err()
+        .unwrap();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert!(error.field.as_deref().unwrap().ends_with("output_format"));
 
@@ -621,7 +645,7 @@ async fn streaming_combinations_are_refused_before_the_socket_is_opened() {
     word_streaming.options.insert(options);
     let error = driver
         .provider()
-        .generate(word_streaming)
+        .generate(&speech_model(), word_streaming)
         .await
         .unwrap_err();
     assert!(error.field.as_deref().unwrap().ends_with("subtitle_type"));
@@ -633,7 +657,7 @@ async fn streaming_combinations_are_refused_before_the_socket_is_opened() {
     });
     let error = driver
         .provider()
-        .generate_stream(base64_images)
+        .generate_stream(&model(), base64_images)
         .await
         .err()
         .unwrap();
@@ -680,7 +704,11 @@ async fn streamed_image_events_reach_the_caller_and_assemble_in_order() {
         n: Some(3),
         ..ImagesOptions::default()
     });
-    let mut stream = driver.provider().generate_stream(request).await.unwrap();
+    let mut stream = driver
+        .provider()
+        .generate_stream(&model(), request)
+        .await
+        .unwrap();
     let mut indices = Vec::new();
     let mut ended = false;
     while let Some(event) = stream.next().await {
@@ -734,7 +762,6 @@ async fn a_streamed_edit_posts_references_and_uses_image_edit_events() {
     let (base, server) = serve("200 OK", "text/event-stream", body);
     let driver = driver(&base);
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("minimax/MiniMax-H3-Image").unwrap()),
         messages: std::sync::Arc::from([Message {
             role: crate::Role::User,
             content: Content::new([
@@ -758,7 +785,11 @@ async fn a_streamed_edit_posts_references_and_uses_image_edit_events() {
         output_format: Some(ImageOutputFormat::Png),
         ..ImagesOptions::default()
     });
-    let mut stream = driver.provider().generate_stream(request).await.unwrap();
+    let mut stream = driver
+        .provider()
+        .generate_stream(&model(), request)
+        .await
+        .unwrap();
     let mut parts = 0;
     let mut ended = false;
     while let Some(event) = stream.next().await {
@@ -796,13 +827,12 @@ async fn generate_stream_refuses_text_video_and_no_options_before_the_socket() {
     let driver = driver("http://127.0.0.1:1");
 
     let no_options = ModelRequest {
-        model: Some(ModelRef::new("minimax/MiniMax-H3-Image").unwrap()),
         messages: std::sync::Arc::from([Message::user("a cat")]),
         ..ModelRequest::default()
     };
     let error = driver
         .provider()
-        .generate_stream(no_options)
+        .generate_stream(&model(), no_options)
         .await
         .err()
         .unwrap();
@@ -814,7 +844,7 @@ async fn generate_stream_refuses_text_video_and_no_options_before_the_socket() {
         request.output = Some(output);
         let error = driver
             .provider()
-            .generate_stream(request)
+            .generate_stream(&model(), request)
             .await
             .err()
             .unwrap();
@@ -826,7 +856,7 @@ async fn generate_stream_refuses_text_video_and_no_options_before_the_socket() {
     speech_video.output = Some(Output::Video);
     let error = driver
         .provider()
-        .generate_stream(speech_video)
+        .generate_stream(&speech_model(), speech_video)
         .await
         .err()
         .unwrap();
@@ -859,7 +889,7 @@ async fn streamed_speech_reaches_the_caller_and_assembles_the_final_payload() {
     let driver = driver(&base);
     let mut stream = driver
         .provider()
-        .generate_stream(speech_request())
+        .generate_stream(&speech_model(), speech_request())
         .await
         .unwrap();
     let mut chunks = 0;
@@ -906,7 +936,7 @@ async fn a_streamed_http_refusal_is_an_error_before_sse_parsing() {
     let driver = driver(&base);
     let error = driver
         .provider()
-        .generate_stream(speech_request())
+        .generate_stream(&speech_model(), speech_request())
         .await
         .err()
         .unwrap();
@@ -950,7 +980,11 @@ async fn an_option_this_driver_does_not_declare_is_refused_before_dispatch() {
     let driver = driver("http://127.0.0.1:1");
     let mut request = image_request();
     request.options.insert(Foreign);
-    let error = driver.provider().generate(request).await.unwrap_err();
+    let error = driver
+        .provider()
+        .generate(&model(), request)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("options.test/foreign"));
 }

@@ -13,16 +13,17 @@ pub use options::TranscriptionOptions;
 pub(crate) use stream::Assembler;
 
 use crate::error::Result;
-use crate::inference::{GenerateResponse, ModelRequest, Stream};
+use crate::inference::{GenerateResponse, ModelRef, ModelRequest, Stream};
 
 use super::DashScope;
 
 /// One whole transcription call.
 pub(crate) async fn generate(
     driver: &DashScope,
+    model: &ModelRef,
     request: ModelRequest,
 ) -> Result<GenerateResponse> {
-    let prepared = request::build(&request, driver.config(), false)?;
+    let prepared = request::build(model, &request, driver.config(), false)?;
     let posted = driver.post(prepared).await?;
     response::parse(
         &posted.body,
@@ -33,8 +34,12 @@ pub(crate) async fn generate(
 }
 
 /// One streamed transcription call.
-pub(crate) async fn stream(driver: &DashScope, request: ModelRequest) -> Result<Box<dyn Stream>> {
-    let prepared = request::build(&request, driver.config(), true)?;
+pub(crate) async fn stream(
+    driver: &DashScope,
+    model: &ModelRef,
+    request: ModelRequest,
+) -> Result<Box<dyn Stream>> {
+    let prepared = request::build(model, &request, driver.config(), true)?;
     let model = prepared.model.clone();
     let (response, request_id) = driver.open_stream(prepared).await?;
     let assembler = Assembler::new(driver.config().vendor(), model, request_id);

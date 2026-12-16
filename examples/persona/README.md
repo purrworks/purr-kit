@@ -43,8 +43,8 @@ where a call becomes a result. Neither the tool definitions nor the dispatch liv
 
 The loop in `main` is written once, in this file:
 
-1. Build a `ModelRequest` from the conversation, the tool definitions and the model.
-2. Call `Provider::generate` once.
+1. Build a `ModelRequest` from the conversation and the tool definitions.
+2. Call `Provider::generate` once with the model reference and that request.
 3. Turn each `ToolCall` into a `ToolResult`, through `Registry::call_batch`.
 4. Append the assistant turn and the tool results, then repeat.
 

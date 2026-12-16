@@ -52,7 +52,6 @@ fn questions() -> Vec<Question> {
 
 fn request(questions: Vec<Question>) -> DecisionRequest {
     DecisionRequest {
-        model: Some(model()),
         input: Content::text("a customer asked for a refund"),
         questions,
         ..DecisionRequest::default()
@@ -78,6 +77,7 @@ fn the_id_names_the_endpoint() {
 #[test]
 fn the_body_carries_the_model_input_and_each_questions_own_shape() {
     let prepared = build(
+        &model(),
         &request(questions()),
         &config(),
         &DecisionsOptions::default(),
@@ -120,7 +120,7 @@ fn safety_and_prompt_cache_options_ride_along_only_when_named() {
         prompt_cache_ttl: Some(PromptCacheTtl::ThirtyMinutes),
         prompt_cache_mode: Some(PromptCacheMode::Explicit),
     };
-    let prepared = build(&request(questions()), &config(), &options).unwrap();
+    let prepared = build(&model(), &request(questions()), &config(), &options).unwrap();
     assert_eq!(prepared.body["safety_identifier"], "user-1");
     assert_eq!(prepared.body["prompt_cache_key"], "cache-1");
     assert_eq!(
@@ -143,7 +143,7 @@ fn a_non_text_input_part_is_refused_at_its_coordinate() {
             },
         },
     ]);
-    let error = build(&request, &config(), &DecisionsOptions::default()).unwrap_err();
+    let error = build(&model(), &request, &config(), &DecisionsOptions::default()).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert_eq!(error.field.as_deref(), Some("input[1]"));
 }
@@ -151,6 +151,7 @@ fn a_non_text_input_part_is_refused_at_its_coordinate() {
 #[test]
 fn an_empty_question_batch_is_refused_before_it_reaches_the_wire() {
     let error = build(
+        &model(),
         &request(Vec::new()),
         &config(),
         &DecisionsOptions::default(),
@@ -163,7 +164,13 @@ fn an_empty_question_batch_is_refused_before_it_reaches_the_wire() {
 #[test]
 fn a_batch_beyond_the_wire_limit_is_refused_before_it_reaches_the_wire() {
     let too_many = vec![question(QuestionKind::Predicate); 401];
-    let error = build(&request(too_many), &config(), &DecisionsOptions::default()).unwrap_err();
+    let error = build(
+        &model(),
+        &request(too_many),
+        &config(),
+        &DecisionsOptions::default(),
+    )
+    .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("questions"));
 }
@@ -172,7 +179,13 @@ fn a_batch_beyond_the_wire_limit_is_refused_before_it_reaches_the_wire() {
 fn a_choice_question_with_one_choice_is_refused_at_its_choices() {
     let mut questions = questions();
     questions[1].choices.truncate(1);
-    let error = build(&request(questions), &config(), &DecisionsOptions::default()).unwrap_err();
+    let error = build(
+        &model(),
+        &request(questions),
+        &config(),
+        &DecisionsOptions::default(),
+    )
+    .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("questions[1].choices"));
 }
@@ -181,7 +194,13 @@ fn a_choice_question_with_one_choice_is_refused_at_its_choices() {
 fn a_choice_question_with_duplicate_choices_is_refused_before_the_wire() {
     let mut questions = questions();
     questions[1].choices[1] = "refund".to_owned();
-    let error = build(&request(questions), &config(), &DecisionsOptions::default()).unwrap_err();
+    let error = build(
+        &model(),
+        &request(questions),
+        &config(),
+        &DecisionsOptions::default(),
+    )
+    .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("questions[1].choices"));
 }
@@ -190,7 +209,13 @@ fn a_choice_question_with_duplicate_choices_is_refused_before_the_wire() {
 fn a_score_question_with_no_levels_is_refused_at_its_levels() {
     let mut questions = questions();
     questions[2].levels.clear();
-    let error = build(&request(questions), &config(), &DecisionsOptions::default()).unwrap_err();
+    let error = build(
+        &model(),
+        &request(questions),
+        &config(),
+        &DecisionsOptions::default(),
+    )
+    .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("questions[2].levels"));
 }
@@ -396,4 +421,18 @@ fn a_body_that_names_no_model_falls_back_to_the_one_the_call_named() {
     let body = json!({"answers": [predicate_answer(0.5)]});
     let parsed = parse_body(&body, &[question(QuestionKind::Predicate)]).unwrap();
     assert_eq!(parsed.model, model());
+}
+
+#[test]
+fn a_model_from_another_vendor_is_refused_at_the_model() {
+    let wrong = ModelRef::new("azure/gpt-6-luna").unwrap();
+    let error = build(
+        &wrong,
+        &request(questions()),
+        &config(),
+        &DecisionsOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("model"));
 }

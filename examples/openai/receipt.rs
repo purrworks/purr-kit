@@ -10,8 +10,8 @@ use purr_kit::{Content, Message, ToolDefinition, ToolName, ToolResult};
 use serde_json::json;
 
 pub(crate) async fn run(provider: &Provider) -> ExampleResult {
+    let model = ModelRef::new("openai/gpt-5-mini")?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("openai/gpt-5-mini")?),
         messages: vec![Message::user("Say hello in three words.")].into(),
         instructions: Some(std::sync::Arc::new(Content::text("Be very brief."))),
         max_output_tokens: Some(200),
@@ -24,12 +24,11 @@ pub(crate) async fn run(provider: &Provider) -> ExampleResult {
     });
 
     println!("=== whole answer ===");
-    let answer = provider.generate(request).await?;
+    let answer = provider.generate(&model, request).await?;
     dump(&answer);
 
     println!("\n=== streamed answer ===");
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("openai/gpt-5-mini")?),
         messages: vec![Message::user("Say hello in three words.")].into(),
         max_output_tokens: Some(200),
         ..ModelRequest::default()
@@ -38,7 +37,7 @@ pub(crate) async fn run(provider: &Provider) -> ExampleResult {
         reasoning_effort: Some(ReasoningEffort::Low),
         ..ResponsesOptions::default()
     });
-    let mut stream = provider.generate_stream(request).await?;
+    let mut stream = provider.generate_stream(&model, request).await?;
     while let Some(event) = stream.next().await {
         match event {
             Ok(StreamEvent::Start {
@@ -59,7 +58,6 @@ pub(crate) async fn run(provider: &Provider) -> ExampleResult {
 
     println!("\n=== tool call with reasoning ===");
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("openai/gpt-5-mini")?),
         messages: vec![Message::user("Read the file /etc/hostname for me.")].into(),
         tools: vec![ToolDefinition {
             name: ToolName::new("read_file")?,
@@ -74,7 +72,7 @@ pub(crate) async fn run(provider: &Provider) -> ExampleResult {
         reasoning_effort: Some(ReasoningEffort::Low),
         ..ResponsesOptions::default()
     });
-    let answer = provider.generate(request.clone()).await?;
+    let answer = provider.generate(&model, request.clone()).await?;
     dump(&answer);
 
     // Second turn with a tool result, to see the cache split change.
@@ -94,7 +92,7 @@ pub(crate) async fn run(provider: &Provider) -> ExampleResult {
         ..request
     };
     println!("\n=== second turn (cache behaviour) ===");
-    dump(&provider.generate(second).await?);
+    dump(&provider.generate(&model, second).await?);
     Ok(())
 }
 

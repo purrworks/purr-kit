@@ -116,8 +116,8 @@ async fn attempt(label: &str, call: impl std::future::Future<Output = ExampleRes
 }
 
 async fn image_whole(provider: &Provider, model: &str) -> ExampleResult {
+    let model_ref = ModelRef::new(model)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![purr_kit::Message::user(
             "A small silver robot cat sitting on a windowsill, soft morning light.",
         )]
@@ -134,7 +134,7 @@ async fn image_whole(provider: &Provider, model: &str) -> ExampleResult {
         output_format: Some(purr_kit::inference::driver::minimax::ImageOutputFormat::Jpeg),
         ..ImagesOptions::default()
     });
-    let answer = provider.generate(request).await?;
+    let answer = provider.generate(&model_ref, request).await?;
     let images = answer
         .message
         .content
@@ -172,8 +172,8 @@ async fn image_whole(provider: &Provider, model: &str) -> ExampleResult {
 }
 
 async fn image_stream(provider: &Provider, model: &str) -> ExampleResult {
+    let model_ref = ModelRef::new(model)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![purr_kit::Message::user(
             "Two small brass gears on a dark workbench, macro photograph.",
         )]
@@ -186,7 +186,7 @@ async fn image_stream(provider: &Provider, model: &str) -> ExampleResult {
         aspect_ratio: Some(purr_kit::inference::driver::minimax::AspectRatio::Ratio { x: 1, y: 1 }),
         ..ImagesOptions::default()
     });
-    let mut stream = provider.generate_stream(request).await?;
+    let mut stream = provider.generate_stream(&model_ref, request).await?;
     while let Some(event) = stream.next().await {
         match event? {
             StreamEvent::Part {
@@ -228,8 +228,8 @@ async fn speech_whole(provider: &Provider, model: &str, voice: &str) -> ExampleR
     options.output_format = Some(SpeechOutputFormat::Hex);
     options.subtitle_enable = Some(true);
     options.subtitle_type = Some(SubtitleType::Sentence);
+    let model_ref = ModelRef::new(model)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![purr_kit::Message::user(
             "Purr-kit speaks through the application, not for it.",
         )]
@@ -238,7 +238,7 @@ async fn speech_whole(provider: &Provider, model: &str, voice: &str) -> ExampleR
         ..ModelRequest::default()
     };
     request.options.insert(options);
-    let answer = provider.generate(request).await?;
+    let answer = provider.generate(&model_ref, request).await?;
     report_speech("speech", &answer);
     Ok(())
 }
@@ -253,8 +253,8 @@ async fn speech_stream(provider: &Provider, model: &str, voice: &str) -> Example
     });
     options.subtitle_enable = Some(true);
     options.subtitle_type = Some(SubtitleType::WordStreaming);
+    let model_ref = ModelRef::new(model)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![purr_kit::Message::user(
             "The first sentence. The second sentence.",
         )]
@@ -263,7 +263,7 @@ async fn speech_stream(provider: &Provider, model: &str, voice: &str) -> Example
         ..ModelRequest::default()
     };
     request.options.insert(options);
-    let mut stream = provider.generate_stream(request).await?;
+    let mut stream = provider.generate_stream(&model_ref, request).await?;
     let mut chunks = 0usize;
     let mut bytes = 0usize;
     while let Some(event) = stream.next().await {

@@ -17,17 +17,3 @@ pub use options::{
     CitationFormat, ContentOptions, GenerationOptions, ImageDetail, PartAddress, ReasoningEffort,
     ResponseFormat, SearchOptions, SearchStrategy, ToolChoice,
 };
-
-use crate::error::Result;
-use crate::inference::ModelRef;
-use crate::inference::ModelRequest;
-use crate::inference::driver::dashscope::config::Config;
-
-/// The model a call resolves to, through the fallback and vendor check every driver shares.
-pub(crate) fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    crate::inference::driver::model::resolve_model(
-        request.model.as_ref(),
-        config.vendor(),
-        config.default_model.as_ref(),
-    )
-}

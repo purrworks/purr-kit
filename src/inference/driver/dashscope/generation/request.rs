@@ -21,7 +21,7 @@ use super::options::{
 use crate::error::{Error, Result};
 use crate::inference::driver::dashscope::config::{Config, Resource};
 use crate::inference::driver::dashscope::request::Prepared;
-use crate::inference::{ModelRequest, ProviderOptions};
+use crate::inference::{ModelRef, ModelRequest, ProviderOptions};
 use crate::message::{Message, Part, Role, ToolDefinition};
 
 /// The parameters the driver writes itself, which no extension map may replace.
@@ -89,8 +89,13 @@ const SEARCH_FIELDS: &[&str] = &[
 /// `streaming` adds the driver-owned `incremental_output`; the request itself never carries a
 /// `stream` field, because this wire says "stream" with a header. The absent spelling is the
 /// non-streaming default, so a whole call does not ask for a stream it will not read.
-pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) -> Result<Prepared> {
-    let model = super::model_of(request, config)?;
+pub(crate) fn build(
+    model: &ModelRef,
+    request: &ModelRequest,
+    config: &Config,
+    streaming: bool,
+) -> Result<Prepared> {
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     let messages = conversation(request)?;
 
     let mut parameters = Map::new();
@@ -164,7 +169,7 @@ pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) ->
             "input": {"messages": messages},
             "parameters": Value::Object(parameters),
         }),
-        model,
+        model: model.clone(),
     })
 }
 
@@ -913,6 +918,10 @@ mod tests {
     use crate::inference::{ModelRef, Output};
     use crate::message::{Content, MediaSource, ToolArguments, ToolCall, ToolName};
 
+    fn model() -> ModelRef {
+        ModelRef::new("dashscope/qwen3-vl-plus").unwrap()
+    }
+
     fn config() -> Config {
         Config::new(
             crate::inference::driver::Auth::Bearer("k".to_owned()),
@@ -922,7 +931,6 @@ mod tests {
 
     fn request(messages: Vec<Message>) -> ModelRequest {
         ModelRequest {
-            model: Some(ModelRef::new("dashscope/qwen3-vl-plus").unwrap()),
             messages: Arc::from(messages),
             ..ModelRequest::default()
         }
@@ -941,7 +949,7 @@ mod tests {
     }
 
     fn body(request: &ModelRequest) -> Value {
-        build(request, &config(), false).unwrap().body
+        build(&model(), request, &config(), false).unwrap().body
     }
 
     #[test]
@@ -1219,7 +1227,13 @@ mod tests {
                 ..ContentOptions::default()
             },
         );
-        let error = build(&with_options(options, vec![image]), &config(), false).unwrap_err();
+        let error = build(
+            &model(),
+            &with_options(options, vec![image]),
+            &config(),
+            false,
+        )
+        .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert_eq!(
             error.field.as_deref(),
@@ -1241,6 +1255,7 @@ mod tests {
             },
         );
         let error = build(
+            &model(),
             &with_options(
                 options,
                 vec![Message {
@@ -1273,6 +1288,7 @@ mod tests {
             ContentOptions::default(),
         );
         let error = build(
+            &model(),
             &with_options(options, vec![Message::user("hi")]),
             &config(),
             false,
@@ -1300,6 +1316,7 @@ mod tests {
             },
         );
         let error = build(
+            &model(),
             &with_options(
                 options,
                 vec![Message {
@@ -1324,6 +1341,7 @@ mod tests {
     fn a_visual_only_option_on_pure_text_is_refused_before_the_call() {
         for value in [true, false] {
             let error = build(
+                &model(),
                 &with_generation(GenerationOptions {
                     vl_high_resolution_images: Some(value),
                     ..GenerationOptions::default()
@@ -1422,6 +1440,7 @@ mod tests {
     #[test]
     fn a_schema_that_is_not_an_object_is_refused() {
         let error = build(
+            &model(),
             &with_generation(GenerationOptions {
                 response_format: Some(ResponseFormat::JsonSchema {
                     schema: json!("not an object"),
@@ -1456,7 +1475,7 @@ mod tests {
             options
                 .additional_parameters
                 .insert(key.to_owned(), json!("won"));
-            let error = build(&with_generation(options), &config(), false).unwrap_err();
+            let error = build(&model(), &with_generation(options), &config(), false).unwrap_err();
             assert_eq!(error.kind, ErrorKind::Invalid, "{key}");
             let expected = format!("options.dashscope/generation.additional_parameters.{key}");
             assert_eq!(error.field.as_deref(), Some(expected.as_str()), "{key}");
@@ -1473,6 +1492,7 @@ mod tests {
             (None, Some(-0.1)),
         ] {
             let error = build(
+                &model(),
                 &with_generation(GenerationOptions {
                     temperature,
                     top_p,
@@ -1489,6 +1509,7 @@ mod tests {
     #[test]
     fn a_penalty_outside_the_wires_range_is_refused() {
         let error = build(
+            &model(),
             &with_generation(GenerationOptions {
                 presence_penalty: Some(2.5),
                 ..GenerationOptions::default()
@@ -1522,6 +1543,7 @@ mod tests {
             .additional_parameters
             .insert("forced_search".to_owned(), json!(true));
         let error = build(
+            &model(),
             &with_generation(GenerationOptions {
                 enable_search: Some(true),
                 search: Some(search),
@@ -1541,6 +1563,7 @@ mod tests {
     #[test]
     fn a_search_configuration_that_is_not_enabled_is_refused() {
         let error = build(
+            &model(),
             &with_generation(GenerationOptions {
                 search: Some(SearchOptions::default()),
                 ..GenerationOptions::default()
@@ -1577,7 +1600,7 @@ mod tests {
             },
         ] {
             assert!(
-                build(&with_generation(options), &config(), false).is_err(),
+                build(&model(), &with_generation(options), &config(), false).is_err(),
                 "an impossible option was accepted"
             );
         }
@@ -1589,7 +1612,7 @@ mod tests {
             tool_choice: Some(ToolChoice::Named(ToolName::new("read").unwrap())),
             ..GenerationOptions::default()
         });
-        let error = build(&request, &config(), false).unwrap_err();
+        let error = build(&model(), &request, &config(), false).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert!(error.field.as_deref().unwrap().ends_with("tool_choice"));
 
@@ -1598,36 +1621,52 @@ mod tests {
             description: "read a file".to_owned(),
             input_schema: json!({"type": "object"}),
         }]);
-        assert!(build(&request, &config(), false).is_ok());
+        assert!(build(&model(), &request, &config(), false).is_ok());
     }
 
     #[test]
     fn a_streaming_request_says_incremental_output_and_never_a_stream_field() {
-        let prepared = build(&request(vec![Message::user("hi")]), &config(), true).unwrap();
+        let prepared = build(
+            &model(),
+            &request(vec![Message::user("hi")]),
+            &config(),
+            true,
+        )
+        .unwrap();
         assert_eq!(prepared.body["parameters"]["incremental_output"], true);
         assert!(prepared.body["parameters"]["stream"].is_null());
     }
 
     #[test]
     fn a_model_naming_another_vendor_is_refused_by_field() {
-        let mut request = request(vec![Message::user("hi")]);
-        request.model = Some(ModelRef::new("openai/gpt-5").unwrap());
-        let error = build(&request, &config(), false).unwrap_err();
+        let wrong = ModelRef::new("openai/gpt-5").unwrap();
+        let error = build(
+            &wrong,
+            &request(vec![Message::user("hi")]),
+            &config(),
+            false,
+        )
+        .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert_eq!(error.field.as_deref(), Some("model"));
     }
 
     #[test]
     fn a_model_id_is_passed_through_with_its_slash_intact() {
-        let mut request = request(vec![Message::user("hi")]);
-        request.model = Some(ModelRef::new("dashscope/meta-llama/Llama-3.3-70B-Instruct").unwrap());
-        let body = body(&request);
-        assert_eq!(body["model"], "meta-llama/Llama-3.3-70B-Instruct");
+        let model = ModelRef::new("dashscope/meta-llama/Llama-3.3-70B-Instruct").unwrap();
+        let prepared = build(
+            &model,
+            &request(vec![Message::user("hi")]),
+            &config(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(prepared.body["model"], "meta-llama/Llama-3.3-70B-Instruct");
     }
 
     #[test]
     fn a_request_with_no_messages_and_no_instructions_is_refused() {
-        let error = build(&request(Vec::new()), &config(), false).unwrap_err();
+        let error = build(&model(), &request(Vec::new()), &config(), false).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert_eq!(error.field.as_deref(), Some("messages"));
     }

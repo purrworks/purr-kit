@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
-use crate::inference::ModelId;
 use crate::inference::driver::Auth;
 
 /// The vendor-specific part of a [`Config`].
@@ -46,8 +45,6 @@ pub struct Config<Vendor: self::Vendor> {
     pub timeout: Duration,
     /// How long a stream may say nothing before it is a [`Timeout`](crate::ErrorKind::Timeout).
     pub stream_idle_timeout: Duration,
-    /// What a request that names no model gets.
-    pub default_model: Option<ModelId>,
     /// Headers a gateway may need, sent on every request.
     pub headers: BTreeMap<String, String>,
     /// The fields only this vendor's wire carries.
@@ -84,8 +81,16 @@ impl<Vendor: self::Vendor> Config<Vendor> {
             ))
             .at("endpoint.base_url"));
         }
-        if self.vendor.as_deref().is_some_and(str::is_empty) {
-            return Err(Error::invalid("a vendor label cannot be empty").at("vendor"));
+        if let Some(vendor) = self.vendor.as_deref() {
+            if vendor.is_empty() {
+                return Err(Error::invalid("a vendor label cannot be empty").at("vendor"));
+            }
+            if vendor.contains('/') {
+                return Err(
+                    Error::invalid("a vendor label cannot contain `/`, it is the first half of a                                    `ModelRef`")
+                    .at("vendor"),
+                );
+            }
         }
         if self.timeout.is_zero() {
             return Err(Error::invalid("a timeout of zero refuses every call").at("timeout"));
@@ -111,7 +116,6 @@ impl<Vendor: self::Vendor> Default for Config<Vendor> {
             vendor: None,
             timeout: Duration::from_secs(120),
             stream_idle_timeout: Duration::from_secs(120),
-            default_model: None,
             headers: BTreeMap::new(),
             extra: Vendor::default(),
         }
@@ -129,7 +133,6 @@ impl<Vendor: self::Vendor> std::fmt::Debug for Config<Vendor> {
             .field("vendor", &self.vendor)
             .field("timeout", &self.timeout)
             .field("stream_idle_timeout", &self.stream_idle_timeout)
-            .field("default_model", &self.default_model)
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("extra", &self.extra)
             .finish()
@@ -198,7 +201,6 @@ mod tests {
         assert_eq!(config.vendor(), "test");
         assert_eq!(config.timeout, Duration::from_secs(120));
         assert_eq!(config.stream_idle_timeout, Duration::from_secs(120));
-        assert_eq!(config.default_model, None);
         assert!(config.headers.is_empty());
         assert!(config.extra.invalid);
     }
@@ -262,6 +264,18 @@ mod tests {
     fn an_empty_vendor_label_is_refused_rather_than_read_as_the_default() {
         let config = Config {
             vendor: Some(String::new()),
+            ..config()
+        };
+        assert_eq!(
+            config.validate().unwrap_err().field.as_deref(),
+            Some("vendor")
+        );
+    }
+
+    #[test]
+    fn a_vendor_label_with_a_slash_is_refused_because_it_cannot_match_a_model_ref() {
+        let config = Config {
+            vendor: Some("team/openai".to_owned()),
             ..config()
         };
         assert_eq!(

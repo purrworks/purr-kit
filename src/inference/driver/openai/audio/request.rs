@@ -69,11 +69,12 @@ fn prompt_of(messages: &[Message]) -> Result<String> {
 
 /// Build the body for a speech call.
 pub(crate) fn speech_request(
+    model: &ModelRef,
     request: &ModelRequest,
     config: &Config,
     options: &AudioSpeechOptions,
 ) -> Result<PreparedSpeech> {
-    let model = crate::inference::driver::openai::model_of(request, config)?;
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     let prompt = prompt_of(&request.messages)?;
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(model.name()));
@@ -93,7 +94,7 @@ pub(crate) fn speech_request(
     body.insert("stream_format".to_owned(), json!("audio"));
     Ok(PreparedSpeech {
         body: Value::Object(body),
-        model,
+        model: model.clone(),
         prompt,
     })
 }
@@ -192,11 +193,12 @@ pub(crate) fn recording_of(messages: &[Message]) -> Result<Recording<'_>> {
 
 /// Build the multipart body for a transcription.
 pub(crate) fn transcription_request(
+    model: &ModelRef,
     request: &ModelRequest,
     config: &Config,
     options: &AudioTranscriptionOptions,
 ) -> Result<PreparedTranscription> {
-    let model = crate::inference::driver::openai::model_of(request, config)?;
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     // Only the verbose shape carries timestamps, and the driver can see that before spending a
     // request on it: asking for them in `json` is a pair the provider refuses.
     if !options.timestamp_granularities.is_empty()
@@ -244,7 +246,10 @@ pub(crate) fn transcription_request(
     for granularity in &options.timestamp_granularities {
         form = form.text("timestamp_granularities[]", granularity.wire());
     }
-    Ok(PreparedTranscription { form, model })
+    Ok(PreparedTranscription {
+        form,
+        model: model.clone(),
+    })
 }
 
 /// The file name a multipart part must carry, from the media type it declares.

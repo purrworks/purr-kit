@@ -118,7 +118,12 @@ impl Driver {
     }
 
     /// One image call, whole: a generation or an edit.
-    async fn image(&self, request: ModelRequest, edits: bool) -> Result<GenerateResponse> {
+    async fn image(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+        edits: bool,
+    ) -> Result<GenerateResponse> {
         let url = self.config.endpoint.url(if edits {
             Resource::ImageEdits
         } else {
@@ -131,7 +136,10 @@ impl Driver {
                 .ok_or_else(|| Error::invalid("an image edit needs its own options").at("options"))?
                 .clone();
             let format = options.output_format;
-            (images::edits(&request, &self.config, &options)?, format)
+            (
+                images::edits(model, &request, &self.config, &options)?,
+                format,
+            )
         } else {
             let options = request
                 .options
@@ -140,7 +148,7 @@ impl Driver {
                 .unwrap_or_default();
             let format = options.output_format;
             (
-                images::generations(&request, &self.config, &options)?,
+                images::generations(model, &request, &self.config, &options)?,
                 format,
             )
         };
@@ -200,13 +208,13 @@ impl Driver {
     }
 
     /// One `POST /embeddings`, whole.
-    async fn vectors(&self, request: EmbedRequest) -> Result<EmbedResponse> {
+    async fn vectors(&self, model: &ModelRef, request: EmbedRequest) -> Result<EmbedResponse> {
         let options = request
             .options
             .get::<EmbeddingsOptions>()
             .cloned()
             .unwrap_or_default();
-        let prepared = embeddings::build(&request, &self.config, &options)?;
+        let prepared = embeddings::build(model, &request, &self.config, &options)?;
         let url = self.config.endpoint.url(Resource::Embeddings);
         let span = request_span(self.config.vendor(), Resource::Embeddings.path(), false);
         let marked = Marked::now();
@@ -248,13 +256,17 @@ impl Driver {
     }
 
     /// One `POST /decisions`, whole.
-    async fn judgments(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+    async fn judgments(
+        &self,
+        model: &ModelRef,
+        request: DecisionRequest,
+    ) -> Result<DecisionResponse> {
         let options = request
             .options
             .get::<DecisionsOptions>()
             .cloned()
             .unwrap_or_default();
-        let prepared = decisions::build(&request, &self.config, &options)?;
+        let prepared = decisions::build(model, &request, &self.config, &options)?;
         let url = self.config.endpoint.url(Resource::Decisions);
         let span = request_span(self.config.vendor(), Resource::Decisions.path(), false);
         let marked = Marked::now();
@@ -302,12 +314,12 @@ impl Driver {
     }
 
     /// One `POST /audio/speech`, whole: the clip is the answer.
-    async fn speech(&self, request: ModelRequest) -> Result<GenerateResponse> {
+    async fn speech(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
         let options = request
             .options
             .get::<AudioSpeechOptions>()
             .ok_or_else(|| Error::invalid("a speech call needs its own options").at("options"))?;
-        let prepared = audio::speech_request(&request, &self.config, options)?;
+        let prepared = audio::speech_request(model, &request, &self.config, options)?;
         let url = self.config.endpoint.url(Resource::AudioSpeech);
         let span = request_span(self.config.vendor(), Resource::AudioSpeech.path(), false);
         let marked = Marked::now();
@@ -352,12 +364,16 @@ impl Driver {
     }
 
     /// One `POST /audio/transcriptions`, whole.
-    async fn transcribe(&self, request: ModelRequest) -> Result<GenerateResponse> {
+    async fn transcribe(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
         let options = request
             .options
             .get::<AudioTranscriptionOptions>()
             .ok_or_else(|| Error::invalid("a transcription needs its own options").at("options"))?;
-        let prepared = audio::transcription_request(&request, &self.config, options)?;
+        let prepared = audio::transcription_request(model, &request, &self.config, options)?;
         let url = self.config.endpoint.url(Resource::AudioTranscriptions);
         let span = request_span(
             self.config.vendor(),
@@ -405,8 +421,8 @@ impl Driver {
     }
 
     /// One `POST /responses`, whole.
-    async fn answer(&self, request: ModelRequest) -> Result<GenerateResponse> {
-        let prepared = responses::request::build(&request, &self.config, false)?;
+    async fn answer(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
+        let prepared = responses::request::build(model, &request, &self.config, false)?;
         let url = self.config.endpoint.url(Resource::Responses);
         let span = request_span(self.config.vendor(), Resource::Responses.path(), false);
         let marked = Marked::now();
@@ -458,8 +474,8 @@ impl Driver {
     }
 
     /// One `POST /responses`, as it arrives.
-    async fn stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
-        let prepared = responses::request::build(&request, &self.config, true)?;
+    async fn stream(&self, model: &ModelRef, request: ModelRequest) -> Result<Box<dyn Stream>> {
+        let prepared = responses::request::build(model, &request, &self.config, true)?;
         let url = self.config.endpoint.url(Resource::Responses);
         let span = request_span(self.config.vendor(), Resource::Responses.path(), true);
         let marked = Marked::now();
@@ -525,8 +541,8 @@ impl Embedder for Driver {
         EMBED_ACCEPTS
     }
 
-    async fn embed(&self, request: EmbedRequest) -> Result<EmbedResponse> {
-        self.vectors(request).await
+    async fn embed(&self, model: &ModelRef, request: EmbedRequest) -> Result<EmbedResponse> {
+        self.vectors(model, request).await
     }
 }
 
@@ -536,8 +552,8 @@ impl Decider for Driver {
         DECISION_ACCEPTS
     }
 
-    async fn decide(&self, request: DecisionRequest) -> Result<DecisionResponse> {
-        self.judgments(request).await
+    async fn decide(&self, model: &ModelRef, request: DecisionRequest) -> Result<DecisionResponse> {
+        self.judgments(model, request).await
     }
 }
 
@@ -547,35 +563,39 @@ impl Generator for Driver {
         ACCEPTS
     }
 
-    async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
+    async fn generate(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
         let route = route(&request)?;
         // The one fact an operator cannot get any other way: which endpoint the caller's options
         // selected, and for which model. What a call costs is decided here, before anything is sent.
         event!(
             info,
             route = crate::tracing::debug(route),
-            model = crate::tracing::debug(request.model.as_ref()),
+            model = crate::tracing::debug(model),
             "driver.route"
         );
         match route {
-            Route::Text => self.answer(request).await,
-            Route::Images => self.image(request, false).await,
-            Route::Edits => self.image(request, true).await,
-            Route::Speech => self.speech(request).await,
-            Route::Transcription => self.transcribe(request).await,
+            Route::Text => self.answer(model, request).await,
+            Route::Images => self.image(model, request, false).await,
+            Route::Edits => self.image(model, request, true).await,
+            Route::Speech => self.speech(model, request).await,
+            Route::Transcription => self.transcribe(model, request).await,
         }
     }
 
-    async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
+    async fn generate_stream(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
         let route = route(&request)?;
         event!(
             info,
             route = crate::tracing::debug(route),
-            model = crate::tracing::debug(request.model.as_ref()),
+            model = crate::tracing::debug(model),
             "driver.route"
         );
         match route {
-            Route::Text => self.stream(request).await,
+            Route::Text => self.stream(model, request).await,
             // A partial image is a `Chunk` with a template, and the SSE dialect for it is a second
             // parser; answering `Unsupported` is the honest half a driver can ship.
             Route::Images | Route::Edits => Err(Error::unsupported(
@@ -593,23 +613,6 @@ impl Generator for Driver {
             )),
         }
     }
-}
-
-/// The model a generation request resolves to, refusing a name this driver cannot route.
-///
-/// The conversation's wrapper around [`resolve_model`], so that every route that carries one reaches
-/// the same vendor check.
-pub(crate) fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    resolve_model(request.model.as_ref(), config)
-}
-
-/// The model an embedding or decision call resolves to, through the rule every driver shares.
-pub(crate) fn resolve_model(model: Option<&ModelRef>, config: &Config) -> Result<ModelRef> {
-    crate::inference::driver::model::resolve_model(
-        model,
-        config.vendor(),
-        config.default_model.as_ref(),
-    )
 }
 
 #[cfg(test)]

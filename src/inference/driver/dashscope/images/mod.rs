@@ -12,14 +12,15 @@ pub use options::{ImageResponseFormat, ImageSize, ImagesOptions, PromptExtendMod
 
 use super::DashScope;
 use crate::error::Result;
-use crate::inference::{GenerateResponse, ModelRequest};
+use crate::inference::{GenerateResponse, ModelRef, ModelRequest};
 
 /// One synchronous image call.
 pub(crate) async fn generate(
     driver: &DashScope,
+    model: &ModelRef,
     request: ModelRequest,
 ) -> Result<GenerateResponse> {
-    let prepared = request::build(&request, driver.config())?;
+    let prepared = request::build(model, &request, driver.config())?;
     let posted = driver.post(prepared).await?;
     response::parse(
         &posted.body,

@@ -53,11 +53,12 @@ pub(crate) struct PreparedSpeech {
 
 /// Build one speech request.
 pub(crate) fn build(
+    model: &ModelRef,
     request: &ModelRequest,
     config: &Config,
     streaming: bool,
 ) -> Result<PreparedSpeech> {
-    let model = model_of(request, config)?;
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     let text = text_of(request)?;
     let options = request
         .options
@@ -162,7 +163,7 @@ pub(crate) fn build(
         prepared: Prepared {
             resource: Resource::Speech,
             body: Value::Object(body),
-            model,
+            model: model.clone(),
         },
         format: options
             .audio_setting
@@ -346,15 +347,6 @@ fn text_of(request: &ModelRequest) -> Result<String> {
     }
 }
 
-/// The model a request resolves to.
-fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    crate::inference::driver::model::resolve_model(
-        request.model.as_ref(),
-        config.vendor(),
-        config.default_model.as_ref(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     #![expect(
@@ -367,13 +359,16 @@ mod tests {
     use crate::inference::driver::Auth;
     use crate::message::{Content, MediaSource};
 
+    fn model() -> ModelRef {
+        ModelRef::new("minimax/speech-2.8-hd").unwrap()
+    }
+
     fn config() -> Config {
         Config::new(Auth::Bearer("k".to_owned()), Default::default())
     }
 
     fn request(text: &str, options: SpeechOptions) -> ModelRequest {
         let mut request = ModelRequest {
-            model: Some(ModelRef::new("minimax/speech-2.8-hd").unwrap()),
             messages: std::sync::Arc::from([crate::message::Message::user(text)]),
             ..ModelRequest::default()
         };
@@ -418,7 +413,7 @@ mod tests {
 
     #[test]
     fn a_whole_request_posts_the_typed_groups_without_a_stream_flag() {
-        let prepared = build(&request("say this", full()), &config(), false).unwrap();
+        let prepared = build(&model(), &request("say this", full()), &config(), false).unwrap();
         assert_eq!(prepared.prepared.resource, Resource::Speech);
         let body = &prepared.prepared.body;
         assert_eq!(body["model"], "speech-2.8-hd");
@@ -450,7 +445,7 @@ mod tests {
         let mut options = SpeechOptions::new("voice");
         options.subtitle_enable = Some(true);
         options.subtitle_type = Some(super::super::options::SubtitleType::WordStreaming);
-        let prepared = build(&request("say this", options), &config(), true).unwrap();
+        let prepared = build(&model(), &request("say this", options), &config(), true).unwrap();
         assert_eq!(prepared.prepared.body["stream"], true);
         assert_eq!(prepared.prepared.body["output_format"], "hex");
         assert_eq!(prepared.prepared.body["subtitle_type"], "word_streaming");
@@ -460,14 +455,14 @@ mod tests {
     fn a_stream_cannot_ask_for_a_url_and_a_whole_call_cannot_use_word_streaming() {
         let mut url = SpeechOptions::new("voice");
         url.output_format = Some(SpeechOutputFormat::Url);
-        let error = build(&request("say this", url), &config(), true).unwrap_err();
+        let error = build(&model(), &request("say this", url), &config(), true).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert!(error.field.as_deref().unwrap().ends_with("output_format"));
 
         let mut streaming = SpeechOptions::new("voice");
         streaming.subtitle_enable = Some(true);
         streaming.subtitle_type = Some(super::super::options::SubtitleType::WordStreaming);
-        let error = build(&request("say this", streaming), &config(), false).unwrap_err();
+        let error = build(&model(), &request("say this", streaming), &config(), false).unwrap_err();
         assert!(error.field.as_deref().unwrap().ends_with("subtitle_type"));
     }
 
@@ -475,19 +470,20 @@ mod tests {
     fn a_subtitle_type_without_subtitles_is_refused() {
         let mut options = SpeechOptions::new("voice");
         options.subtitle_type = Some(super::super::options::SubtitleType::Sentence);
-        let error = build(&request("say this", options), &config(), false).unwrap_err();
+        let error = build(&model(), &request("say this", options), &config(), false).unwrap_err();
         assert!(error.field.as_deref().unwrap().ends_with("subtitle_type"));
 
         let mut disabled = SpeechOptions::new("voice");
         disabled.subtitle_enable = Some(false);
         disabled.subtitle_type = Some(super::super::options::SubtitleType::Word);
-        let error = build(&request("say this", disabled), &config(), false).unwrap_err();
+        let error = build(&model(), &request("say this", disabled), &config(), false).unwrap_err();
         assert!(error.field.as_deref().unwrap().ends_with("subtitle_type"));
     }
 
     #[test]
     fn text_empty_voice_history_media_and_length_are_checked() {
         let empty = build(
+            &model(),
             &request("   ", SpeechOptions::new("voice")),
             &config(),
             false,
@@ -496,6 +492,7 @@ mod tests {
         assert_eq!(empty.kind, ErrorKind::Invalid);
 
         let voice = build(
+            &model(),
             &request("say this", SpeechOptions::new(" ")),
             &config(),
             false,
@@ -505,6 +502,7 @@ mod tests {
 
         let long = "a".repeat(TEXT_LIMIT);
         let error = build(
+            &model(),
             &request(&long, SpeechOptions::new("voice")),
             &config(),
             false,
@@ -518,7 +516,7 @@ mod tests {
             crate::message::Message::user("say this"),
         ]);
         assert_eq!(
-            build(&history, &config(), false)
+            build(&model(), &history, &config(), false)
                 .unwrap_err()
                 .field
                 .as_deref(),
@@ -532,7 +530,7 @@ mod tests {
             input_schema: json!({"type": "object"}),
         }]);
         assert_eq!(
-            build(&tools, &config(), false)
+            build(&model(), &tools, &config(), false)
                 .unwrap_err()
                 .field
                 .as_deref(),
@@ -553,7 +551,7 @@ mod tests {
             metadata: None,
         }]);
         assert_eq!(
-            build(&media, &config(), false).unwrap_err().kind,
+            build(&model(), &media, &config(), false).unwrap_err().kind,
             ErrorKind::Unsupported
         );
     }
@@ -604,7 +602,8 @@ mod tests {
         ] {
             let mut options = SpeechOptions::new("voice");
             mutate(&mut options);
-            let error = build(&request("say this", options), &config(), false).unwrap_err();
+            let error =
+                build(&model(), &request("say this", options), &config(), false).unwrap_err();
             assert_eq!(error.kind, ErrorKind::Invalid);
         }
     }
@@ -615,7 +614,7 @@ mod tests {
         options
             .additional_parameters
             .insert("voice_setting".to_owned(), json!({}));
-        let error = build(&request("say this", options), &config(), false).unwrap_err();
+        let error = build(&model(), &request("say this", options), &config(), false).unwrap_err();
         assert_eq!(
             error.field.as_deref(),
             Some("options.minimax/speech.additional_parameters.voice_setting")
@@ -625,7 +624,7 @@ mod tests {
         options
             .additional_parameters
             .insert("timbre_weights".to_owned(), json!([]));
-        let prepared = build(&request("say this", options), &config(), false).unwrap();
+        let prepared = build(&model(), &request("say this", options), &config(), false).unwrap();
         assert_eq!(prepared.prepared.body["timbre_weights"], json!([]));
     }
 
@@ -634,7 +633,21 @@ mod tests {
         let mut request = request("say this", SpeechOptions::new("voice"));
         let options = crate::inference::Options::new();
         request.options = options;
-        let error = build(&request, &config(), false).unwrap_err();
+        let error = build(&model(), &request, &config(), false).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("options"));
+    }
+
+    #[test]
+    fn a_model_from_another_vendor_is_refused() {
+        let wrong = ModelRef::new("openai/speech-2.8-hd").unwrap();
+        let error = build(
+            &wrong,
+            &request("say this", SpeechOptions::new("voice")),
+            &config(),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("model"));
     }
 }

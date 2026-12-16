@@ -326,6 +326,12 @@ honour, so `Provider` refuses it before dispatch. The check lives in `Provider` 
 not in each driver for the reason it lives in `sandbox` rather than in each backend: a
 driver that forgot to ask is indistinguishable from one that asked and passed.
 
+The model a call names is an argument of the call, not a field of the request: `Provider::generate`,
+`generate_stream`, `embed` and `decide` — and the traits behind them — take a `&ModelRef` beside the
+request. One conversation can then be sent to a second model without rewriting the request, and a
+driver checks the vendor of the argument it was handed rather than reading a field back out of the
+request. There is no configured default model: a call names its model.
+
 `Details` splits one call's account by content kind using the same `PartKind` the
 messages use. It once had a narrower `Modality` enum — the same five variants with no
 link between them — and a kind added to one silently went uncounted by the other.

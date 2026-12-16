@@ -19,11 +19,12 @@ pub(crate) struct PreparedEmbeddings {
 
 /// Build the body for one batch.
 pub(crate) fn build(
+    model: &ModelRef,
     request: &EmbedRequest,
     config: &Config,
     options: &EmbeddingsOptions,
 ) -> Result<PreparedEmbeddings> {
-    let model = crate::inference::driver::openai::resolve_model(request.model.as_ref(), config)?;
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     if request.input.is_empty() {
         // `Provider::embed` compares the vectors it received with the documents it was given, and
         // zero of each agrees, so an empty batch would otherwise reach the wire and be refused there.
@@ -60,6 +61,6 @@ pub(crate) fn build(
     body.insert("encoding_format".to_owned(), json!("float"));
     Ok(PreparedEmbeddings {
         body: Value::Object(body),
-        model,
+        model: model.clone(),
     })
 }
