@@ -56,10 +56,28 @@ pub(super) fn summary(content: &Content) -> String {
         .iter()
         .map(|part| match part {
             Part::Text { text } => text.clone(),
-            other => serde_json::to_string(other).unwrap_or_else(|_| format!("{:?}", other.kind())),
+            Part::Data { value, .. } => value.to_string(),
+            Part::Image { source } => describe_media("image", source),
+            Part::Audio { source, .. } => describe_media("audio", source),
+            Part::Video { source } => describe_media("video", source),
+            Part::File { source, name } => match name {
+                Some(name) => format!("{name}: {}", describe_media("file", source)),
+                None => describe_media("file", source),
+            },
+            other => format!("{:?}", other.kind()),
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// One media part as metadata rather than as its inline bytes.
+fn describe_media(kind: &str, source: &MediaSource) -> String {
+    match source {
+        MediaSource::Inline { media_type, bytes } => {
+            format!("{kind} ({media_type}, {} bytes)", bytes.len())
+        }
+        MediaSource::Url { media_type, url } => format!("{kind} ({media_type}, {url})"),
+    }
 }
 
 /// One block as one part.

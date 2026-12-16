@@ -147,6 +147,14 @@ impl ServerHandler for Server {
                         result.is_error = Some(true);
                         result
                     }
+                    "large_image" => {
+                        let mut result = CallToolResult::success(vec![ContentBlock::image(
+                            "aGVsbG8h".repeat(10_000),
+                            "image/png",
+                        )]);
+                        result.is_error = Some(true);
+                        result
+                    }
                     _ => {
                         let mut result =
                             CallToolResult::success(vec![ContentBlock::text("it did not work")]);
@@ -333,6 +341,7 @@ async fn an_error_result_keeps_structured_or_image_content_in_its_message() {
     for (arguments, expected) in [
         (r#"{"text":"structured"}"#, "structured failure"),
         (r#"{"text":"image"}"#, "image/png"),
+        (r#"{"text":"large_image"}"#, "image/png"),
     ] {
         let error = call_with(failing, arguments).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Denied, "{error:?}");
@@ -344,6 +353,11 @@ async fn an_error_result_keeps_structured_or_image_content_in_its_message() {
         assert!(
             !error.message.contains("said nothing"),
             "content was present, so the message must not claim silence: {error:?}"
+        );
+        assert!(
+            error.message.len() < 1024,
+            "a media summary must not expand inline bytes: {} chars",
+            error.message.len()
         );
     }
 

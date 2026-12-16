@@ -43,8 +43,8 @@ use super::source::Source;
 /// Advisory, execution-relevant metadata.
 ///
 /// Every field is a claim, and the default is the conservative claim: a tool that declares nothing
-/// is assumed to **may** mutate state (`mutates_state: true`), so a caller does not retry it, and to
-/// have no timeout of its own (`self_timeout: false`), so a supervisor imposes one.
+/// is assumed to mutate state (`mutates_state: true`), so a caller does not retry it, and to have no
+/// timeout of its own (`self_timeout: false`), so a supervisor imposes one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToolMeta {
     /// Calls per minute this tool can sustain. Absent means no claim.

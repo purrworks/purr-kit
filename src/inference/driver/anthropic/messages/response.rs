@@ -64,8 +64,11 @@ pub(crate) fn parse(
         let at = format!("content[{index}]");
         match block["type"].as_str().unwrap_or_default() {
             "text" => {
+                let text = block["text"].as_str().ok_or_else(|| {
+                    Error::new(ErrorKind::Unusable, "a text block carries no text").at(&at)
+                })?;
                 parts.push(Part::Text {
-                    text: block["text"].as_str().unwrap_or_default().to_owned(),
+                    text: text.to_owned(),
                 });
                 if let Some(citations) = block["citations"].as_array()
                     && !citations.is_empty()
@@ -94,8 +97,11 @@ pub(crate) fn parse(
                         )
                         .at(&at)
                     })?;
+                let thinking = block["thinking"].as_str().ok_or_else(|| {
+                    Error::new(ErrorKind::Unusable, "a thinking block carries no text").at(&at)
+                })?;
                 parts.push(Part::Reasoning {
-                    text: block["thinking"].as_str().unwrap_or_default().to_owned(),
+                    text: thinking.to_owned(),
                     signature: Some(signature.to_owned()),
                     id: None,
                     source: Some(vendor.to_owned()),

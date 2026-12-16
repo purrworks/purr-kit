@@ -51,8 +51,8 @@ type Posting = (u32, u32);
 /// The difference is the shape of a query: scanning every document's own vocabulary costs time
 /// proportional to the catalogue, so a five-thousand-document deployment pays for all five thousand on
 /// a query that matches one. With postings, scoring touches only the postings of terms a query
-/// matches; the score vector is still sized by the catalogue, and a query with no matching term
-/// returns before scanning it.
+/// matches; the score vector is still sized by the catalogue, and a query whose terms match nothing
+/// produces an empty ranking.
 #[derive(Debug)]
 pub struct Bm25 {
     /// Term text to id, for looking up what a query wrote.

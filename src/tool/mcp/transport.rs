@@ -80,8 +80,8 @@ impl Connection {
 impl Drop for Connection {
     /// Kill the process this connection started.
     ///
-    /// A source that replaced its connection has already spawned the replacement, and a source being
-    /// dropped is a source whose tools are gone; either way the server is no longer answerable through
+    /// A source drops a lost connection before it connects a replacement, and a source being dropped
+    /// is a source whose tools are gone; either way the server is no longer answerable through
     /// anything and would be a process nobody can reach. `start_kill` rather than `kill`: a `Drop`
     /// cannot wait, and tokio reaps the child once it exits.
     fn drop(&mut self) {

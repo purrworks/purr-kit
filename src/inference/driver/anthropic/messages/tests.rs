@@ -556,7 +556,7 @@ fn a_plain_text_document_that_is_not_utf8_is_unusable_rather_than_lossy() {
 
 #[test]
 fn every_request_level_knob_lands_in_the_object_that_carries_it() {
-    let body = body(&with(MessagesOptions {
+    let mut request = with(MessagesOptions {
         temperature: Some(0.5),
         top_p: None,
         top_k: Some(5),
@@ -573,7 +573,13 @@ fn every_request_level_knob_lands_in_the_object_that_carries_it() {
         output_format: Some(OutputFormat::JsonSchema {
             schema: json!({"type": "object"}),
         }),
-    }));
+    });
+    request.tools = Arc::from(vec![crate::message::ToolDefinition {
+        name: ToolName::new("read").unwrap(),
+        description: "read".to_owned(),
+        input_schema: json!({"type": "object"}),
+    }]);
+    let body = body(&request);
     assert_eq!(body["temperature"], 0.5);
     assert_eq!(body["top_k"], 5);
     assert_eq!(body["stop_sequences"][0], "END");
@@ -1235,4 +1241,33 @@ fn custom_headers_cannot_replace_the_credential_or_version() {
     assert_eq!(headers["anthropic-version"], "2026-10-21");
     assert_eq!(headers["x-gateway"], "yes");
     assert!(headers.get("accept").is_none(), "{headers:?}");
+}
+
+#[test]
+fn a_text_or_thinking_block_without_its_text_is_unusable() {
+    let mut body = answer_body();
+    body["content"] = json!([{"type": "text"}]);
+    let error = parse(&body, "anthropic", &requested(), None).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+
+    let mut body = answer_body();
+    body["content"] = json!([{"type": "thinking", "signature": "sig"}]);
+    let error = parse(&body, "anthropic", &requested(), None).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+}
+
+#[test]
+fn a_named_tool_choice_must_name_a_tool_the_request_offers() {
+    let request = with(MessagesOptions {
+        tool_choice: Some(ToolChoice::Tool(ToolName::new("read").unwrap())),
+        ..MessagesOptions::default()
+    });
+    let error = build(&requested(), &request, &config(), false).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(
+        error.field.as_deref(),
+        Some("options.anthropic/messages.tool_choice")
+    );
 }

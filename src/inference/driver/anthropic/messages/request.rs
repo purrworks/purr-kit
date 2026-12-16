@@ -138,6 +138,7 @@ pub(crate) fn build(
     }
 
     if let Some(options) = options {
+        validate_tool_choice(options, &request.tools)?;
         apply(&mut body, options, max_tokens, &mut warnings)?;
     }
     if streaming {
@@ -149,6 +150,19 @@ pub(crate) fn build(
         model: model.clone(),
         warnings,
     })
+}
+
+/// Refuse a named tool choice that this request does not offer.
+fn validate_tool_choice(options: &MessagesOptions, tools: &[ToolDefinition]) -> Result<()> {
+    if let Some(ToolChoice::Tool(name)) = &options.tool_choice
+        && !tools.iter().any(|tool| &tool.name == name)
+    {
+        return Err(Error::invalid(format!(
+            "tool_choice names {name:?}, which this request does not offer"
+        ))
+        .at(format!("options.{}.tool_choice", MessagesOptions::ID)));
+    }
+    Ok(())
 }
 
 /// Put one tool's coordinate in front of a definition failure.

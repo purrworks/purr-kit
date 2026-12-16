@@ -81,6 +81,20 @@ pub struct SessionOutput {
 /// amount of output, and a session that prints a gigabyte should not arrive in one allocation.
 pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 
+/// The most chunks one page may carry.
+///
+/// A page's byte cap alone does not bound its encoded size: every chunk adds a JSON object around its
+/// bytes, so a page of many tiny chunks could exceed what the remote client reads in one answer. A
+/// page source stops here and the protocol refuses more, so both halves use the same bound.
+#[cfg(any(
+    feature = "sandbox-local",
+    all(feature = "sandbox-bwrap", target_os = "linux"),
+    all(feature = "sandbox-seatbelt", target_os = "macos"),
+    feature = "sandbox-remote",
+    feature = "sandbox-serve",
+))]
+pub(crate) const PAGE_CHUNKS: usize = 64;
+
 /// A running session, which owns one process.
 #[async_trait]
 pub trait Session: Send + Sync {

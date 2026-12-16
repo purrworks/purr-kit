@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 
+use crate::sandbox::backend::PAGE_CHUNKS;
 use crate::sandbox::{OutputChunk, SessionOutput, SessionStream};
 
 /// How much one read takes off a pipe, and so the largest chunk the log holds.
@@ -159,8 +160,11 @@ impl Log {
         let mut taken = 0;
         for chunk in self.chunks.iter().skip(offset) {
             // One chunk always fits, however large it is: a page that carried nothing would read as a
-            // session with nothing to say while it is saying something.
-            if !chunks.is_empty() && taken + chunk.bytes.len() > max_bytes {
+            // session with nothing to say while it is saying something. The chunk bound keeps a page
+            // encodable as one answer even when a process alternates streams into many tiny chunks.
+            if !chunks.is_empty()
+                && (taken + chunk.bytes.len() > max_bytes || chunks.len() >= PAGE_CHUNKS)
+            {
                 break;
             }
             taken += chunk.bytes.len();
@@ -259,6 +263,29 @@ mod tests {
             ],
             "{page:?}"
         );
+    }
+
+    #[test]
+    fn a_page_stops_at_the_chunk_bound_and_the_next_page_continues() {
+        let mut log = Log::new(1 << 20);
+        for index in 0..PAGE_CHUNKS + 5 {
+            let stream = if index % 2 == 0 {
+                SessionStream::Stdout
+            } else {
+                SessionStream::Stderr
+            };
+            log.push(stream, b"x");
+        }
+        let first = log.page(0, usize::MAX, true);
+        assert_eq!(first.chunks.len(), PAGE_CHUNKS, "{first:?}");
+        assert_eq!(first.next_seq, PAGE_CHUNKS as u64);
+        assert!(!first.eof, "{first:?}");
+        assert_eq!(first.tail_lost, None, "{first:?}");
+        let second = log.page(first.next_seq, usize::MAX, true);
+        assert_eq!(second.chunks.len(), 5, "{second:?}");
+        assert_eq!(second.next_seq, (PAGE_CHUNKS + 5) as u64);
+        assert!(second.eof, "{second:?}");
+        assert_eq!(second.tail_lost, Some((PAGE_CHUNKS + 5) as u64));
     }
 
     #[test]

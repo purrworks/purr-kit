@@ -52,6 +52,9 @@ pub(crate) fn build(
     streaming: bool,
 ) -> Result<Prepared> {
     crate::inference::driver::model::check_model(model, config.vendor())?;
+    if request.messages.is_empty() {
+        return Err(Error::invalid("a request needs at least one message").at("messages"));
+    }
     let options = request.options.get::<ResponsesOptions>();
     let (items, warnings) = input::items(&request.messages)?;
 
@@ -89,7 +92,10 @@ pub(crate) fn build(
     let tools: Vec<Value> = request
         .tools
         .iter()
-        .map(function_tool)
+        .enumerate()
+        .map(|(index, definition)| {
+            function_tool(definition).map_err(|error| locate_tool(error, index))
+        })
         .collect::<Result<Vec<_>>>()?;
 
     let mut include: Vec<Include> = options.map(|o| o.include.clone()).unwrap_or_default();
@@ -139,6 +145,16 @@ pub(crate) fn build(
         model: model.clone(),
         warnings,
     })
+}
+
+/// Put one tool's coordinate in front of a definition failure.
+fn locate_tool(mut error: Error, index: usize) -> Error {
+    let field = match error.field.as_deref() {
+        Some(path) => format!("tools[{index}].{path}"),
+        None => format!("tools[{index}]"),
+    };
+    error.field = Some(field);
+    error
 }
 
 /// One function definition, in the flat shape this surface uses.
@@ -1004,5 +1020,32 @@ mod tests {
             input_schema: json!({"type": "object"}),
         }]);
         assert!(build(&model(), &request, &config(), false).is_ok());
+    }
+
+    #[test]
+    fn a_request_with_no_messages_is_refused_by_field() {
+        let error = build(&model(), &ModelRequest::default(), &config(), false).unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("messages"));
+    }
+
+    #[test]
+    fn an_invalid_tool_schema_is_reported_at_its_tool_and_field() {
+        let mut request = request(vec![Message::user("hi")]);
+        request.tools = Arc::from(vec![
+            ToolDefinition {
+                name: ToolName::new("good").unwrap(),
+                description: "good".to_owned(),
+                input_schema: json!({"type": "object"}),
+            },
+            ToolDefinition {
+                name: ToolName::new("bad").unwrap(),
+                description: "bad".to_owned(),
+                input_schema: json!("not an object"),
+            },
+        ]);
+        let error = build(&model(), &request, &config(), false).unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("tools[1].input_schema"));
     }
 }

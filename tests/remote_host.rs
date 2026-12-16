@@ -27,6 +27,7 @@ use purr_kit::sandbox::proto::Credential;
 use purr_kit::sandbox::serve::Endpoint;
 use purr_kit::sandbox::{
     Backend, Confine, ExitReason, NetMode, NetPolicy, Sandbox, Session, SessionExit, SessionSpec,
+    SessionStream,
 };
 use tokio::net::{TcpListener, TcpStream};
 
@@ -249,6 +250,57 @@ async fn a_session_longer_than_one_page_is_read_across_answers() {
                 reason: ExitReason::Exited,
             }
         );
+        session.close().await.unwrap();
+        manager.close().await.unwrap();
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_of_many_interleaved_chunks_is_split_across_answers() {
+    within(async {
+        // Alternating streams with a pause between writes keeps each write in its own chunk, so the
+        // session holds more than one page's worth of chunks while carrying only a few hundred bytes.
+        let script = r#"i=0; while [ "$i" -lt 100 ]; do printf a; sleep 0.005; printf b >&2; sleep 0.005; i=$((i+1)); done"#;
+        let address = serve(Sandbox::new(Local::new()), Credential::None).await;
+        let remote = Remote::connect(RemoteTarget::tcp(&address).unwrap(), Credential::None)
+            .await
+            .unwrap();
+        let manager = Sandbox::new(remote)
+            .open(&Confine::default())
+            .await
+            .unwrap();
+        let session = manager.start(spec(shell(script))).await.unwrap();
+
+        let mut after = 0;
+        let mut pages = 0;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        loop {
+            let page = session.read(after, PAGE).await.unwrap();
+            assert!(
+                page.chunks.len() <= 64,
+                "one answer carried {} chunks",
+                page.chunks.len()
+            );
+            pages += 1;
+            for chunk in &page.chunks {
+                match chunk.stream {
+                    SessionStream::Stdout => stdout.extend_from_slice(&chunk.bytes),
+                    SessionStream::Stderr => stderr.extend_from_slice(&chunk.bytes),
+                    SessionStream::Tty => panic!("no pty was asked for"),
+                }
+            }
+            if page.eof {
+                break;
+            }
+            assert!(page.next_seq > after, "a non-final page must advance");
+            after = page.next_seq;
+        }
+        assert_eq!(stdout, vec![b'a'; 100]);
+        assert_eq!(stderr, vec![b'b'; 100]);
+        assert!(pages >= 2, "the chunk bound did not split the page");
         session.close().await.unwrap();
         manager.close().await.unwrap();
     })

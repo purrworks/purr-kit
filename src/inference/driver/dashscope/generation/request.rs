@@ -380,7 +380,7 @@ fn tools(request: &ModelRequest) -> Result<Vec<Value>> {
 fn tool(definition: &ToolDefinition, index: usize) -> Result<Value> {
     definition
         .validate()
-        .map_err(|error| error.at(format!("tools[{index}]")))?;
+        .map_err(|error| locate_tool(error, index))?;
     Ok(json!({
         "type": "function",
         "function": {
@@ -389,6 +389,16 @@ fn tool(definition: &ToolDefinition, index: usize) -> Result<Value> {
             "parameters": definition.input_schema,
         },
     }))
+}
+
+/// Put one tool's coordinate in front of a definition failure.
+fn locate_tool(mut error: Error, index: usize) -> Error {
+    let field = match error.field.as_deref() {
+        Some(path) => format!("tools[{index}].{path}"),
+        None => format!("tools[{index}]"),
+    };
+    error.field = Some(field);
+    error
 }
 
 /// The `tool_choice` value this wire takes.
@@ -1686,5 +1696,25 @@ mod tests {
             ..request(vec![Message::user("hi")])
         };
         assert!(body(&request)["input"]["messages"][0]["content"] == "hi");
+    }
+
+    #[test]
+    fn an_invalid_tool_schema_is_reported_at_its_tool_and_field() {
+        let mut request = request(vec![Message::user("hi")]);
+        request.tools = Arc::from(vec![
+            ToolDefinition {
+                name: ToolName::new("good").unwrap(),
+                description: "good".to_owned(),
+                input_schema: json!({"type": "object"}),
+            },
+            ToolDefinition {
+                name: ToolName::new("bad").unwrap(),
+                description: "bad".to_owned(),
+                input_schema: json!("not an object"),
+            },
+        ]);
+        let error = build(&model(), &request, &config(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("tools[1].input_schema"));
     }
 }
