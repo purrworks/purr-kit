@@ -6,8 +6,9 @@ use super::*;
 ///
 /// 1. every message passes [`Message::validate`];
 /// 2. every tool call is answered — an `assistant` message carrying `ToolCall`
-///    parts must be followed by `Tool` messages whose results name those ids, and a
-///    result may not name a call that was never issued.
+///    parts must be followed by `Tool` messages whose results name those ids, a
+///    result may not name a call that was never issued, and no assistant turn may
+///    begin while calls are pending.
 ///
 /// A provider answers a violation with a 400 that says "invalid request"; naming the
 /// message index and the call id is the difference between a fix and a hunt.
@@ -17,10 +18,11 @@ pub fn validate_well_formed(messages: &[Message]) -> crate::error::Result<()> {
         message.validate()?;
         match message.role {
             Role::Assistant => {
-                // A new assistant turn cannot begin while calls are unanswered.
-                if !pending.is_empty() && !message.content.tool_calls().is_empty() {
+                // A new assistant turn cannot begin while calls are unanswered, whether it calls
+                // tools or only adds prose or reasoning.
+                if !pending.is_empty() {
                     return Err(crate::error::Error::invalid(format!(
-                        "message {index} asks for tools while {} earlier call(s) are still unanswered",
+                        "message {index} is an assistant turn while {} earlier call(s) are still unanswered",
                         pending.len()
                     )));
                 }

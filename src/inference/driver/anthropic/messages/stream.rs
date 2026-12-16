@@ -178,6 +178,14 @@ impl Assembler {
     /// The payload is not an event, a block frame carries no index, a fragment arrives for a block
     /// that is not open, a closed tool call's arguments are not JSON, or the frame reports a failure.
     pub(crate) fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>> {
+        match self.feed(data) {
+            Ok(event) => Ok(event),
+            Err(error) => Err(self.remember(error)),
+        }
+    }
+
+    /// One frame's work, before the failure is remembered.
+    fn feed(&mut self, data: &str) -> Result<Option<StreamEvent>> {
         let event: Value = serde_json::from_str(data).map_err(|error| {
             Error::new(
                 ErrorKind::Unusable,
@@ -330,7 +338,7 @@ impl Assembler {
                 }))
             }
             "message_stop" => self.settle(),
-            "error" => Err(self.remember(error_of(&event))),
+            "error" => Err(error_of(&event)),
             // `ping` is a keep-alive with no content, and a frame from a wire revision this driver has
             // not read is nothing it can place. Neither is skipped by accident: content arrives as the
             // three block frames above, so a frame that reaches here carried none.
@@ -468,7 +476,7 @@ impl Assembler {
                 self.answer = Some(Ok(answer));
                 Ok(Some(StreamEvent::End { finish }))
             }
-            Err(error) => Err(self.remember(error)),
+            Err(error) => Err(error),
         }
     }
 

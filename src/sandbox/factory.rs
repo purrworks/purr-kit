@@ -60,6 +60,7 @@ impl<B: Backend> Sandbox<B> {
     /// The backend cannot enforce this confinement, or it failed to open. The first leaves nothing
     /// open: the check runs before anything is created.
     pub async fn open(&self, confine: &Confine) -> Result<Arc<dyn SessionManager>> {
+        confine.validate()?;
         self.backend
             .capabilities()
             .enforcement

@@ -1242,3 +1242,123 @@ async fn a_start_cannot_join_a_boundary_that_replaced_the_authorized_one() {
     let fresh = start_as(&endpoint, b, "build", "late").await;
     assert_eq!(status(&fresh), 200, "{fresh}");
 }
+
+#[tokio::test]
+async fn a_boundary_close_holds_both_maps_while_clearing_its_sessions() {
+    let (endpoint, _) = endpoint();
+    open(&endpoint, "build").await;
+
+    // Park `close_boundary` after it removes the entry: it waits for the sessions lock held here.
+    let guard = endpoint.state.sessions.lock().await;
+    let closing = {
+        let endpoint = Arc::clone(&endpoint);
+        tokio::spawn(async move {
+            call(&endpoint, &request("DELETE", "/v1/boundaries/build", "")).await
+        })
+    };
+
+    // Wait until the close task has removed the boundary and is either holding `boundaries` while
+    // it waits for `sessions` (fixed) or has already released `boundaries` (the old race).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match endpoint.state.boundaries.try_lock() {
+            Err(_) => break,
+            Ok(boundaries) => {
+                let gone = !boundaries.contains_key("build");
+                drop(boundaries);
+                if gone {
+                    break;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the close never removed the boundary"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // A reopen of the same id must not slip in and have its new sessions deleted by the old close's
+    // retain.
+    let reopening = {
+        let endpoint = Arc::clone(&endpoint);
+        tokio::spawn(async move { open(&endpoint, "build").await })
+    };
+    let mut reopening = reopening;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut reopening)
+            .await
+            .is_err(),
+        "a boundary was reopened while the old close still had session cleanup pending"
+    );
+
+    drop(guard);
+    let closed = closing.await.unwrap();
+    assert_eq!(status(&closed), 204, "{closed}");
+    let reopened = reopening.await.unwrap();
+    assert_eq!(status(&reopened), 200, "{reopened}");
+
+    let started = start(&endpoint, "build", "fresh").await;
+    assert_eq!(status(&started), 200, "{started}");
+    let alive = call(&endpoint, &request("GET", "/v1/sessions/fresh", "")).await;
+    assert_eq!(
+        status(&alive),
+        200,
+        "the new boundary's session was dropped by the previous close: {alive}"
+    );
+}
+
+#[tokio::test]
+async fn a_session_owner_stays_the_identity_stamped_at_registration() {
+    use super::state::Boundary;
+
+    let (endpoint, _) = endpoint();
+    let a = Identity::Named("a".to_owned());
+    let b = Identity::Named("b".to_owned());
+    open_as(&endpoint, a.clone(), "build").await;
+    let started = start_as(&endpoint, a.clone(), "build", "sess").await;
+    assert_eq!(status(&started), 200, "{started}");
+
+    // Hold `boundaries` so a request from B runs `find` and then waits for the ownership lookup in
+    // the old implementation. Replace the boundary under the reused id with one owned by B before
+    // releasing the lock, which models a close and reopen by another identity in the TOCTOU window.
+    let mut boundaries = endpoint.state.boundaries.lock().await;
+    let requesting = {
+        let endpoint = Arc::clone(&endpoint);
+        let b = b.clone();
+        tokio::spawn(async move {
+            call_as(
+                &endpoint,
+                b,
+                &request("GET", "/v1/sessions/sess/output", ""),
+            )
+            .await
+        })
+    };
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    let old = boundaries.remove("build").unwrap();
+    boundaries.insert(
+        "build".to_owned(),
+        Boundary {
+            manager: old.manager,
+            confine: old.confine,
+            owner: b.clone(),
+        },
+    );
+    drop(boundaries);
+
+    let refused = requesting.await.unwrap();
+    assert_eq!(
+        status(&refused),
+        403,
+        "B reached A's session through the reused boundary id: {refused}"
+    );
+    assert_eq!(failure(&refused).kind, "denied");
+    assert_eq!(failure(&refused).field.as_deref(), Some("id"));
+
+    // A still reaches its own session through the stamped owner.
+    let allowed = call_as(&endpoint, a, &request("GET", "/v1/sessions/sess", "")).await;
+    assert_eq!(status(&allowed), 200, "{allowed}");
+}

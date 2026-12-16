@@ -61,6 +61,15 @@ fn a_write_root_must_be_readable() {
 }
 
 #[test]
+fn a_narrowed_write_is_valid_when_read_is_all() {
+    // An empty read list means all, so a narrowed write list is a boundary that reads everything
+    // and writes only /srv/a — not a write root outside its reads.
+    let normalized = files(&[], &["/srv/a"], false).normalized().unwrap();
+    assert!(normalized.read.is_empty(), "read still means all");
+    assert_eq!(normalized.write, vec!["/srv/a".to_owned()]);
+}
+
+#[test]
 fn dropping_a_write_root_narrows() {
     let wide = files(&["/srv"], &["/srv/a", "/srv/b"], false)
         .normalized()
@@ -95,6 +104,78 @@ fn read_only_narrows_but_cannot_be_left() {
 fn an_absent_list_is_unrestricted_and_so_is_not_a_subset() {
     assert!(!subset_or_all(&["/srv".to_owned()], &[]));
     assert!(subset_or_all(&[], &["/anything".to_owned()]));
+}
+
+#[test]
+fn rules_and_a_proxy_are_refused_when_the_mode_cannot_carry_them() {
+    let rule = NetRule {
+        action: NetAction::Allow,
+        host: "example.com".to_owned(),
+        port: None,
+        reason: None,
+    };
+    let defaults = [
+        NetPolicy {
+            allow_hosts: vec!["example.com".to_owned()],
+            ..NetPolicy::default()
+        },
+        NetPolicy {
+            rules: vec![rule.clone()],
+            ..NetPolicy::default()
+        },
+        NetPolicy {
+            proxy: Some("http://127.0.0.1:3128".to_owned()),
+            ..NetPolicy::default()
+        },
+    ];
+    for net in defaults {
+        let error = net.validate().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("net"), "{error:?}");
+    }
+
+    for net in [
+        NetPolicy {
+            mode: NetMode::DenyAll,
+            allow_hosts: vec!["example.com".to_owned()],
+            ..NetPolicy::default()
+        },
+        NetPolicy {
+            mode: NetMode::DenyAll,
+            rules: vec![rule.clone()],
+            ..NetPolicy::default()
+        },
+        NetPolicy {
+            mode: NetMode::DenyAll,
+            proxy: Some("http://127.0.0.1:3128".to_owned()),
+            ..NetPolicy::default()
+        },
+        NetPolicy {
+            mode: NetMode::AllowList,
+            proxy: Some("http://127.0.0.1:3128".to_owned()),
+            ..NetPolicy::default()
+        },
+    ] {
+        assert!(net.validate().is_err(), "{net:?}");
+    }
+
+    let error = NetPolicy {
+        mode: NetMode::Proxy,
+        ..NetPolicy::default()
+    }
+    .validate()
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("net.proxy"), "{error:?}");
+
+    NetPolicy {
+        mode: NetMode::Proxy,
+        rules: vec![rule],
+        proxy: Some("http://127.0.0.1:3128".to_owned()),
+        ..NetPolicy::default()
+    }
+    .validate()
+    .unwrap();
 }
 
 #[test]

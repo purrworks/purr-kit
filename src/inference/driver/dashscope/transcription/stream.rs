@@ -166,8 +166,19 @@ impl Assembler {
                 self.pending.push_back(StreamEvent::Text { index: 0, text });
             }
         }
-        if choice["finish_reason"].as_str().is_some() {
-            self.settle(choice)?;
+        match choice.get("finish_reason") {
+            // This wire spells "still generating" as JSON null on some frames, as the string `"null"`
+            // on others, and as an empty string on some transcription frames. None is a finish.
+            None | Some(Value::Null) => {}
+            Some(Value::String(reason)) if reason.is_empty() || reason == "null" => {}
+            Some(Value::String(_)) => self.settle(choice)?,
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    "a finish_reason is not a string or null",
+                )
+                .at("output.choices[0].finish_reason"));
+            }
         }
         Ok(self.pending.pop_front())
     }
@@ -359,6 +370,48 @@ mod tests {
             })))
             .unwrap();
         assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Truncated);
+    }
+
+    #[test]
+    fn a_null_or_empty_finish_reason_is_still_generating() {
+        let mut assembler = assembler();
+        let first = frame(json!({
+            "output": {"choices": [{
+                "finish_reason": "null",
+                "message": {"content": [{"text": "he"}]}
+            }]}
+        }));
+        let event = assembler.apply(&first).unwrap().unwrap();
+        assert!(matches!(event, StreamEvent::Start { .. }));
+        let text = assembler.drain().unwrap().unwrap();
+        assert!(matches!(text, StreamEvent::Text { ref text, .. } if text == "he"));
+        assert!(
+            !assembler.settled(),
+            "the string null is still generating: {assembler:?}"
+        );
+
+        let second = frame(json!({
+            "output": {"choices": [{
+                "finish_reason": "",
+                "message": {"content": [{"text": "llo"}]}
+            }]}
+        }));
+        let event = assembler.apply(&second).unwrap().unwrap();
+        assert!(matches!(event, StreamEvent::Text { ref text, .. } if text == "llo"));
+        assert!(
+            !assembler.settled(),
+            "an empty finish reason is not a finish"
+        );
+
+        let terminal = frame(json!({
+            "output": {"choices": [{"finish_reason": "stop", "message": {"content": ""}}]},
+            "usage": {"seconds": 0.5}
+        }));
+        assembler.apply(&terminal).unwrap();
+        assert!(assembler.settled());
+        let answer = assembler.result().unwrap();
+        assert_eq!(answer.message.content.as_text(), "hello");
+        assert_eq!(answer.finish, FinishReason::Stop);
     }
 
     #[test]

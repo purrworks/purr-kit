@@ -193,6 +193,7 @@ async fn a_local_backend_cannot_enforce_a_read_boundary() {
     let confine = Confine {
         files: Files {
             read: vec!["/data".to_owned()],
+            write: vec!["/data".to_owned()],
             ..Files::default()
         },
         ..Confine::default()
@@ -219,6 +220,40 @@ async fn a_local_backend_cannot_enforce_a_network_posture() {
     };
     assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
     assert!(error.message.contains("network mode"), "{error}");
+}
+
+#[tokio::test]
+async fn a_local_backend_refuses_rules_without_a_network_mode() {
+    let sandbox = Sandbox::new(Local::new());
+    for net in [
+        NetPolicy {
+            allow_hosts: vec!["example.com".to_owned()],
+            ..NetPolicy::default()
+        },
+        NetPolicy {
+            rules: vec![crate::sandbox::NetRule {
+                action: crate::sandbox::NetAction::Allow,
+                host: "example.com".to_owned(),
+                port: None,
+                reason: None,
+            }],
+            ..NetPolicy::default()
+        },
+        NetPolicy {
+            proxy: Some("http://127.0.0.1:3128".to_owned()),
+            ..NetPolicy::default()
+        },
+    ] {
+        let confine = Confine {
+            net,
+            ..Confine::default()
+        };
+        let Err(error) = sandbox.open(&confine).await else {
+            panic!("a host with no network boundary must refuse rules it cannot enforce");
+        };
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("net"), "{error:?}");
+    }
 }
 
 #[tokio::test]

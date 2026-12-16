@@ -226,13 +226,15 @@ impl DashScope {
         let marked = Marked::now();
         let response = self
             .client
-            .post(url, true)
-            .headers(self.headers(true)?)
-            .header("accept", "text/event-stream")
-            .json(&prepared.body)
-            .send()
-            .await
-            .map_err(transport)?;
+            .send(
+                self.client
+                    .post(url, true)
+                    .headers(self.headers(true)?)
+                    .header("accept", "text/event-stream")
+                    .json(&prepared.body),
+                true,
+            )
+            .await?;
         let status = response.status();
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
@@ -258,13 +260,15 @@ impl DashScope {
         let marked = Marked::now();
         let response = self
             .client
-            .post(url, false)
-            .headers(self.headers(false)?)
-            .header("accept", "application/json")
-            .json(&prepared.body)
-            .send()
-            .await
-            .map_err(transport)?;
+            .send(
+                self.client
+                    .post(url, false)
+                    .headers(self.headers(false)?)
+                    .header("accept", "application/json")
+                    .json(&prepared.body),
+                false,
+            )
+            .await?;
         let status = response.status();
         // The headers are read before the body, because they are gone afterwards and both of them
         // are facts a caller acts on.

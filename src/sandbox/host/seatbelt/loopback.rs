@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::super::proxy::{ProxyConfig, serve};
+use super::super::proxy::{ProxyConfig, serve, token};
 use super::super::supervisor::managed::Guard;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::NetPolicy;
@@ -127,33 +127,10 @@ async fn accept(
             tokio::select! {
                 biased;
                 _ = halted.changed() => {}
-                _ = serve(stream, config, Some(token)) => {}
+                _ = serve(stream, config, token) => {}
             }
         });
     }
-}
-
-/// Sixteen bytes from the kernel's randomness, as hex.
-///
-/// Guessing it is the only way past the token, so it is drawn per boundary rather than derived from
-/// anything about this process; the hex is what a URL can carry as userinfo unchanged.
-fn token() -> Result<Arc<str>> {
-    let mut bytes = [0u8; 16];
-    let mut source = std::fs::File::open("/dev/urandom").map_err(unreadable)?;
-    std::io::Read::read_exact(&mut source, &mut bytes).map_err(unreadable)?;
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        text.push_str(&format!("{byte:02x}"));
-    }
-    Ok(Arc::from(text))
-}
-
-fn unreadable(error: std::io::Error) -> Error {
-    Error::new(
-        ErrorKind::Unavailable,
-        format!("the egress proxy could not read its token: {error}"),
-    )
-    .at("net")
 }
 
 #[cfg(test)]
@@ -266,8 +243,8 @@ mod tests {
 
     #[test]
     fn a_token_is_sixteen_bytes_of_hex_drawn_afresh() {
-        let first = token().unwrap();
-        let second = token().unwrap();
+        let first = super::super::super::proxy::token().unwrap();
+        let second = super::super::super::proxy::token().unwrap();
         assert_eq!(first.len(), 32);
         assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
         assert_ne!(first, second, "two boundaries must not share a token");

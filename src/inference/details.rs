@@ -44,6 +44,8 @@ pub struct Details {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub output_kinds: BTreeMap<PartKind, u64>,
     /// Cache writes per TTL.
+    ///
+    /// The TTL bins are disjoint, so [`Usage::validate`] bounds their sum by the prompt total.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cache_writes: BTreeMap<CacheTtl, u64>,
     /// Output-side detail.

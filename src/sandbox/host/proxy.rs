@@ -7,9 +7,10 @@
 //! directly (`AllowList`) or relays through [`NetPolicy::proxy`] (`Proxy`).
 //!
 //! The policy is written once and each host supplies its own way in: `bwrap::proxy` binds a Unix
-//! socket a `socat` bridge inside the sandbox forwards to, and `seatbelt::loopback` binds loopback,
-//! where a request must carry the per-boundary token in `Proxy-Authorization` — without it, any
-//! other process running as this user could speak for the boundary.
+//! socket a `socat` bridge inside the sandbox forwards to, and `seatbelt::loopback` binds loopback.
+//! Both hand the sandbox a proxy URL carrying the per-boundary token in `Proxy-Authorization`, and
+//! every request must prove it: without the token, another process or another sandbox running as
+//! this user could speak for the boundary.
 //!
 //! Nothing here is a general-purpose proxy: there is no `socks5`, no TLS interception and no
 //! upstream authentication. A policy that asks for one is refused where the boundary is built, never
@@ -48,7 +49,7 @@ use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{NetAction, NetMode, NetPolicy, NetRule};
 
 /// The most a request or response head may occupy.
@@ -291,12 +292,12 @@ fn parse_authority(authority: &str, default_port: u16) -> io::Result<(String, u1
 pub(in crate::sandbox::host) async fn serve(
     client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     config: Arc<ProxyConfig>,
-    token: Option<Arc<str>>,
+    token: Arc<str>,
 ) -> io::Result<()> {
     let (tunnels, pending) = mpsc::channel::<Tunnel>(1);
     let service = service_fn(move |request: Request<Incoming>| {
         let config = Arc::clone(&config);
-        let token = token.clone();
+        let token = Arc::clone(&token);
         let tunnels = tunnels.clone();
         async move { Ok::<_, Infallible>(answer(request, config, token, tunnels).await) }
     });
@@ -334,15 +335,13 @@ async fn hold_tunnel(mut pending: mpsc::Receiver<Tunnel>) {
 async fn answer(
     request: Request<Incoming>,
     config: Arc<ProxyConfig>,
-    token: Option<Arc<str>>,
+    token: Arc<str>,
     tunnels: mpsc::Sender<Tunnel>,
 ) -> Response<Reply> {
-    // A transport that carries a token answers only a request that proves it knows it, and the
-    // check comes before the policy: an unauthorized request must learn nothing about what the
-    // boundary would have permitted.
-    if let Some(token) = &token
-        && !carries_token(request.headers(), token)
-    {
+    // Every boundary answers only a request that proves it knows the token, and the check comes
+    // before the policy: an unauthorized request must learn nothing about what the boundary would
+    // have permitted.
+    if !carries_token(request.headers(), &token) {
         return page(
             StatusCode::UNAUTHORIZED,
             "the request did not carry this boundary's token",
@@ -370,6 +369,29 @@ fn carries_token(headers: &HeaderMap, token: &str) -> bool {
         return false;
     };
     scheme.eq_ignore_ascii_case("basic") && credentials.trim() == basic_credential(token)
+}
+
+/// Sixteen bytes from the kernel's randomness, as hex.
+///
+/// Guessing it is the only way past the token, so it is drawn per boundary rather than derived from
+/// anything about this process; the hex is what a URL can carry as userinfo unchanged.
+pub(in crate::sandbox::host) fn token() -> Result<Arc<str>> {
+    let mut bytes = [0u8; 16];
+    let mut source = std::fs::File::open("/dev/urandom").map_err(unreadable)?;
+    std::io::Read::read_exact(&mut source, &mut bytes).map_err(unreadable)?;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    Ok(Arc::from(text))
+}
+
+fn unreadable(error: std::io::Error) -> Error {
+    Error::new(
+        ErrorKind::Unavailable,
+        format!("the egress proxy could not read its token: {error}"),
+    )
+    .at("net")
 }
 
 /// The `Basic` credential a userinfo of `<token>@` expands to, base64-encoded by hand.
@@ -1132,8 +1154,10 @@ mod tests {
             .unwrap(),
         );
         let (mut client, task) = serve_with(config).await;
-        let head =
-            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: blocked.test\r\n\r\n");
+        let credential = basic_credential(TOKEN);
+        let head = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: blocked.test\r\nProxy-Authorization: Basic {credential}\r\n\r\n"
+        );
         client.write_all(head.as_bytes()).await.unwrap();
         let response = read_until(&mut client, b"\r\n\r\n").await;
         assert!(
@@ -1152,6 +1176,8 @@ mod tests {
         assert_eq!(basic_credential("ab"), "YWI6");
     }
 
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
     fn allowed(host: &str) -> Arc<ProxyConfig> {
         Arc::new(ProxyConfig::new(&policy(NetMode::AllowList, &[host], Vec::new(), None)).unwrap())
     }
@@ -1163,7 +1189,7 @@ mod tests {
         tokio::task::JoinHandle<io::Result<()>>,
     ) {
         let (server, client) = UnixStream::pair().unwrap();
-        let task = tokio::spawn(serve(server, config, None));
+        let task = tokio::spawn(serve(server, config, Arc::from(TOKEN)));
         (client, task)
     }
 
@@ -1174,8 +1200,7 @@ mod tests {
         tokio::task::JoinHandle<io::Result<()>>,
     ) {
         let (server, client) = UnixStream::pair().unwrap();
-        let token: Arc<str> = Arc::from(token);
-        let task = tokio::spawn(serve(server, allowed("example.com"), Some(token)));
+        let task = tokio::spawn(serve(server, allowed("example.com"), Arc::from(token)));
         (client, task)
     }
 
@@ -1245,7 +1270,11 @@ mod tests {
         let (mut client, task) = serve_with(allowed("example.com")).await;
         // Written without its terminator and larger than the limit, so the parser reaches the limit
         // with the head incomplete rather than accepting one that arrived in the same read.
-        let mut head = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Big: ".to_vec();
+        let mut head = format!(
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {}\r\nX-Big: ",
+            basic_credential(TOKEN)
+        )
+        .into_bytes();
         head.extend(std::iter::repeat_n(b'a', HEADER_LIMIT + 8));
         let _ = client.write_all(&head).await;
         let response = read_until(&mut client, b"\r\n\r\n").await;

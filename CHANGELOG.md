@@ -14,6 +14,9 @@ caller has to act on is named with the shape it changed.
   removed, so a call names its model explicitly; a model naming another vendor is still refused by
   the driver at `model`. The `#[doc(hidden)]` bench body builders `responses_body_for_bench`,
   `images_form_for_bench` and `messages_body_for_bench` take `model: &ModelRef` too.
+- **Breaking:** `CapView` and `Binding` are `Clone` rather than `Copy`. Narrowing a `CapView` now
+  intersects its allowed names into an owned set, so a tool cannot widen the binding the registry
+  narrowed for it by re-narrowing it.
 
 ### Added
 

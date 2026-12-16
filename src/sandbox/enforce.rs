@@ -53,6 +53,9 @@ impl Enforcement {
     /// keep is an error where an operator sees it rather than a failure on the
     /// first command that needs it.
     pub fn can_enforce(&self, confine: &Confine) -> Result<()> {
+        // A policy that contradicts itself is refused before a backend is asked to enforce it, so a
+        // mode that ignores rules cannot pass them through as if they had been kept.
+        confine.net.validate()?;
         let unsupported = |what: &str| {
             Err(Error::new(
                 crate::ErrorKind::Unsupported,

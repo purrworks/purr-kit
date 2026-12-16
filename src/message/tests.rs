@@ -45,7 +45,7 @@ fn a_failed_result_still_carries_content() {
 }
 
 #[test]
-fn as_text_concatenates_only_text() {
+fn as_text_concatenates_only_prose() {
     let content = Content::new([
         Part::Text {
             text: "hello ".to_owned(),
@@ -60,7 +60,40 @@ fn as_text_concatenates_only_text() {
             text: "world".to_owned(),
         },
     ]);
-    assert_eq!(content.as_text(), "hello thinkingworld");
+    assert_eq!(content.as_text(), "hello world");
+}
+
+#[test]
+fn as_text_excludes_media_data_and_tool_parts() {
+    let content = Content::new([
+        Part::Text {
+            text: "before".to_owned(),
+        },
+        Part::Image {
+            source: crate::MediaSource::Url {
+                media_type: "image/png".to_owned(),
+                url: "https://example.com/a.png".to_owned(),
+            },
+        },
+        Part::Audio {
+            source: crate::MediaSource::Inline {
+                media_type: "audio/wav".to_owned(),
+                bytes: vec![1, 2, 3],
+            },
+            format: None,
+            duration_millis: None,
+        },
+        Part::Data {
+            media_type: Some("application/json".to_owned()),
+            value: serde_json::json!({"ignored": true}),
+        },
+        call("c1", "read"),
+        result("c1"),
+        Part::Text {
+            text: "after".to_owned(),
+        },
+    ]);
+    assert_eq!(content.as_text(), "beforeafter");
 }
 
 #[test]
@@ -245,6 +278,36 @@ fn a_second_assistant_turn_cannot_open_while_calls_are_pending() {
 }
 
 #[test]
+fn assistant_prose_or_reasoning_cannot_open_while_calls_are_pending() {
+    for content in [
+        Content::text("waiting"),
+        Content::new([Part::Reasoning {
+            text: "thinking about the call".to_owned(),
+            signature: None,
+            id: None,
+            source: None,
+        }]),
+    ] {
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: Content::new([call("c1", "read")]),
+                metadata: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content,
+                metadata: None,
+            },
+        ];
+        assert!(
+            validate_well_formed(&messages).is_err(),
+            "an assistant turn opened while c1 was unanswered"
+        );
+    }
+}
+
+#[test]
 fn a_tool_the_caller_does_not_offer_is_refused_by_name() {
     let messages = vec![
         Message::user("do it"),
@@ -300,4 +363,30 @@ fn arguments_must_be_a_json_object() {
     let error = ToolArguments::new("[1, 2]").unwrap_err();
     assert_eq!(error.field.as_deref(), Some("arguments"));
     assert!(ToolArguments::default().raw() == "{}");
+}
+
+#[test]
+fn deserializing_arguments_requires_a_json_object() {
+    for json in ["[1, 2]", r#""text""#, "3", "null", "true"] {
+        let error = serde_json::from_str::<ToolArguments>(json).unwrap_err();
+        assert!(
+            error.to_string().contains("arguments"),
+            "the refusal names the field: {error}"
+        );
+    }
+    let parsed: ToolArguments = serde_json::from_str(r#"{"path":"/a"}"#).unwrap();
+    assert_eq!(parsed.raw(), r#"{"path":"/a"}"#);
+}
+
+#[test]
+fn a_tool_call_with_non_object_arguments_does_not_deserialize() {
+    let error = serde_json::from_str::<ToolCall>(r#"{"id":"c1","name":"read","arguments":[1,2]}"#)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("arguments"),
+        "the refusal names the field: {error}"
+    );
+    let parsed: ToolCall =
+        serde_json::from_str(r#"{"id":"c1","name":"ping","arguments":{}}"#).unwrap();
+    assert_eq!(parsed.arguments.raw(), "{}");
 }

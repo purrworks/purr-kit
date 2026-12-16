@@ -70,11 +70,16 @@ pub(crate) fn endpoint_url(
     url
 }
 
-/// One driver's HTTP client, with the deadline a whole call carries.
+/// One driver's HTTP client, with the deadlines a call carries.
 ///
 /// The underlying client has no total deadline: `reqwest`'s client-level timeout includes reading
-/// the body, so it would cut a stream while its frames were still arriving. Each whole call carries
-/// `timeout` on its request instead, and a stream is bounded by its driver's idle window.
+/// the body, so it would cut a stream while its frames were still arriving. A whole call carries
+/// `timeout` on its request instead; a stream's send is bounded by `timeout` through
+/// [`Client::send`] for connect and response headers only, and its body is bounded by the driver's
+/// idle window.
+///
+/// Redirects are refused rather than followed: a gateway answering 3xx must not carry a
+/// credentialed request to a host the caller never named.
 #[derive(Debug, Clone)]
 pub(crate) struct Client {
     agent: reqwest::Client,
@@ -99,19 +104,47 @@ impl Client {
     /// Build a client for a driver's configured whole-call deadline.
     pub(crate) fn new(timeout: Duration) -> Result<Self> {
         install_provider();
-        let agent = reqwest::Client::builder().build().map_err(|error| {
-            Error::invalid(format!("the HTTP client could not be built: {error}")).at("endpoint")
-        })?;
+        let agent = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| {
+                Error::invalid(format!("the HTTP client could not be built: {error}"))
+                    .at("endpoint")
+            })?;
         Ok(Self { agent, timeout })
     }
 
-    /// One request, bounded as a whole call or left to the stream's idle window.
+    /// One request: a whole call carries the deadline through the body, while a stream leaves its
+    /// body to the idle window and only its headers are bounded in [`Client::send`].
     pub(crate) fn post(&self, url: String, streaming: bool) -> reqwest::RequestBuilder {
         let builder = self.agent.post(url);
         if streaming {
             builder
         } else {
             builder.timeout(self.timeout)
+        }
+    }
+
+    /// Send one request, bounding a stream's wait for connect and response headers.
+    ///
+    /// # Errors
+    ///
+    /// The configured deadline elapsed before response headers arrived, or the transport failed.
+    pub(crate) async fn send(
+        &self,
+        builder: reqwest::RequestBuilder,
+        streaming: bool,
+    ) -> Result<reqwest::Response> {
+        if streaming {
+            match tokio::time::timeout(self.timeout, builder.send()).await {
+                Ok(result) => result.map_err(transport),
+                Err(_) => Err(Error::new(
+                    ErrorKind::Timeout,
+                    format!("no response headers arrived within {:?}", self.timeout),
+                )),
+            }
+        } else {
+            builder.send().await.map_err(transport)
         }
     }
 }
@@ -363,6 +396,55 @@ mod tests {
         assert!(error.is_decode());
         assert_eq!(transport(error).kind, ErrorKind::Unusable);
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_never_sends_headers_is_bounded_by_the_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let timeout = Duration::from_millis(50);
+        let client = Client::new(timeout).unwrap();
+        let builder = client.post(format!("http://{address}/stream"), true);
+        let started = std::time::Instant::now();
+        let error = client.send(builder, true).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the header wait was not bounded by the configured timeout"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_redirect_answer_is_not_followed() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target.local_addr().unwrap();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_address = origin.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+            let answer = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{target_address}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, answer.as_bytes()).await;
+        });
+        let client = Client::new(Duration::from_secs(5)).unwrap();
+        let builder = client.post(format!("http://{origin_address}/"), false);
+        let response = client.send(builder, false).await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        server.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), target.accept())
+                .await
+                .is_err(),
+            "the redirect target was dialled"
+        );
     }
 
     #[tokio::test]

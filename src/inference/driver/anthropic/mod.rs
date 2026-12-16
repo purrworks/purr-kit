@@ -117,12 +117,14 @@ impl Anthropic {
 
         let response = self
             .client
-            .post(url, false)
-            .headers(self.header_map()?)
-            .json(&prepared.body)
-            .send()
-            .await
-            .map_err(transport)?;
+            .send(
+                self.client
+                    .post(url, false)
+                    .headers(self.header_map()?)
+                    .json(&prepared.body),
+                false,
+            )
+            .await?;
         let status = response.status();
         // The headers are read before the body is consumed, because they are gone afterwards and both
         // of them are facts a caller acts on.
@@ -167,13 +169,15 @@ impl Anthropic {
 
         let response = self
             .client
-            .post(url, true)
-            .headers(self.header_map()?)
-            .header("accept", "text/event-stream")
-            .json(&prepared.body)
-            .send()
-            .await
-            .map_err(transport)?;
+            .send(
+                self.client
+                    .post(url, true)
+                    .headers(self.header_map()?)
+                    .header("accept", "text/event-stream")
+                    .json(&prepared.body),
+                true,
+            )
+            .await?;
         let status = response.status();
         // Read before the body is: they are gone once the stream is taken, and both of them are facts
         // a caller acts on.

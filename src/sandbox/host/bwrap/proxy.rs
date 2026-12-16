@@ -7,8 +7,11 @@
 //! the two paths the bridge needs, and the profile's wrapper starts `socat` before execing the
 //! session's own argv.
 //!
-//! The socket's directory is reachable only by this user, so a local process outside the boundary
-//! cannot open the socket at all, and this transport draws no token.
+//! The socket's directory is 0700, which keeps other local users out, but bwrap keeps the caller's
+//! uid and `/tmp` is reachable from a boundary that can read the host: another sandbox of the same
+//! user could open the socket too. So this transport draws a token per boundary, as the seatbelt
+//! loopback one does, and every request must carry it in `Proxy-Authorization`. The sandbox is handed
+//! the token only through its proxy URL's userinfo; nothing else that can open the socket knows it.
 //!
 //! The file carries no gate of its own: the `mod` line in `bwrap` compiles it only for
 //! `sandbox-bwrap` on Linux, so every item here is written without one.
@@ -24,7 +27,7 @@ use tokio::net::UnixListener;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::super::proxy::{ProxyConfig, serve};
+use super::super::proxy::{ProxyConfig, serve, token};
 use super::super::supervisor::managed::Guard;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::NetPolicy;
@@ -46,6 +49,8 @@ pub(super) struct ProxyEndpoint {
     pub(super) host_dir: PathBuf,
     pub(super) socket: String,
     pub(super) port: u16,
+    /// The proxy URL the sandbox sets as `HTTP_PROXY`, with the boundary token as userinfo.
+    pub(super) url: String,
     pub(super) socat: PathBuf,
     pub(super) shell: PathBuf,
 }
@@ -61,6 +66,7 @@ static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 pub(super) struct Proxy {
     host_dir: PathBuf,
     socket_host: PathBuf,
+    token: Arc<str>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
@@ -69,6 +75,7 @@ impl Proxy {
     /// Bind the socket and start answering.
     pub(super) fn start(net: &NetPolicy) -> Result<Self> {
         let config = Arc::new(ProxyConfig::new(net)?);
+        let token = token()?;
         let (host_dir, socket_host) = socket_dir()?;
         let listener = match UnixListener::bind(&socket_host) {
             Ok(listener) => listener,
@@ -82,7 +89,8 @@ impl Proxy {
             }
         };
         // The directory is 0700, so no other user can reach the socket; the socket's own mode keeps
-        // it that way if the directory is ever replaced or its mode changed underneath us.
+        // it that way if the directory is ever replaced or its mode changed underneath us. Another
+        // sandbox of the same user is kept out by the boundary token every request must carry.
         if let Err(error) =
             std::fs::set_permissions(&socket_host, std::fs::Permissions::from_mode(0o600))
         {
@@ -95,10 +103,11 @@ impl Proxy {
             .at("net"));
         }
         let (stop, halted) = watch::channel(false);
-        let task = tokio::spawn(accept(listener, config, halted));
+        let task = tokio::spawn(accept(listener, config, Arc::clone(&token), halted));
         Ok(Self {
             host_dir,
             socket_host,
+            token,
             stop,
             task,
         })
@@ -110,6 +119,7 @@ impl Proxy {
             host_dir: self.host_dir.clone(),
             socket: format!("{PROXY_DIR}/{SANDBOX_SOCKET}"),
             port: SANDBOX_PORT,
+            url: format!("http://{}@127.0.0.1:{SANDBOX_PORT}", self.token),
             socat,
             shell,
         }
@@ -209,6 +219,7 @@ fn socket_dir() -> Result<(PathBuf, PathBuf)> {
 async fn accept(
     listener: UnixListener,
     config: Arc<ProxyConfig>,
+    token: Arc<str>,
     mut halted: watch::Receiver<bool>,
 ) {
     let mut connections = JoinSet::new();
@@ -225,6 +236,7 @@ async fn accept(
         // borrow the set the spawn needs.
         while connections.try_join_next().is_some() {}
         let config = Arc::clone(&config);
+        let token = Arc::clone(&token);
         let mut halted = halted.clone();
         // The same signal closes a tunnel that is already relaying, and the initial check covers a
         // stop that landed between the clone and this task being polled. The set owns the task, so
@@ -236,7 +248,7 @@ async fn accept(
             tokio::select! {
                 biased;
                 _ = halted.changed() => {}
-                _ = serve(stream, config, None) => {}
+                _ = serve(stream, config, token) => {}
             }
         });
     }
@@ -256,7 +268,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
-    use super::super::super::proxy::{BODY_LIMIT, head_end};
+    use super::super::super::proxy::{BODY_LIMIT, basic_credential, head_end};
     use super::*;
     use crate::sandbox::{NetMode, NetPolicy, NetRule};
 
@@ -276,6 +288,17 @@ mod tests {
             proxy: proxy.map(str::to_owned),
             ..NetPolicy::default()
         }
+    }
+
+    fn authorization(proxy: &Proxy) -> String {
+        format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            basic_credential(&proxy.token)
+        )
+    }
+
+    fn authorized(proxy: &Proxy, head: &str) -> Vec<u8> {
+        format!("{head}{}\r\n", authorization(proxy)).into_bytes()
     }
 
     async fn read_until(stream: &mut (impl AsyncRead + Unpin), marker: &[u8]) -> Vec<u8> {
@@ -325,10 +348,10 @@ mod tests {
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
         client
-            .write_all(
-                format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
-                    .as_bytes(),
-            )
+            .write_all(&authorized(
+                &proxy,
+                &format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"),
+            ))
             .await
             .unwrap();
 
@@ -360,7 +383,10 @@ mod tests {
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
         client
-            .write_all(b"CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n")
+            .write_all(&authorized(
+                &proxy,
+                "CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\n",
+            ))
             .await
             .unwrap();
 
@@ -400,7 +426,10 @@ mod tests {
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
         client
-            .write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+            .write_all(&authorized(
+                &proxy,
+                "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n",
+            ))
             .await
             .unwrap();
 
@@ -441,7 +470,10 @@ mod tests {
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
         client
-            .write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+            .write_all(&authorized(
+                &proxy,
+                "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n",
+            ))
             .await
             .unwrap();
         let response = read_until(&mut client, b"\r\n\r\n").await;
@@ -488,12 +520,10 @@ mod tests {
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
         client
-            .write_all(
-                format!(
-                    "GET http://127.0.0.1:{port}/path HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-                )
-                .as_bytes(),
-            )
+            .write_all(&authorized(
+                &proxy,
+                &format!("GET http://127.0.0.1:{port}/path HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"),
+            ))
             .await
             .unwrap();
 
@@ -534,13 +564,13 @@ mod tests {
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
         client
-            .write_all(
-                format!(
+            .write_all(&authorized(
+                &proxy,
+                &format!(
                     "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-                     Connection: X-Boundary\r\nX-Boundary: secret\r\n\r\n"
-                )
-                .as_bytes(),
-            )
+                     Connection: X-Boundary\r\nX-Boundary: secret\r\n"
+                ),
+            ))
             .await
             .unwrap();
 
@@ -582,10 +612,10 @@ mod tests {
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
         client
-            .write_all(
-                format!("HEAD http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
-                    .as_bytes(),
-            )
+            .write_all(&authorized(
+                &proxy,
+                &format!("HEAD http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"),
+            ))
             .await
             .unwrap();
 
@@ -630,10 +660,10 @@ mod tests {
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
         client
-            .write_all(
-                format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: internal.test\r\n\r\n")
-                    .as_bytes(),
-            )
+            .write_all(&authorized(
+                &proxy,
+                &format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: internal.test\r\n"),
+            ))
             .await
             .unwrap();
         let response = read_until(&mut client, b"\r\n\r\n").await;
@@ -685,13 +715,13 @@ mod tests {
         ))
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(
-                b"GET http://allowed.test/a HTTP/1.1\r\nHost: allowed.test\r\n\r\n\
-                  GET http://blocked.test/b HTTP/1.1\r\nHost: blocked.test\r\n\r\n",
-            )
-            .await
-            .unwrap();
+        let mut pipelined = authorized(
+            &proxy,
+            "GET http://allowed.test/a HTTP/1.1\r\nHost: allowed.test\r\n",
+        );
+        pipelined
+            .extend_from_slice(b"GET http://blocked.test/b HTTP/1.1\r\nHost: blocked.test\r\n\r\n");
+        client.write_all(&pipelined).await.unwrap();
 
         let response = read_until(&mut client, b"ok").await;
         assert!(
@@ -753,8 +783,9 @@ mod tests {
             .write_all(
                 format!(
                     "POST http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-                     Content-Length: 3\r\nConnection: keep-alive\r\n\r\nabc\
-                     GET http://blocked.test/ HTTP/1.1\r\nHost: blocked.test\r\n\r\n"
+                     Content-Length: 3\r\nConnection: keep-alive\r\n{}\r\nabc\
+                     GET http://blocked.test/ HTTP/1.1\r\nHost: blocked.test\r\n\r\n",
+                    authorization(&proxy)
                 )
                 .as_bytes(),
             )
@@ -827,7 +858,8 @@ mod tests {
             .write_all(
                 format!(
                     "POST http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-                     Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"
+                     Transfer-Encoding: chunked\r\n{}\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n",
+                    authorization(&proxy)
                 )
                 .as_bytes(),
             )
@@ -855,10 +887,10 @@ mod tests {
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
         client
-            .write_all(
-                b"POST http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\
-                  Content-Length: 1048577\r\n\r\n",
-            )
+            .write_all(&authorized(
+                &proxy,
+                "POST http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\nContent-Length: 1048577\r\n",
+            ))
             .await
             .unwrap();
         // Fed from a task that stays open once it has written: the answer is written back on the
@@ -888,10 +920,10 @@ mod tests {
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
         client
-            .write_all(
-                b"GET http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\
-                  X-Split: left\rright\r\n\r\n",
-            )
+            .write_all(&authorized(
+                &proxy,
+                "GET http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\nX-Split: left\rright\r\n",
+            ))
             .await
             .unwrap();
 
@@ -937,10 +969,10 @@ mod tests {
         .unwrap();
         let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
         client
-            .write_all(
-                format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
-                    .as_bytes(),
-            )
+            .write_all(&authorized(
+                &proxy,
+                &format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"),
+            ))
             .await
             .unwrap();
         let response = read_until(&mut client, b"\r\n\r\n").await;
@@ -971,5 +1003,93 @@ mod tests {
             Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_request_without_the_token_is_refused() {
+        let proxy = Proxy::start(&policy(
+            NetMode::AllowList,
+            &["example.com"],
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
+        client
+            .write_all(b"CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n")
+            .await
+            .unwrap();
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 401"),
+            "a request without the boundary token must be refused before the policy runs: {}",
+            String::from_utf8_lossy(&response)
+        );
+
+        let mut wrong = UnixStream::connect(proxy.socket_host()).await.unwrap();
+        wrong
+            .write_all(
+                format!(
+                    "CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                    basic_credential("not-this-boundary")
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let response = read_until(&mut wrong, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 401"),
+            "a wrong token must be refused: {}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+
+    #[tokio::test]
+    async fn another_boundarys_token_does_not_open_this_one() {
+        let first = Proxy::start(&policy(
+            NetMode::AllowList,
+            &["example.com"],
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+        let second = Proxy::start(&policy(
+            NetMode::AllowList,
+            &["example.com"],
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+        let mut client = UnixStream::connect(second.socket_host()).await.unwrap();
+        let credential = basic_credential(&first.token);
+        client
+            .write_all(
+                format!(
+                    "CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\nProxy-Authorization: Basic {credential}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 401"),
+            "one boundary's token must not open another's socket: {}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_url_carries_the_boundary_token() {
+        let proxy = Proxy::start(&policy(NetMode::AllowList, &[], Vec::new(), None)).unwrap();
+        let endpoint = proxy.endpoint(
+            std::path::PathBuf::from("/usr/bin/socat"),
+            std::path::PathBuf::from("/bin/sh"),
+        );
+        assert_eq!(
+            endpoint.url,
+            format!("http://{}@127.0.0.1:{SANDBOX_PORT}", proxy.token)
+        );
     }
 }

@@ -28,6 +28,16 @@ pub(super) struct Boundary {
 /// One session, and the exit the watcher records when it ends.
 pub(super) struct Served {
     pub(super) boundary: String,
+    /// The identity that owned the boundary when the session was registered.
+    ///
+    /// Stamped here so authorization does not resolve the boundary id again later, when a close and
+    /// reopen can have given that id to another identity.
+    pub(super) owner: Identity,
+    /// The boundary manager that ran when the session was registered.
+    ///
+    /// A boundary id may be reused; the manager behind it is what tells a reopened boundary apart
+    /// from the one this session actually belongs to.
+    pub(super) manager: Arc<dyn SessionManager>,
     pub(super) session: Arc<dyn Session>,
     pub(super) pid: Option<u32>,
     pub(super) exit: Arc<StdMutex<Option<SessionExit>>>,

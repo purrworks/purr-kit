@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::profile::{Egress, Profile, default_base, probe, validate_net};
+use super::profile::{Egress, Profile, default_base, probe};
 use crate::error::ErrorKind;
 use crate::sandbox::{Confine, Files, NetMode, NetPolicy, SessionSpec};
 
@@ -187,7 +187,7 @@ fn a_default_network_that_names_an_allow_list_is_refused() {
         allow_hosts: vec!["example.com".to_owned()],
         ..NetPolicy::default()
     };
-    let error = validate_net(&net).unwrap_err();
+    let error = net.validate().unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
     assert_eq!(error.field.as_deref(), Some("net"));
 }

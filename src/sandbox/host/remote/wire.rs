@@ -1,5 +1,7 @@
 //! One request shape and one failure mapping, so no two calls answer a bad status differently.
 
+use std::time::Duration;
+
 use reqwest::{Client, RequestBuilder, Response, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -24,49 +26,60 @@ pub(super) struct Wire {
     client: Client,
     base: Url,
     credential: Credential,
+    /// The bound put on ordinary requests, or `None` when the client's own timeout is the caller's
+    /// choice. An output read ignores it because it long-polls like a local `Session::read`.
+    timeout: Option<Duration>,
 }
 
 impl Wire {
-    pub(super) fn new(client: Client, base: Url, credential: Credential) -> Self {
+    pub(super) fn new(
+        client: Client,
+        base: Url,
+        credential: Credential,
+        timeout: Option<Duration>,
+    ) -> Self {
         Self {
             client,
             base,
             credential,
+            timeout,
         }
     }
 
     pub(super) async fn capabilities(&self) -> Result<CapabilityReport> {
         let request = self.request(reqwest::Method::GET, "v1/capabilities")?;
-        self.decode(self.send(request).await?).await
+        self.decode(self.send(request, true).await?).await
     }
 
     pub(super) async fn open(&self, request: &BoundaryRequest) -> Result<String> {
         let builder = self.json(reqwest::Method::POST, "v1/boundaries", request)?;
-        let answer: BoundaryAnswer = self.decode(self.send(builder).await?).await?;
+        let answer: BoundaryAnswer = self.decode(self.send(builder, true).await?).await?;
         Ok(answer.id)
     }
 
     pub(super) async fn close_boundary(&self, id: &str) -> Result<()> {
         let path = format!("v1/boundaries/{id}");
         let request = self.request(reqwest::Method::DELETE, &path)?;
-        self.empty(self.send(request).await?).await
+        self.empty(self.send(request, true).await?).await
     }
 
     pub(super) async fn start(&self, request: &SessionRequest) -> Result<SessionAnswer> {
         let builder = self.json(reqwest::Method::POST, "v1/sessions", request)?;
-        self.decode(self.send(builder).await?).await
+        self.decode(self.send(builder, true).await?).await
     }
 
     pub(super) async fn state(&self, id: &str) -> Result<SessionState> {
         let path = format!("v1/sessions/{id}");
         let request = self.request(reqwest::Method::GET, &path)?;
-        self.decode(self.send(request).await?).await
+        self.decode(self.send(request, true).await?).await
     }
 
     pub(super) async fn output(&self, id: &str, after: u64, max: usize) -> Result<OutputPage> {
         let path = format!("v1/sessions/{id}/output?after={after}&max={max}");
         let request = self.request(reqwest::Method::GET, &path)?;
-        self.decode(self.send(request).await?).await
+        // An output read waits for output or the session's end on the server, just as a local
+        // `Session::read` does, so no request deadline is placed on it.
+        self.decode(self.send(request, false).await?).await
     }
 
     pub(super) async fn write(&self, id: &str, bytes: &[u8]) -> Result<()> {
@@ -74,25 +87,25 @@ impl Wire {
         let request = self
             .request(reqwest::Method::POST, &path)?
             .body(bytes.to_vec());
-        self.empty(self.send(request).await?).await
+        self.empty(self.send(request, true).await?).await
     }
 
     pub(super) async fn close_input(&self, id: &str) -> Result<()> {
         let path = format!("v1/sessions/{id}/input/close");
         let request = self.request(reqwest::Method::POST, &path)?;
-        self.empty(self.send(request).await?).await
+        self.empty(self.send(request, true).await?).await
     }
 
     pub(super) async fn terminate(&self, id: &str) -> Result<()> {
         let path = format!("v1/sessions/{id}/terminate");
         let request = self.request(reqwest::Method::POST, &path)?;
-        self.empty(self.send(request).await?).await
+        self.empty(self.send(request, true).await?).await
     }
 
     pub(super) async fn close_session(&self, id: &str) -> Result<()> {
         let path = format!("v1/sessions/{id}");
         let request = self.request(reqwest::Method::DELETE, &path)?;
-        self.empty(self.send(request).await?).await
+        self.empty(self.send(request, true).await?).await
     }
 
     /// One request carrying the protocol and the credential, so a route cannot forget either.
@@ -123,7 +136,11 @@ impl Wire {
         Ok(self.request(method, path)?.json(body))
     }
 
-    async fn send(&self, builder: RequestBuilder) -> Result<Response> {
+    async fn send(&self, builder: RequestBuilder, bounded: bool) -> Result<Response> {
+        let builder = match (bounded, self.timeout) {
+            (true, Some(timeout)) => builder.timeout(timeout),
+            _ => builder,
+        };
         builder.send().await.map_err(|error| {
             let kind = if error.is_timeout() {
                 ErrorKind::Timeout
@@ -256,5 +273,77 @@ fn kind_for_status(status: reqwest::StatusCode) -> ErrorKind {
         504 => ErrorKind::Timeout,
         500..=599 => ErrorKind::Internal,
         _ => ErrorKind::Unusable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test asserts, so a panic is how it reports the failure"
+    )]
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn client() -> Client {
+        super::super::install_provider();
+        Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_output_read_is_not_cut_off_by_the_request_timeout() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let body = r#"{"next_seq":1}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes()).await;
+        });
+        let base = Url::parse(&format!("http://{address}/")).unwrap();
+        let wire = Wire::new(
+            client(),
+            base,
+            Credential::None,
+            Some(Duration::from_millis(40)),
+        );
+        let page = wire.output("sess", 0, 1024).await.unwrap();
+        assert_eq!(page.next_seq, 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_request_is_cut_off_by_the_request_timeout() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            std::future::pending::<()>().await;
+        });
+        let base = Url::parse(&format!("http://{address}/")).unwrap();
+        let wire = Wire::new(
+            client(),
+            base,
+            Credential::None,
+            Some(Duration::from_millis(50)),
+        );
+        let error = wire.state("sess").await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        server.abort();
     }
 }

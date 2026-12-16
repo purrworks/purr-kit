@@ -56,11 +56,14 @@ impl Files {
                 "files: read is narrowed but write is unrestricted; declare write or read_only",
             ));
         }
-        for root in &write {
-            if !read.iter().any(|parent| covers(parent, root)) {
-                return Err(Error::invalid(format!(
-                    "files: {root:?} is writable but not readable; write must be a subset of read"
-                )));
+        // An empty read list means all, so every write root is covered by it.
+        if !read.is_empty() {
+            for root in &write {
+                if !read.iter().any(|parent| covers(parent, root)) {
+                    return Err(Error::invalid(format!(
+                        "files: {root:?} is writable but not readable; write must be a subset of read"
+                    )));
+                }
             }
         }
         Ok(Self {

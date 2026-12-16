@@ -99,8 +99,9 @@ impl std::fmt::Display for ToolName {
 /// whitespace compare unequal, because they are not the same bytes.
 ///
 /// A tool decodes this into its own type; the crate never guesses which.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolArguments(Box<serde_json::value::RawValue>);
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "Box<serde_json::value::RawValue>")]
+pub struct ToolArguments(Option<Box<serde_json::value::RawValue>>);
 
 impl PartialEq for ToolArguments {
     fn eq(&self, other: &Self) -> bool {
@@ -114,6 +115,36 @@ impl Default for ToolArguments {
     }
 }
 
+impl Serialize for ToolArguments {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match &self.0 {
+            Some(raw) => raw.serialize(serializer),
+            // `None` is the empty object; serialise it without a fallible raw construction.
+            None => {
+                use serde::ser::SerializeMap;
+                serializer.serialize_map(Some(0))?.end()
+            }
+        }
+    }
+}
+
+impl TryFrom<Box<serde_json::value::RawValue>> for ToolArguments {
+    type Error = Error;
+
+    fn try_from(raw: Box<serde_json::value::RawValue>) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|error| {
+            Error::invalid(format!("tool arguments are not valid JSON: {error}")).at("arguments")
+        })?;
+        if !value.is_object() {
+            return Err(Error::invalid("tool arguments must be a JSON object").at("arguments"));
+        }
+        Ok(Self(Some(raw)))
+    }
+}
+
 impl ToolArguments {
     /// Wrap an argument object, checking that it is a JSON object.
     ///
@@ -121,25 +152,23 @@ impl ToolArguments {
     ///
     /// The text is not valid JSON, or it is valid JSON that is not an object.
     pub fn new(json: &str) -> Result<Self> {
-        let value: serde_json::Value = serde_json::from_str(json).map_err(|error| {
-            Error::invalid(format!("tool arguments are not valid JSON: {error}")).at("arguments")
-        })?;
-        if !value.is_object() {
-            return Err(Error::invalid("tool arguments must be a JSON object").at("arguments"));
-        }
-        Ok(Self::keep(json.to_owned()))
+        let raw = Self::keep(json.to_owned())?;
+        Self::try_from(raw)
     }
 
     /// An empty object.
     #[must_use]
     pub fn empty() -> Self {
-        Self::keep("{}".to_owned())
+        Self(None)
     }
 
     /// The object as it was written.
     #[must_use]
     pub fn raw(&self) -> &str {
-        self.0.get()
+        match &self.0 {
+            Some(raw) => raw.get(),
+            None => "{}",
+        }
     }
 
     /// Decode into a caller's type.
@@ -152,16 +181,11 @@ impl ToolArguments {
             .map_err(|error| Error::invalid(format!("tool arguments do not decode: {error}")))
     }
 
-    /// Keep text that has already been parsed.
-    ///
-    /// `RawValue` accepts anything JSON, and every caller here has just parsed the same text, so the
-    /// conversion cannot fail. A silent fallback would turn an impossible branch into an empty object
-    /// that looks real, which is why this panics instead of inventing a value.
-    fn keep(json: String) -> Self {
-        match serde_json::value::RawValue::from_string(json) {
-            Ok(raw) => Self(raw),
-            Err(_) => unreachable!("the text was parsed as JSON a moment ago"),
-        }
+    /// Parse text into the raw form, propagating the parser's refusal.
+    fn keep(json: String) -> Result<Box<serde_json::value::RawValue>> {
+        serde_json::value::RawValue::from_string(json).map_err(|error| {
+            Error::invalid(format!("tool arguments are not valid JSON: {error}")).at("arguments")
+        })
     }
 }
 

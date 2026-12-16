@@ -372,7 +372,11 @@ mod tests {
             Part::Reasoning { .. }
         ));
         assert!(matches!(answer.message.content.0[1], Part::Text { .. }));
-        assert_eq!(answer.message.content.as_text(), "thinkinghello");
+        assert_eq!(
+            answer.message.content.as_text(),
+            "hello",
+            "reasoning is not prose"
+        );
     }
 
     #[test]

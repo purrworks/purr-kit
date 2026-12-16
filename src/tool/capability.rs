@@ -303,17 +303,29 @@ impl Allow {
     pub fn permits(&self, name: &str) -> bool {
         self.0.contains(&name)
     }
+
+    /// The names both lists permit.
+    fn intersect(&self, other: &Self) -> Self {
+        Self(
+            self.0
+                .iter()
+                .copied()
+                .filter(|name| other.permits(name))
+                .collect(),
+        )
+    }
 }
 
 /// A borrowed, narrowed read view over a [`CapSet`].
 ///
 /// `get::<T>()` rather than one accessor per capability: the type asked for decides which slot is
 /// read, so this one shape serves the three capabilities purr-kit ships and the ones it has never heard
-/// of.
-#[derive(Clone, Copy)]
+/// of. It is `Clone` rather than `Copy` because narrowing intersects the permitted names into an
+/// owned set, so a narrowed view cannot be widened by narrowing it again.
+#[derive(Clone)]
 pub struct CapView<'a> {
     slots: &'a BTreeMap<&'static str, Arc<dyn Erased>>,
-    allow: Option<&'a Allow>,
+    allow: Option<Allow>,
 }
 
 static NO_SLOTS: BTreeMap<&'static str, Arc<dyn Erased>> = BTreeMap::new();
@@ -329,7 +341,7 @@ impl<'a> CapView<'a> {
     }
 
     fn permits(&self, name: &str) -> bool {
-        match self.allow {
+        match &self.allow {
             None => true,
             Some(allow) => allow.permits(name),
         }
@@ -404,9 +416,17 @@ impl<'a> CapView<'a> {
         }
     }
 
-    /// A view narrowed to exactly these names.
+    /// A view narrowed to the names both this view and `allow` permit.
+    ///
+    /// Narrowing only ever intersects: a view already narrowed cannot be widened by narrowing it
+    /// again, so a tool that re-narrows the binding it was handed cannot reach a name it did not
+    /// declare.
     #[must_use]
-    pub fn narrowed(&self, allow: &'a Allow) -> Self {
+    pub fn narrowed(&self, allow: &Allow) -> Self {
+        let allow = match &self.allow {
+            None => allow.clone(),
+            Some(existing) => existing.intersect(allow),
+        };
         Self {
             slots: self.slots,
             allow: Some(allow),
@@ -416,7 +436,7 @@ impl<'a> CapView<'a> {
     /// How many capabilities are reachable.
     #[must_use]
     pub fn len(&self) -> usize {
-        match self.allow {
+        match &self.allow {
             None => self.slots.len(),
             Some(allow) => self
                 .slots
