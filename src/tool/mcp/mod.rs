@@ -6,8 +6,8 @@
 //! tools, and calling one is a `tools/call` on the connection that listed it.
 //!
 //! A source is a tool's *provenance*, not its transport, and this is the one implementation the crate
-//! ships, behind the `mcp` feature. Both transports are that one feature, because a feature here is a
-//! capability and not a wire: [`Mcp::child`] starts a server, [`Mcp::stream`] drives one over a pair
+//! ships, behind the `mcp` feature. All three transports are that one feature, because a feature here
+//! is a capability and not a wire: [`Mcp::child`] starts a server, [`Mcp::stream`] drives one over a pair
 //! of streams this crate did not open, and [`Mcp::http`] reaches one at a Streamable HTTP endpoint.
 //!
 //! # Construction connects to nothing
@@ -139,8 +139,8 @@ impl Mcp {
         {
             return Ok(connection.peer());
         }
-        // Dropped before the reconnect, which kills the process behind a lost child rather than
-        // leaving it running beside its replacement.
+        // Taken out before the reconnect and dropped there, which kills the process behind a lost
+        // child rather than leaving it running beside its replacement while the handshake waits.
         let lost = state.connection.take();
         // The invisible half: a connection that is replaced and works leaves nothing in any return
         // value, so an operator watching a source flap between "fine" and "fine" would never see it.
@@ -152,6 +152,7 @@ impl Mcp {
                 "mcp.reconnecting"
             );
         }
+        drop(lost);
         let marked = Marked::now();
         let connection = state.target.connect(&self.name).await?;
         let peer = connection.peer();
@@ -190,8 +191,8 @@ impl Source for Mcp {
 }
 
 impl std::fmt::Debug for Mcp {
-    /// The name and where the server is, never the connection: a `Debug` line is what a log keeps,
-    /// and a peer's channel is not something a reader can act on.
+    /// The source's name, never the connection or the target's address: a `Debug` line is what a log
+    /// keeps, and neither a peer's channel nor a URL that may carry a token is something to print.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Mcp")

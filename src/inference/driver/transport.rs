@@ -185,14 +185,15 @@ pub(crate) fn insert(headers: &mut HeaderMap, name: &str, value: &str) -> Result
 ///
 /// Two forms are legal on the wire and both appear in practice: a number of seconds, and an HTTP
 /// date. The clock is a parameter rather than a read so that the function is a fact about the header
-/// and not about when the test ran.
+/// and not about when the test ran. A value whose delay cannot be held in `u64` milliseconds reports
+/// no delay rather than a saturated one.
 pub(crate) fn retry_after_millis(value: &str, now_epoch_millis: u64) -> Option<u64> {
     let value = value.trim();
     if value.is_empty() {
         return None;
     }
     if let Ok(seconds) = value.parse::<u64>() {
-        return Some(seconds.saturating_mul(1_000));
+        return seconds.checked_mul(1_000);
     }
     let at = http_date_epoch_millis(value)?;
     Some(at.saturating_sub(now_epoch_millis))
@@ -231,6 +232,11 @@ fn http_date_epoch_millis(value: &str) -> Option<u64> {
         _ => return None,
     };
     let year = parts.next()?.parse::<i64>().ok()?;
+    // The IMF-fixdate year is four digits, and a date before the epoch or beyond the calendar's
+    // reasonable range has no delay this crate can carry.
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
     let mut clock = parts.next()?.split(':');
     let hour = clock.next()?.parse::<i64>().ok()?;
     let minute = clock.next()?.parse::<i64>().ok()?;
@@ -245,8 +251,10 @@ fn http_date_epoch_millis(value: &str) -> Option<u64> {
         return None;
     }
     let days = days_from_civil(year, month, day);
-    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
-    u64::try_from(seconds).ok().map(|seconds| seconds * 1_000)
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    u64::try_from(seconds).ok()?.checked_mul(1_000)
 }
 
 /// Days since 1970-01-01 for a civil date, by way of a 400-year era.
@@ -487,6 +495,26 @@ mod tests {
         assert_eq!(
             retry_after_millis("Sun, 06 Nov 1994 08:49:37 GMT", now + 60_000),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn a_retry_after_that_cannot_fit_reports_no_delay() {
+        // A huge number of seconds or an extreme year must not wrap the multiplication or saturate
+        // into a delay nobody meant. `None` is the absence of a delay, not "retry immediately".
+        assert_eq!(retry_after_millis("18446744073709551615", 0), None);
+        for date in [
+            "Sun, 06 Nov 99999 08:49:37 GMT",
+            "Sun, 06 Nov 10000 08:49:37 GMT",
+            "Sun, 06 Nov 1969 08:49:37 GMT",
+            "Sun, 06 Nov 99999999999999999999 08:49:37 GMT",
+        ] {
+            assert_eq!(retry_after_millis(date, 0), None, "{date:?}");
+        }
+        // The top of the bounded range still fits milliseconds in u64.
+        assert!(
+            retry_after_millis("Fri, 31 Dec 9999 23:59:59 GMT", 0).is_some(),
+            "a four-digit year inside the range is a legal date"
         );
     }
 

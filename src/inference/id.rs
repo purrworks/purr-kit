@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 /// unable to describe the models it exists to describe. A slash here is part of the name; the vendor
 /// is a separate field, and [`ModelRef`] is where the two are joined.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String")]
 pub struct ModelId(String);
 
 impl ModelId {
@@ -44,13 +44,21 @@ impl ModelId {
     }
 }
 
+impl TryFrom<String> for ModelId {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
 /// A model as a request names it: `vendor/name`.
 ///
 /// One string because a request must be answerable by exactly one provider: a
 /// bare name would need a registry lookup whose answer could differ between two
 /// deployments that both serve `gpt-5`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String")]
 pub struct ModelRef(String);
 
 impl ModelRef {
@@ -81,6 +89,14 @@ impl ModelRef {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for ModelRef {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
     }
 }
 
@@ -131,5 +147,27 @@ mod tests {
         let reference = ModelRef::new(format!("together/{}", id.as_str())).unwrap();
         assert_eq!(reference.vendor(), "together");
         assert_eq!(reference.name(), id.as_str());
+    }
+
+    #[test]
+    fn deserializing_a_model_name_runs_the_same_validation_as_the_constructor() {
+        let id: ModelId = serde_json::from_str(r#""gpt-5""#).unwrap();
+        assert_eq!(id.as_str(), "gpt-5");
+        assert_eq!(serde_json::to_string(&id).unwrap(), r#""gpt-5""#);
+        assert!(serde_json::from_str::<ModelId>("\"\"").is_err());
+
+        let reference: ModelRef = serde_json::from_str(r#""openai/gpt-5""#).unwrap();
+        assert_eq!(reference.vendor(), "openai");
+        assert_eq!(reference.name(), "gpt-5");
+        assert_eq!(
+            serde_json::to_string(&reference).unwrap(),
+            r#""openai/gpt-5""#
+        );
+        for refused in [r#""gpt-5""#, r#""/gpt-5""#, r#""openai/""#] {
+            assert!(
+                serde_json::from_str::<ModelRef>(refused).is_err(),
+                "{refused} decoded"
+            );
+        }
     }
 }

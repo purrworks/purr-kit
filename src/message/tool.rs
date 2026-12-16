@@ -32,7 +32,8 @@ impl ToolDefinition {
             return Err(Error::invalid(format!(
                 "tool {:?} input schema must be a JSON object",
                 self.name
-            )));
+            ))
+            .at("input_schema"));
         }
         Ok(())
     }
@@ -46,23 +47,23 @@ pub struct ToolName(String);
 impl ToolName {
     /// Validate and wrap a tool name.
     ///
-    /// Only names that cannot cross a provider boundary safely are refused here. A provider with a
-    /// narrower alphabet validates that in its own driver.
+    /// The alphabet is the one every provider this crate speaks accepts: ASCII letters, digits,
+    /// `_` and `-`, at most 128 bytes. A name outside it cannot cross a vendor boundary, so it is
+    /// refused here rather than left for a provider to reject after a call is spent.
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         if value.is_empty() {
-            return Err(Error::invalid("a tool name must not be empty"));
+            return Err(Error::invalid("a tool name must not be empty").at("name"));
         }
         if value.len() > 128 {
-            return Err(Error::invalid("a tool name must be at most 128 bytes"));
+            return Err(Error::invalid("a tool name must be at most 128 bytes").at("name"));
         }
-        if value
-            .chars()
-            .any(|character| character.is_whitespace() || character.is_control())
-        {
-            return Err(Error::invalid(
-                "a tool name must not contain whitespace or control characters",
-            ));
+        if !value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '-'
+        }) {
+            return Err(
+                Error::invalid("a tool name is letters, digits, `_` and `-` only").at("name"),
+            );
         }
         Ok(Self(value))
     }
@@ -177,8 +178,9 @@ impl ToolArguments {
     ///
     /// The bytes do not decode into that type. The error names the field, not the tool.
     pub fn decode<T: for<'de> Deserialize<'de>>(&self) -> Result<T> {
-        serde_json::from_str(self.raw())
-            .map_err(|error| Error::invalid(format!("tool arguments do not decode: {error}")))
+        serde_json::from_str(self.raw()).map_err(|error| {
+            Error::invalid(format!("tool arguments do not decode: {error}")).at("arguments")
+        })
     }
 
     /// Parse text into the raw form, propagating the parser's refusal.

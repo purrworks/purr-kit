@@ -26,7 +26,7 @@ impl ExecPolicy {
         let shortens = match (self.timeout_millis, next.timeout_millis) {
             (None, _) => true,
             (Some(_), None) => false,
-            (Some(ceiling), Some(asked)) => asked <= ceiling,
+            (Some(ceiling), Some(asked)) => tighter(Some(ceiling), Some(asked)) == Some(asked),
         };
         let same_shell = next.shell.is_none() || next.shell == self.shell;
         shortens && same_shell
@@ -37,12 +37,11 @@ impl ExecPolicy {
 ///
 /// A manager's helper rather than a caller's: the manager is the only party that holds both the
 /// boundary's ceiling and the call's request, and resolving it anywhere a caller can reach would let
-/// a call raise its own limit.
+/// a call raise its own limit. Private for that reason.
 ///
 /// `None` on the call means "whatever the ceiling allows", which is not the same as "no limit": the
 /// distinction is the one the whole budget model rests on.
-#[must_use]
-pub fn tighter(ceiling: Option<u64>, asked: Option<u64>) -> Option<u64> {
+fn tighter(ceiling: Option<u64>, asked: Option<u64>) -> Option<u64> {
     match (ceiling, asked) {
         (Some(ceiling), Some(asked)) => Some(ceiling.min(asked)),
         (Some(ceiling), None) => Some(ceiling),
@@ -67,9 +66,10 @@ pub struct Resources {
     pub disk_bytes: Option<u64>,
     /// Cap on the output one session keeps, both streams together.
     ///
-    /// `None` leaves the host's own default in place, and `Some(0)` asks for no output to be kept at
-    /// all — a zero here is a measurement rather than the absence of one, unlike the ceilings above,
-    /// because the type already says which is which.
+    /// `None` leaves the host's own default in place, and `Some(0)` asks for no history: every older
+    /// chunk is dropped, though the newest chunk is still kept because a page has to carry the output
+    /// that arrived. A zero here is a measurement rather than the absence of one, unlike the ceilings
+    /// above, because the type already says which is which.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<u64>,
 }

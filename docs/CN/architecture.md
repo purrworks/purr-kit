@@ -58,12 +58,14 @@ tracing = ["dep:tracing"]
 实现在它服务的能力**内部**，每个能力一个子目录——因为读者就是去那里找，也因为一个驱动和一个
 沙箱宿主彼此无话可说：
 
-| 目录                | 绑定什么                 | 例子                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `inference/driver/` | 供应商，经过网络         | 某个模型供应商的 HTTP 客户端                                                                                                                                                                                                                                                                                                                                                                                 |
-| `sandbox/host/`     | 平台，经过操作系统       | `supervisor`：每个宿主共享的那一半（`managed`：寿命与边界的出站传输相同的管理器）；`proxy`：宿主侧出站代理的策略、解析与中继；`local`：不做任何限制的宿主；`bwrap`：由 bubblewrap 画挂载与网络命名空间的宿主（`proxy`：代理的 Unix 传输，`socat` 桥接的那个 socket）；`seatbelt`：由 macOS Seatbelt 画策略的宿主（`loopback`：代理的环回传输，只有边界自己抽的令牌才打得开）；`remote`：连接另一头的一个边界 |
-| `skill/index/`      | 指令存放的地方           | 一个装着 `SKILL.md` 的目录                                                                                                                                                                                                                                                                                                                                                                                   |
-| `tool/mcp/`         | 一套协议，经过管道或网络 | `Mcp`：一个服务器的工具，作为 `Source`                                                                                                                                                                                                                                                                                                                                                                       |
+| 目录                | 绑定什么                      | 例子                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `inference/driver/` | 供应商，经过网络              | 某个模型供应商的 HTTP 客户端                                                                                                                                                                                                                                                                                                                                                                                 |
+| `sandbox/host/`     | 平台，经过操作系统            | `supervisor`：每个宿主共享的那一半（`managed`：寿命与边界的出站传输相同的管理器）；`proxy`：宿主侧出站代理的策略、解析与中继；`local`：不做任何限制的宿主；`bwrap`：由 bubblewrap 画挂载与网络命名空间的宿主（`proxy`：代理的 Unix 传输，`socat` 桥接的那个 socket）；`seatbelt`：由 macOS Seatbelt 画策略的宿主（`loopback`：代理的环回传输，只有边界自己抽的令牌才打得开）；`remote`：连接另一头的一个边界 |
+| `sandbox/proto/`    | 沙箱线协议的词汇              | 端点与客户端共同序列化的形状，不含任何传输                                                                                                                                                                                                                                                                                                                                                                   |
+| `sandbox/serve/`    | 一条被接受的连接，走 HTTP/1.1 | `Endpoint`：一个 `Sandbox` 回答的路由，每条连接作为一种 `Identity` 作答                                                                                                                                                                                                                                                                                                                                      |
+| `skill/index/`      | 指令存放的地方                | 一个装着 `SKILL.md` 的目录                                                                                                                                                                                                                                                                                                                                                                                   |
+| `tool/mcp/`         | 一套协议，经过管道或网络      | `Mcp`：一个服务器的工具，作为 `Source`                                                                                                                                                                                                                                                                                                                                                                       |
 
 `supervisor` 是宿主中与限制无关的那一半：它启动进程、按游标保留输出、回收退出并管理生命周期；
 一个宿主只提供自己能强制执行什么，以及它的限制怎样包在 argv 前面，此外什么都没有——`local`
@@ -77,12 +79,13 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
 
 两条规则防止 feature 集合漂移：
 
-- **只有绑定了 crate 之外某个东西的目录，才可以指名"藏在 feature 后面的 crate"。** 上面那四个
-  都是——一个供应商、一个平台、一个存放指令的地方、一套协议——沙箱协议的两半也是：
-  `sandbox/proto/` 编码一页的字节，`sandbox/serve/` 回答 HTTP/1.1。核心模块伸手去够 `reqwest` 是
-  缺陷，不是临时捷径。目录名说明了那里的代码**为什么**被允许这么做：它在绑定 crate 之外的东西。
-  `serde`、`serde_json`、`async-trait` 不是这条规则的例外——它们是核心永远带着的三个 crate，
-  规则管的是其余那些。
+- **只有绑定了 crate 之外某个东西的目录，才可以指名"藏在 feature 后面的 crate"。** 上面这些
+  都是——一个供应商、一个平台、沙箱线的两半（`sandbox/proto/` 编码一页的字节，`sandbox/serve/`
+  回答 HTTP/1.1）、一个存放指令的地方、一套协议。核心模块伸手去够 `reqwest` 是缺陷，不是临时捷径。
+  目录名说明了那里的代码**为什么**被允许这么做：它在绑定 crate 之外的东西。`serde`、`serde_json`、
+  `async-trait` 不是这条规则的例外——它们是核心永远带着的三个 crate，规则管的是其余那些。这些目录
+  之外唯一指名 feature 门后 crate 的文件是 `src/tracing.rs`：它包住 `tracing` crate，让每条 `event!`
+  与 `span!` 在 feature 关闭时展开为空，所以这层宏放在 `lib.rs` 旁边，而不是某个能力内部。
 - **测试跑九遍**：不开任何 feature 一遍，全开一遍，然后 `sandbox-local`、`sandbox-bwrap`、
   `sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp` 和 `tracing` 各单独一遍。只跑全集
   的检查无法回答核心是否还能独立成立；第一遍才是回答上面那句声明的那一遍，后七遍回答的是另一个
@@ -93,7 +96,7 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
 
 ```text
 error        一种错误形状，带一个指向请求具体位置的坐标
-message      Message · Content · Part · ToolCall · ToolResult · Arguments
+message      Message · Content · Part · ToolCall · ToolResult · ToolArguments
              ToolName · ToolDefinition
 inference    ModelRef · Capabilities · Limits · Output
              ModelRequest · GenerateResponse · StreamEvent
@@ -271,20 +274,24 @@ error ← message ← inference ← tool
 | `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                                          | `hyper`              | 出站代理的 HTTP/1.1 那一半，也是回答远端宿主的那个沙箱端点的 HTTP/1.1 那一半。手写一个解析器就是每个边角情形一个 bug，而守住边界的那几个判断——令牌先于规则、规则先于白名单、白名单先于拨号——本来就是这份代码自己的，与解析器无关。只开 `http1` 加上它需要的 `client` 与 `server`：沙箱的流量不说 HTTP/2，默认那组还带着这个 crate 的宿主不会跑的机器。藏在 `dep:` 后面，所以不启用代理的构建不背一套 HTTP 栈。                                                                                                                                                                      |
 | `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                                          | `hyper-util`         | `TokioIo`，hyper 的 IO trait 与 tokio 之间的适配器，正是它让同一份代理代码既能对 `bwrap` 桥接转发来的 `UnixStream` 说话，也能对 `seatbelt` 的环回端口或上游代理的 `TcpStream` 说话。只要了 `tokio` 这一块；hyper-util 另外带的客户端与服务端辅助是这个 crate 不用的。                                                                                                                                                                                                                                                                                                               |
 | `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                                          | `http-body-util`     | body 的适配器：`Limited` 在拨号之前就把请求体限制住，`Full` 是这个代理自己写的那页回答。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `openai`、`anthropic`、`dashscope`、`minimax`、`sandbox-local`、`sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp` | `tokio`              | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对远端客户端来说，`time` 是 `wait` 轮询时用的退避。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速，`net` 给让 `AllowList` 与 `Proxy` 真正成立的出站代理：`bwrap` 走 Unix socket，`seatbelt` 走环回端口。对 MCP 来源来说：`process` 启动服务器，`sync` 是它连接状态后面那把锁。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务九个 feature 的代价。 |
+| `openai`、`anthropic`、`dashscope`、`minimax`、`sandbox-local`、`sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp` | `tokio`              | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对远端客户端来说，`time` 是 `wait` 轮询时用的退避。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速，`net` 给让 `AllowList` 与 `Proxy` 真正成立的出站代理：`bwrap` 走 Unix socket，`seatbelt` 走环回端口。对 MCP 来源来说：`process` 启动服务器，`sync` 是它连接状态后面那把锁。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务十个 feature 的代价。 |
 | `tracing`                                                                                                                                     | `tracing`            | 这个 crate 对自身工作发出的事件。默认特性关闭、只开 `std`：属性宏和 `log` 桥接是库不需要的东西，订阅者是应用的。`dep:` 让它不进入没有要求它的构建，核心因此仍是三个 crate。                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 `tests/core_dependencies.rs` 同时守住这两半：必需依赖就是上面那三个，而每个可选依赖都必须被某个
 feature 以 `dep:` 指名，这样就没有哪个能躺在 manifest 里无人可达。
 
-`tokio` 只是开发依赖，用于 `#[tokio::test]`。另外两个也只是开发依赖，只为同一个测试存在：
-`tests/remote_tls.rs` 需要一个它能观察到、而不是只能构建出来的握手，所以它在自己的监听器上终止
-TLS，并签出那个监听器出示的证书。
+`tokio` 也是开发依赖，用于 `#[tokio::test]`；`async-trait` 重复一份，供集成测试实现这个 crate 的异步
+trait。另外四个也只是开发依赖：`tests/remote_tls.rs` 需要一个它能观察到、而不是只能构建出来的握手，
+所以它在自己的监听器上终止 TLS，并签出那个监听器出示的证书；`rmcp` 与 `axum` 为 MCP 测试提供环回端点。
 
 | crate（dev）   | 为什么                                                                                                                                                                  |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `async-trait`  | 集成测试是独立的 crate，只看得到 `[dev-dependencies]`；手写 `Pin<Box<dyn Future>>` 测的是脱糖而不是 seam。                                                              |
+| `tokio`        | `#[tokio::test]`、异步测试的运行时，以及示例里那条接受多线程运行时连接并响应 `SIGTERM` 的监听器。                                                                       |
 | `tokio-rustls` | `tests/remote_tls.rs` 的服务端那一半。默认 features 关掉，因为那组会链接 aws-lc-rs，而测试只需要 `rustls` 已经指名的那个 provider。                                     |
 | `rcgen`        | 那个测试出示并信任的证书。提交进仓库的 fixture 就是仓库里的一把私钥和一个将来会到的过期时间；每次运行签一张，两者都不必存在。这两个 crate 都不是这个 crate 的生产依赖。 |
+| `rmcp`         | MCP 测试的服务端那一半：同一个 crate 的 `server` 构建，跑在一对流和环回 socket 上；发布的代码不带它。                                                                   |
+| `axum`         | 那些测试里环回端点的服务端。`rmcp` 自己的测试也用它，而一个比测试本身大一个数量级的测试依赖，本身就是一种事故。                                                         |
 
 其余的依赖都随实现而来，由一个 feature 指名，只有开启那个 feature 时才编译：这个 crate 里没有
 一个实现是只要核心构建就会背上的。

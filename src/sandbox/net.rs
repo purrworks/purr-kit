@@ -1,4 +1,3 @@
-use super::files::subset_or_all;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +88,11 @@ pub struct NetPolicy {
     #[serde(default)]
     pub mode: NetMode,
     /// Hostname suffixes and exact IPs, optionally `:port`.
+    ///
+    /// A hostname is matched as written and resolved only when the allowed destination is dialled:
+    /// there is no IP pinning, so a name the policy permits may resolve to whatever address DNS
+    /// returns at that moment, while a rule naming an exact IP matches only a literal IP authority.
+    /// An empty list means nothing in [`NetMode::AllowList`] and everything in [`NetMode::Proxy`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_hosts: Vec<String>,
     /// Ordered rules, first match wins.
@@ -153,18 +157,111 @@ impl NetPolicy {
     }
 
     /// Whether `next` grants no more egress than `self` does.
+    ///
+    /// An allow-list is read with its mode, because an empty list is not "everything" in every
+    /// posture: `AllowList` with no hosts permits nothing, while `Proxy` with no hosts permits
+    /// everything through its upstream. Rules are first-match-wins, so a changed rule list cannot be
+    /// proved narrower here and is refused instead; the same is true of changing which upstream a
+    /// proxy posture names.
     #[must_use]
     pub fn narrows_to(&self, next: &Self) -> bool {
         // A stricter posture is a higher rank; `Default` is the widest of all.
-        next.mode.rank() >= self.mode.rank()
-            && subset_or_all(&self.allow_hosts, &next.allow_hosts)
-            && subset_or_all(&self.unix_sockets, &next.unix_sockets)
-            && match (&self.mitm, &next.mitm) {
-                // Turning interception on narrows; turning it off widens.
-                (None, _) => true,
-                (Some(_), None) => false,
-                (Some(before), Some(after)) => !before.enabled || after.enabled,
+        let mode_ok = next.mode.rank() >= self.mode.rank();
+        let rules_ok = self.rules == next.rules
+            || (next.mode == NetMode::DenyAll
+                && next.rules.is_empty()
+                && next.allow_hosts.is_empty()
+                && next.proxy.is_none());
+        let proxy_ok = !(self.mode == NetMode::Proxy
+            && next.mode == NetMode::Proxy
+            && self.proxy != next.proxy);
+        let hosts_ok = fallback_narrows(
+            fallback_set(self.mode, &self.allow_hosts),
+            fallback_set(next.mode, &next.allow_hosts),
+        );
+        let sockets_ok = next
+            .unix_sockets
+            .iter()
+            .all(|socket| self.unix_sockets.contains(socket));
+        let mitm_ok = mitm_narrows(self.mitm.as_ref(), next.mitm.as_ref());
+        mode_ok && rules_ok && proxy_ok && hosts_ok && sockets_ok && mitm_ok
+    }
+}
+
+/// What an allow-list permits when no rule matches.
+///
+/// `Default` and a `Proxy` with no hosts permit everything; `AllowList` and `DenyAll` permit nothing
+/// when their list is empty; otherwise only the listed hosts are permitted.
+enum Fallback<'a> {
+    All,
+    None,
+    Listed(&'a [String]),
+}
+
+fn fallback_set<'a>(mode: NetMode, hosts: &'a [String]) -> Fallback<'a> {
+    match mode {
+        NetMode::Default => Fallback::All,
+        NetMode::Proxy if hosts.is_empty() => Fallback::All,
+        NetMode::DenyAll => Fallback::None,
+        NetMode::Proxy | NetMode::AllowList if hosts.is_empty() => Fallback::None,
+        NetMode::Proxy | NetMode::AllowList => Fallback::Listed(hosts),
+    }
+}
+
+fn fallback_narrows(before: Fallback<'_>, after: Fallback<'_>) -> bool {
+    match (before, after) {
+        (_, Fallback::None) => true,
+        (Fallback::All, _) => true,
+        (Fallback::None, _) => false,
+        (Fallback::Listed(_), Fallback::All) => false,
+        (Fallback::Listed(allowed), Fallback::Listed(asked)) => {
+            asked.iter().all(|host| allowed.contains(host))
+        }
+    }
+}
+
+fn hosts_narrower(before: &[String], after: &[String]) -> bool {
+    // An empty intercept list means every destination; a named one is a subset.
+    if before.is_empty() {
+        return true;
+    }
+    if after.is_empty() {
+        return false;
+    }
+    after.iter().all(|host| before.contains(host))
+}
+
+fn mitm_narrows(before: Option<&Mitm>, after: Option<&Mitm>) -> bool {
+    match (before, after) {
+        // Turning interception on narrows; turning it off widens.
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(before), Some(after)) => {
+            if before.enabled && !after.enabled {
+                return false;
             }
+            if !before.enabled || !after.enabled {
+                return true;
+            }
+            if before.inspect_bodies && !after.inspect_bodies {
+                return false;
+            }
+            if !hosts_narrower(&before.hosts, &after.hosts) {
+                return false;
+            }
+            if !after
+                .exclude_hosts
+                .iter()
+                .all(|host| before.exclude_hosts.contains(host))
+            {
+                return false;
+            }
+            match (before.max_body_bytes, after.max_body_bytes) {
+                (Some(limit), Some(next)) => next >= limit,
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+        }
     }
 }
 

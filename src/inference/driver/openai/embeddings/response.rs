@@ -76,8 +76,16 @@ pub(crate) fn parse(
     }
 
     let model = match body["model"].as_str() {
-        Some(answered) => crate::inference::driver::model::answering_model(vendor, answered)?,
-        None => requested.clone(),
+        Some(answered) if !answered.is_empty() => {
+            crate::inference::driver::model::answering_model(vendor, answered).map_err(|_| {
+                Error::new(
+                    ErrorKind::Unusable,
+                    "the answering model name is not one this crate can carry",
+                )
+                .at("model")
+            })?
+        }
+        Some(_) | None => requested.clone(),
     };
     Ok(EmbedResponse {
         model,

@@ -35,4 +35,11 @@ pub struct SessionState {
     /// How it ended, once it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<SessionExit>,
+    /// Why the exit could not be collected, when the host's wait failed.
+    ///
+    /// A failed wait is a terminal state rather than "still running": the session is not
+    /// running a wait that can ever answer, and a client polling for an exit would otherwise
+    /// poll forever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<super::Failure>,
 }

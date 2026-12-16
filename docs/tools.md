@@ -49,8 +49,9 @@ dropping the set, and there is nothing to leak in between.
 A tool whose declared capability the caller cannot serve is refused before it runs,
 rather than being handed an empty binding and answering as though the capability were
 merely empty. `CapSet::unsatisfied` is the same fact at assembly — it is what
-`Registry::unsatisfied` counts — and it keeps the three cases apart in one list: nothing
-was provided under the name, another type carries it, or this call did not declare it.
+`Registry::unsatisfied` counts — and it keeps the two facts apart in one list: nothing was
+provided under the name, or another type carries it. A narrowed `CapView` reports a name it was
+not permitted as unreachable, the same as an absence, because it can hand nothing out under it.
 
 One value per name is what makes the name a key, so `CapSet::provide` with another type
 under a name stays an insert — the later value wins — and that is not the silence it
@@ -134,9 +135,9 @@ parses its arguments with, so a definition that disagreed with it would make the
 implementation disagree at a place far from the cause; a name is the model's call target, the
 registry's key and part of what a cached prompt prefix holds, so an override there would rename a tool
 without renaming it. Two consequences follow, and both are the feature rather than a side effect: the
-next refresh reports the tool as `changed`, because `Refresh` compares definitions by value — which is
-also what invalidates that cached prefix — and a `Lexical` search reranks it, because a description is
-half of what the index reads. Fitting a prompt budget and tuning retrieval are one operation seen from
+next refresh reports a source's wrapped tool as `changed`, because `Refresh` compares source
+definitions by value — which is also what invalidates that cached prefix — and a `Lexical` search
+reranks it, because a description is half of what the index reads. Fitting a prompt budget and tuning retrieval are one operation seen from
 two sides. An empty description is allowed and costs a tool its half of a search: it is found by its
 name and by no term that says what it is for.
 
@@ -145,10 +146,10 @@ name and by no term that says what it is for.
 The Model Context Protocol is a wire for asking a server what tools it has and for calling one of them.
 That is the shape `Source` already has — a name, and an async listing — so a server arrives here as a
 source rather than as a second registry or a second kind of tool: `tool::Mcp` lists a server's tools as
-this crate's tools, and calling one is a `tools/call` on the connection that listed it. Both transports
-are one feature, `mcp`, because a feature in this crate is a capability and not a wire: `Mcp::child`
-starts a server, `Mcp::stream` drives one over a pair of streams the caller opened, and `Mcp::http`
-reaches one at a Streamable HTTP endpoint.
+this crate's tools, and calling one is a `tools/call` on the connection that listed it. All three
+transports are one feature, `mcp`, because a feature in this crate is a capability and not a wire:
+`Mcp::child` starts a server, `Mcp::stream` drives one over a pair of streams the caller opened, and
+`Mcp::http` reaches one at a Streamable HTTP endpoint.
 
 **Construction connects to nothing.** `child`, `stream` and `http` record where the server is and
 return; the first `list` is what spawns, dials or initialises. This is the rule `Registry::add_source`

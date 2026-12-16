@@ -134,7 +134,9 @@ pub struct Capabilities {
     /// What it can be asked to do. Empty means text only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<Output>,
-    /// Default vector width. `Some(n)` also implies [`Output::Embed`].
+    /// Default vector width. `Some(n)` for `n > 0` also implies [`Output::Embed`].
+    ///
+    /// `Some(0)` is not a width: it is ignored rather than implying a zero-length embedding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_dimensions: Option<u32>,
     /// Whether the provider offers its own web search.
@@ -145,8 +147,8 @@ pub struct Capabilities {
 impl Capabilities {
     /// Every output this model serves, after defaults.
     ///
-    /// The declared list, plus `Embed` when a width is declared, plus `Text` when nothing at all was
-    /// declared. This is the function every reader should use: the field alone under-reports.
+    /// The declared list, plus `Embed` when a positive width is declared, plus `Text` when nothing at
+    /// all was declared. This is the function every reader should use: the field alone under-reports.
     #[must_use]
     pub fn effective_outputs(&self) -> Vec<Output> {
         let mut out: Vec<Output> = Vec::with_capacity(self.outputs.len() + 2);
@@ -281,6 +283,16 @@ mod tests {
             !outputs.contains(&Output::Text),
             "a declared width replaces the silent default"
         );
+    }
+
+    #[test]
+    fn a_zero_embedding_width_is_not_a_declared_width() {
+        let capabilities = Capabilities {
+            embedding_dimensions: Some(0),
+            ..Capabilities::default()
+        };
+        assert_eq!(capabilities.effective_outputs(), vec![Output::Text]);
+        assert!(!capabilities.can(Output::Embed));
     }
 
     #[test]

@@ -38,6 +38,13 @@ pub(crate) fn parse(
     let mut warnings = Vec::new();
     for (index, image) in data.iter().enumerate() {
         match (image["b64_json"].as_str(), image["url"].as_str()) {
+            (Some(""), _) => {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    format!("image {index} carries empty base64 bytes"),
+                )
+                .at(format!("data[{index}]")));
+            }
             (Some(encoded), _) => {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(encoded)
@@ -48,12 +55,26 @@ pub(crate) fn parse(
                         )
                         .at(format!("data[{index}]"))
                     })?;
+                if bytes.is_empty() {
+                    return Err(Error::new(
+                        ErrorKind::Unusable,
+                        format!("image {index} carries no bytes"),
+                    )
+                    .at(format!("data[{index}]")));
+                }
                 parts.push(Part::Image {
                     source: MediaSource::Inline {
                         media_type: media_type.to_owned(),
                         bytes,
                     },
                 });
+            }
+            (None, Some("")) => {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    format!("image {index} carries an empty URL"),
+                )
+                .at(format!("data[{index}]")));
             }
             (None, Some(url)) => {
                 // A URL is a promise with an expiry date, and downloading it here would be a second

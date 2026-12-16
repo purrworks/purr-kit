@@ -13,10 +13,10 @@ use super::super::proto::{
     BoundaryAnswer, BoundaryRequest, CapabilityReport, Credential, Failure, OutputPage,
     PROTOCOL_HEADER, PROTOCOL_VERSION, SessionAnswer, SessionRequest, SessionState,
 };
-use super::state::{Boundary, Served, watch_exit};
+use super::state::{Boundary, Ending, Served, watch_exit};
 use super::{Identity, State};
 use crate::error::{Error, ErrorKind, Result};
-use crate::sandbox::{Backend, Confine, Session, SessionExit, SessionManager};
+use crate::sandbox::{Backend, Confine, Session, SessionManager};
 
 /// The most of a request body this endpoint holds before it refuses the request.
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -132,11 +132,20 @@ enum Route<'a> {
 
 impl<'a> Route<'a> {
     fn parse(path: &'a str) -> Option<Self> {
-        let segments: Vec<&str> = path
-            .trim_matches('/')
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .collect();
+        // One leading and one trailing slash are allowed; an empty segment inside the path is not
+        // collapsed away, because `/v1//sessions` names no route this endpoint answers.
+        let path = path.strip_prefix('/').unwrap_or(path);
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if path.is_empty() {
+            return None;
+        }
+        let mut segments = Vec::new();
+        for segment in path.split('/') {
+            if segment.is_empty() {
+                return None;
+            }
+            segments.push(segment);
+        }
         Some(match segments.as_slice() {
             ["healthz"] => Self::Health,
             ["v1", "capabilities"] => Self::Capabilities,
@@ -337,7 +346,7 @@ async fn start_session<B: Backend + 'static>(
         Err(error) => return failure(&error),
     };
     let pid = session.pid();
-    let exit = Arc::new(StdMutex::new(None));
+    let ending = Arc::new(StdMutex::new(None));
 
     // The boundary may have been closed and reopened while the process was being started: a close
     // removes its entry before awaiting `close`, so the id can already belong to somebody else. The
@@ -356,7 +365,9 @@ async fn start_session<B: Backend + 'static>(
     let replaced = !boundaries
         .get(&boundary)
         .is_some_and(|open| Arc::ptr_eq(&open.manager, &manager));
-    let taken = sessions.get(&id).is_some_and(|open| open.exit().is_none());
+    let taken = sessions
+        .get(&id)
+        .is_some_and(|open| open.ending().is_none());
     if replaced || taken {
         drop(sessions);
         drop(boundaries);
@@ -385,12 +396,12 @@ async fn start_session<B: Backend + 'static>(
             manager: Arc::clone(&manager),
             session: Arc::clone(&session),
             pid,
-            exit: Arc::clone(&exit),
+            ending: Arc::clone(&ending),
         },
     );
     drop(sessions);
     drop(boundaries);
-    watch_exit(session, exit);
+    watch_exit(Arc::downgrade(&state), session, ending);
     json(StatusCode::OK, &SessionAnswer { id, pid })
 }
 
@@ -490,13 +501,23 @@ async fn session_state<B: Backend + 'static>(
     if let Err(error) = owns(&state, &found, identity).await {
         return failure(&error);
     }
+    let (running, exit, failure) = match found.ending {
+        None => (true, None, None),
+        Some(Ending::Exit(exit)) => (false, Some(exit), None),
+        Some(Ending::Failed(error)) => (
+            false,
+            None,
+            Some(crate::sandbox::proto::Failure::from_error(&error)),
+        ),
+    };
     json(
         StatusCode::OK,
         &SessionState {
             id: id.to_owned(),
             pid: found.pid,
-            running: found.exit.is_none(),
-            exit: found.exit,
+            running,
+            exit,
+            failure,
         },
     )
 }
@@ -549,7 +570,7 @@ struct Found {
     owner: Identity,
     manager: Arc<dyn SessionManager>,
     pid: Option<u32>,
-    exit: Option<SessionExit>,
+    ending: Option<Ending>,
 }
 
 async fn find<B: Backend + 'static>(state: &State<B>, id: &str) -> Option<Found> {
@@ -561,7 +582,7 @@ async fn find<B: Backend + 'static>(state: &State<B>, id: &str) -> Option<Found>
         owner: served.owner.clone(),
         manager: Arc::clone(&served.manager),
         pid: served.pid,
-        exit: served.exit(),
+        ending: served.ending(),
     })
 }
 
@@ -779,7 +800,7 @@ fn json<T: Serialize>(status: StatusCode, value: &T) -> Response<Full<Bytes>> {
     let headers = response.headers_mut();
     headers.insert(
         hyper::header::HeaderName::from_static(PROTOCOL_HEADER),
-        hyper::header::HeaderValue::from_static("1"),
+        hyper::header::HeaderValue::from(PROTOCOL_VERSION),
     );
     headers.insert(
         CONTENT_TYPE,
@@ -793,7 +814,7 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
     *response.status_mut() = status;
     response.headers_mut().insert(
         hyper::header::HeaderName::from_static(PROTOCOL_HEADER),
-        hyper::header::HeaderValue::from_static("1"),
+        hyper::header::HeaderValue::from(PROTOCOL_VERSION),
     );
     response
 }

@@ -229,8 +229,15 @@ async fn accept(
             _ = halted.changed() => break,
             accepted = listener.accept() => accepted,
         };
-        let Ok((stream, _)) = accepted else {
-            break;
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                // One connection's failure — a descriptor limit, a peer that vanished before
+                // accept returned — must not end the boundary's listener. A short pause keeps a
+                // permanently broken listener from spinning, while a stop still wakes the select.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                continue;
+            }
         };
         // Reap here rather than in the select: a `join_next` held across the spawn below would
         // borrow the set the spawn needs.

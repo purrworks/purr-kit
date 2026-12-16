@@ -716,3 +716,52 @@ fn the_first_failure_survives_a_later_frame() {
         "the first failure is the one that explains the rest"
     );
 }
+
+#[test]
+fn a_duplicate_content_block_start_is_refused_rather_than_overwriting() {
+    let mut assembler = assembler();
+    feed(&mut assembler, [message_start(), text_start(0)]);
+    let event = assembler.apply(&text_delta(0, "kept").to_string()).unwrap();
+    assert!(matches!(event, Some(StreamEvent::Text { ref text, .. }) if text == "kept"));
+
+    let error = assembler.apply(&text_start(0).to_string()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+    assert_eq!(
+        assembler.into_answer().unwrap_err().kind,
+        ErrorKind::Unusable
+    );
+}
+
+#[test]
+fn a_citations_delta_on_another_block_or_without_a_citation_is_refused() {
+    let mut text_assembler = assembler();
+    feed(&mut text_assembler, [message_start(), text_start(0)]);
+    let error = text_assembler
+        .apply(
+            &json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "citations_delta"}
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+
+    let mut tool_assembler = assembler();
+    feed(&mut tool_assembler, [message_start(), tool_start(0)]);
+    let error = tool_assembler
+        .apply(
+            &json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "citations_delta", "citation": {"type": "web_search_result_location"}}
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+}

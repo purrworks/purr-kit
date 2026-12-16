@@ -154,13 +154,71 @@ impl crate::inference::driver::config::Vendor for Extra {
     }
 
     fn validate(&self, endpoint: &Self::Endpoint) -> Result<()> {
-        if let Endpoint::Azure(azure) = endpoint
-            && let Some(project) = &azure.project
-            && project.is_empty()
-        {
-            return Err(
-                Error::invalid("an Azure project name cannot be empty").at("endpoint.project")
-            );
+        for (field, value) in [
+            ("extra.organization", self.organization.as_deref()),
+            ("extra.project", self.project.as_deref()),
+        ] {
+            if let Some(value) = value {
+                if value.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "an OpenAI attribution field ({field}) cannot be empty"
+                    ))
+                    .at(field));
+                }
+                if crate::inference::driver::auth::has_control(value) {
+                    return Err(Error::invalid(format!(
+                        "an OpenAI attribution field ({field}) cannot carry a control character"
+                    ))
+                    .at(field));
+                }
+            }
+        }
+        match endpoint {
+            Endpoint::Azure(azure) => {
+                if let Some(project) = &azure.project {
+                    if project.is_empty() {
+                        return Err(Error::invalid("an Azure project name cannot be empty")
+                            .at("endpoint.project"));
+                    }
+                    let safe = project != "."
+                        && project != ".."
+                        && !project.chars().any(|character| {
+                            character.is_whitespace()
+                                || character.is_control()
+                                || matches!(character, '/' | '\\' | '?' | '#')
+                        });
+                    if !safe {
+                        return Err(Error::invalid(
+                            "an Azure project name is one path segment, without slashes, whitespace or control characters",
+                        )
+                        .at("endpoint.project"));
+                    }
+                }
+            }
+            Endpoint::Compatible {
+                api_version: Some(version),
+                ..
+            } => {
+                if version.is_empty() {
+                    return Err(
+                        Error::invalid("an api-version cannot be empty").at("endpoint.api_version")
+                    );
+                }
+                if version.chars().any(|character| {
+                    character.is_whitespace()
+                        || character.is_control()
+                        || matches!(character, '&' | '#' | '?' | '=')
+                }) {
+                    return Err(Error::invalid(
+                        "an api-version is one query value, without whitespace, control characters or query delimiters",
+                    )
+                    .at("endpoint.api_version"));
+                }
+            }
+            Endpoint::OpenAi
+            | Endpoint::Compatible {
+                api_version: None, ..
+            } => {}
         }
         Ok(())
     }
@@ -333,6 +391,67 @@ mod tests {
             ..Config::default()
         };
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn an_azure_project_and_api_version_are_validated_before_interpolation() {
+        for project in [
+            "", ".", "..", "team/one", "team one", "team?one", "team#one",
+        ] {
+            let config = Config {
+                endpoint: azure("https://mine.openai.azure.com", Some(project)),
+                auth: Auth::Bearer("k".to_owned()),
+                ..Config::default()
+            };
+            assert_eq!(
+                config.validate().unwrap_err().field.as_deref(),
+                Some("endpoint.project"),
+                "{project:?}"
+            );
+        }
+        for version in ["", "2026 01", "2026&x=1", "2026#x", "2026\n01"] {
+            let config = Config {
+                endpoint: Endpoint::Compatible {
+                    base_url: "https://gateway.internal".to_owned(),
+                    api_version: Some(version.to_owned()),
+                },
+                auth: Auth::Bearer("k".to_owned()),
+                ..Config::default()
+            };
+            assert_eq!(
+                config.validate().unwrap_err().field.as_deref(),
+                Some("endpoint.api_version"),
+                "version {version:?}"
+            );
+        }
+        let good = Config {
+            endpoint: azure("https://mine.openai.azure.com", Some("project_1")),
+            auth: Auth::Bearer("k".to_owned()),
+            ..Config::default()
+        };
+        assert!(good.validate().is_ok());
+    }
+
+    #[test]
+    fn attribution_headers_are_validated_at_construction() {
+        for (organization, project, field) in [
+            (Some(String::new()), None, "extra.organization"),
+            (Some("org".to_owned()), Some(String::new()), "extra.project"),
+            (Some("org\nid".to_owned()), None, "extra.organization"),
+            (None, Some("proj\tid".to_owned()), "extra.project"),
+        ] {
+            let config = Config {
+                auth: Auth::Bearer("k".to_owned()),
+                extra: Extra {
+                    organization,
+                    project,
+                },
+                ..Config::default()
+            };
+            let error = config.validate().unwrap_err();
+            assert_eq!(error.kind, crate::ErrorKind::Invalid);
+            assert_eq!(error.field.as_deref(), Some(field));
+        }
     }
 
     #[test]

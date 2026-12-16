@@ -1038,6 +1038,97 @@ fn poll_once<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> std::task
     future.poll(&mut context)
 }
 
+#[test]
+fn an_unreachable_capability_on_a_narrowed_view_reads_as_not_available() {
+    let mut set = CapSet::new();
+    set.provide::<dyn Ledger>(Arc::new(Notebook(3)));
+
+    // The set carries it, so the un-narrowed assembly report has no gap.
+    assert!(
+        set.unsatisfied(&[<dyn Ledger as Capability>::SLOT])
+            .is_empty()
+    );
+
+    // A view narrowed past it cannot hand it out; the gap says it is not available to this call,
+    // and the message does not claim the set holds nothing under the name.
+    let narrowed = set.view().narrowed(&Allow::of(&[]));
+    let unmet = narrowed.unsatisfied(&[<dyn Ledger as Capability>::SLOT]);
+    assert_eq!(unmet.len(), 1);
+    assert_eq!(unmet[0].carried, None);
+    assert_eq!(
+        unmet[0].to_string(),
+        "test/ledger (not available to this call)"
+    );
+}
+
+#[test]
+fn a_narrowed_view_still_reports_a_wrong_type_as_a_mismatch() {
+    let mut set = CapSet::new();
+    set.provide::<dyn Journal>(Arc::new(Paper));
+    let narrowed = set
+        .view()
+        .narrowed(&Allow::of(&[<dyn Ledger as Capability>::SLOT]));
+    let unmet = narrowed.unsatisfied(&[<dyn Ledger as Capability>::SLOT]);
+    assert_eq!(unmet.len(), 1);
+    assert_eq!(unmet[0].carried, Some(<dyn Journal as Capability>::SLOT));
+}
+
+#[tokio::test]
+async fn a_local_registration_between_refreshes_is_served_immediately_and_not_reported() {
+    let mut registry = Registry::new();
+    assert!(registry.refresh().await.is_empty());
+
+    registry.register(says("late", "registered after a refresh"));
+    assert_eq!(
+        tool_names(&registry),
+        ["late"],
+        "register publishes immediately"
+    );
+
+    let refresh = registry.refresh().await;
+    assert!(
+        refresh.is_empty(),
+        "a refresh reports source listings, not a local registration: {refresh:?}"
+    );
+    assert_eq!(tool_names(&registry), ["late"]);
+}
+
+#[tokio::test]
+async fn refresh_failures_are_sorted_by_source_name_not_question_order() {
+    let zeta = Arc::new(Controlled::new("zeta"));
+    zeta.fails(Error::new(ErrorKind::Unavailable, "down"));
+    let alpha = Arc::new(Controlled::new("alpha"));
+    alpha.fails(Error::new(ErrorKind::Unavailable, "down"));
+    let mut registry = Registry::new();
+    registry.add_source(zeta as Arc<dyn Source>);
+    registry.add_source(alpha as Arc<dyn Source>);
+
+    let refresh = registry.refresh().await;
+    let names: Vec<&str> = refresh
+        .failed
+        .iter()
+        .map(|failure| failure.source.as_str())
+        .collect();
+    assert_eq!(names, ["alpha", "zeta"]);
+}
+
+#[test]
+fn default_metadata_assumes_a_tool_may_mutate_state() {
+    let mut registry = Registry::new();
+    registry.register(says("plain", "nothing claimed"));
+    let meta = registry.meta("plain").unwrap();
+    assert_eq!(meta, ToolMeta::default());
+    assert!(
+        meta.mutates_state,
+        "a tool that claimed nothing must not be retried as though it were safe"
+    );
+    assert!(
+        !meta.self_timeout,
+        "a tool that bounds no time of its own needs a supervisor's deadline"
+    );
+    assert_eq!(meta.rate_limit_per_minute, None);
+}
+
 fn tool_names(registry: &Registry) -> Vec<String> {
     registry
         .definitions()

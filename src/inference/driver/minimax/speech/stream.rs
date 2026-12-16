@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::frames::StreamAssembler;
-use crate::inference::driver::minimax::error::body_error;
+use crate::inference::driver::minimax::error::{body_error, validate_envelope};
 use crate::inference::driver::minimax::media;
 use crate::inference::{GenerateResponse, ModelRef, StreamEvent};
 use crate::message::{MediaSource, Part};
@@ -102,6 +102,7 @@ impl Assembler {
             )
             .at("event")
         })?;
+        validate_envelope(&frame, "event")?;
         if let Some(error) = body_error(&frame) {
             return Err(error);
         }

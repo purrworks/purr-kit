@@ -503,6 +503,12 @@ fn merge_additional(
 
 /// The conversation, in the order the caller wrote it.
 fn conversation(request: &ModelRequest) -> Result<Vec<Value>> {
+    if request.messages.is_empty() {
+        return Err(Error::invalid(
+            "a conversation needs at least one message, and instructions alone are not a turn",
+        )
+        .at("messages"));
+    }
     let content_options = request
         .options
         .get::<GenerationOptions>()

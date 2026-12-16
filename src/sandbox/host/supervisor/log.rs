@@ -296,6 +296,17 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_cap_keeps_only_the_newest_chunk() {
+        // `Some(0)` asks for no history, but a page still has to carry what arrived: the newest chunk
+        // is the one chunk the log keeps, and everything older is reported dropped.
+        let mut log = filled(0, CHUNK, 3);
+        let page = log.page(0, usize::MAX, false);
+        assert_eq!(page.chunks.len(), 1, "{page:?}");
+        assert_eq!(page.chunks[0].seq, 2);
+        assert_eq!(page.dropped_before, Some(2), "{page:?}");
+    }
+
+    #[test]
     fn a_cap_of_two_chunks_keeps_the_newest_two() {
         // The cap is a room, not a promise to keep the first thing that filled it: what a caller reading
         // a long-running command wants is the recent output, not the beginning.

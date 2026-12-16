@@ -204,6 +204,139 @@ fn turning_tls_interception_off_is_a_widening() {
 }
 
 #[test]
+fn an_empty_allow_list_only_narrows_where_empty_means_nothing() {
+    let empty = NetPolicy {
+        mode: NetMode::AllowList,
+        ..NetPolicy::default()
+    };
+    let named = NetPolicy {
+        mode: NetMode::AllowList,
+        allow_hosts: vec!["example.com".to_owned()],
+        ..NetPolicy::default()
+    };
+    assert!(
+        !empty.narrows_to(&named),
+        "an AllowList with no hosts permits nothing, so naming one widens it"
+    );
+    assert!(
+        named.narrows_to(&empty),
+        "dropping the one allowed host leaves nothing permitted"
+    );
+
+    let proxy_all = NetPolicy {
+        mode: NetMode::Proxy,
+        proxy: Some("http://127.0.0.1:3128".to_owned()),
+        ..NetPolicy::default()
+    };
+    assert!(
+        proxy_all.narrows_to(&named),
+        "Proxy with no hosts permits everything, so an AllowList narrows it"
+    );
+}
+
+#[test]
+fn changing_rules_or_a_proxy_is_refused_rather_than_proved_narrower() {
+    let deny_rule = NetRule {
+        action: NetAction::Deny,
+        host: "evil.example".to_owned(),
+        port: None,
+        reason: None,
+    };
+    let allowed = NetPolicy {
+        mode: NetMode::AllowList,
+        allow_hosts: vec!["example.com".to_owned()],
+        ..NetPolicy::default()
+    };
+    let with_rule = NetPolicy {
+        rules: vec![deny_rule.clone()],
+        ..allowed.clone()
+    };
+    assert!(
+        !allowed.narrows_to(&with_rule),
+        "a rule change is refused because first-match rules cannot be proved narrower here"
+    );
+
+    let one_proxy = NetPolicy {
+        mode: NetMode::Proxy,
+        proxy: Some("http://127.0.0.1:3128".to_owned()),
+        ..NetPolicy::default()
+    };
+    let other_proxy = NetPolicy {
+        proxy: Some("http://127.0.0.1:8080".to_owned()),
+        ..one_proxy.clone()
+    };
+    assert!(!one_proxy.narrows_to(&other_proxy));
+    assert!(one_proxy.narrows_to(&one_proxy));
+
+    let deny_all = NetPolicy {
+        mode: NetMode::DenyAll,
+        ..NetPolicy::default()
+    };
+    assert!(
+        with_rule.narrows_to(&deny_all),
+        "DenyAll is narrower than any allow-list, whatever rules it carried"
+    );
+}
+
+#[test]
+fn adding_a_unix_socket_or_widening_interception_is_refused() {
+    let none = NetPolicy::default();
+    let socket = NetPolicy {
+        unix_sockets: vec!["/run/docker.sock".to_owned()],
+        ..NetPolicy::default()
+    };
+    assert!(!none.narrows_to(&socket), "adding a socket is a widening");
+    assert!(socket.narrows_to(&none));
+
+    let mitigated = NetPolicy {
+        mitm: Some(Mitm {
+            enabled: true,
+            inspect_bodies: true,
+            max_body_bytes: Some(1024),
+            hosts: vec!["a.example".to_owned()],
+            exclude_hosts: Vec::new(),
+        }),
+        ..NetPolicy::default()
+    };
+    let another_host = NetPolicy {
+        mitm: Some(Mitm {
+            hosts: vec!["b.example".to_owned()],
+            ..mitigated.mitm.clone().unwrap()
+        }),
+        ..NetPolicy::default()
+    };
+    assert!(!mitigated.narrows_to(&another_host));
+    let excluded = NetPolicy {
+        mitm: Some(Mitm {
+            exclude_hosts: vec!["a.example".to_owned()],
+            ..mitigated.mitm.clone().unwrap()
+        }),
+        ..NetPolicy::default()
+    };
+    assert!(
+        !mitigated.narrows_to(&excluded),
+        "excluding a host turns interception off for it"
+    );
+    let smaller_body = NetPolicy {
+        mitm: Some(Mitm {
+            max_body_bytes: Some(512),
+            ..mitigated.mitm.clone().unwrap()
+        }),
+        ..NetPolicy::default()
+    };
+    assert!(!mitigated.narrows_to(&smaller_body));
+    let no_bodies = NetPolicy {
+        mitm: Some(Mitm {
+            inspect_bodies: false,
+            ..mitigated.mitm.clone().unwrap()
+        }),
+        ..NetPolicy::default()
+    };
+    assert!(!mitigated.narrows_to(&no_bodies));
+    assert!(mitigated.narrows_to(&mitigated));
+}
+
+#[test]
 fn an_environment_list_may_shrink_but_not_grow() {
     let wide = EnvPolicy {
         allow: vec!["PATH".to_owned(), "HOME".to_owned()],
@@ -276,6 +409,31 @@ fn an_output_cap_the_backend_cannot_keep_is_refused_at_construction() {
         ..Enforcement::default()
     };
     assert!(claiming.can_enforce(&confine).is_ok());
+}
+
+#[test]
+fn a_deadline_the_backend_cannot_keep_is_refused_at_construction() {
+    let confine = Confine {
+        exec: ExecPolicy {
+            timeout_millis: Some(1_000),
+            ..ExecPolicy::default()
+        },
+        ..Confine::default()
+    };
+    let default = Enforcement::default();
+    let error = default.can_enforce(&confine).unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Unsupported);
+    assert!(error.message.contains("deadline"), "{error:?}");
+
+    let claiming = Enforcement {
+        deadline: true,
+        ..Enforcement::default()
+    };
+    assert!(claiming.can_enforce(&confine).is_ok());
+    assert!(
+        default.can_enforce(&Confine::default()).is_ok(),
+        "no deadline asks for no capability"
+    );
 }
 
 #[test]

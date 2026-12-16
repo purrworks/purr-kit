@@ -6,7 +6,7 @@ use async_trait::async_trait;
 
 use super::session::ClientSession;
 use super::wire::Wire;
-use crate::error::Result;
+use crate::error::{ErrorKind, Result};
 use crate::sandbox::proto::SessionRequest;
 use crate::sandbox::{Session, SessionInfo, SessionManager, SessionSpec};
 
@@ -51,7 +51,14 @@ impl SessionManager for Manager {
         self.wire.terminate(id).await
     }
 
+    /// Close is idempotent: an endpoint that no longer knows this boundary has reached the state
+    /// this call exists to reach, whether the caller is closing twice or retrying after a dropped
+    /// answer.
     async fn close(&self) -> Result<()> {
-        self.wire.close_boundary(&self.boundary).await
+        match self.wire.close_boundary(&self.boundary).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }

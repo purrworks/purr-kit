@@ -318,37 +318,7 @@ impl crate::inference::driver::config::Vendor for Extra {
                 ))
                 .at("endpoint.region"))
             }
-            Endpoint::Custom { base_url } => {
-                if base_url.trim_end_matches('/').is_empty() {
-                    return Err(
-                        Error::invalid("a custom base URL cannot be empty").at("endpoint.base_url")
-                    );
-                }
-                if base_url
-                    .chars()
-                    .any(|character| character.is_whitespace() || character.is_control())
-                {
-                    return Err(Error::invalid(
-                        "a custom base URL cannot carry whitespace or control characters",
-                    )
-                    .at("endpoint.base_url"));
-                }
-                if base_url.contains(['?', '#']) {
-                    return Err(Error::invalid(
-                        "a custom base URL is a prefix, not an address with a query or fragment",
-                    )
-                    .at("endpoint.base_url"));
-                }
-                let host = base_url
-                    .strip_prefix("https://")
-                    .or_else(|| base_url.strip_prefix("http://"));
-                if !host.is_some_and(|host| !host.is_empty() && !host.starts_with('/')) {
-                    return Err(
-                        Error::invalid("a custom base URL needs a host").at("endpoint.base_url")
-                    );
-                }
-                Ok(())
-            }
+            Endpoint::Custom { .. } => Ok(()),
             Endpoint::Shared { .. } | Endpoint::Workspace { .. } | Endpoint::Trial { .. } => Ok(()),
         }
     }

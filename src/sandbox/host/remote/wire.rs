@@ -8,15 +8,15 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::proto::{
-    BoundaryAnswer, BoundaryRequest, CapabilityReport, Credential, Failure, OutputPage,
-    PROTOCOL_HEADER, PROTOCOL_VERSION, SessionAnswer, SessionRequest, SessionState,
+    BoundaryAnswer, BoundaryRequest, CapabilityReport, Credential, Failure, MAX_ENCODED_BYTES,
+    OutputPage, PROTOCOL_HEADER, PROTOCOL_VERSION, SessionAnswer, SessionRequest, SessionState,
 };
 
-/// The most one answer may carry: a page's bytes in base64, and room for the envelope around them.
+/// The most one answer may carry, shared with the encoder so the two halves cannot disagree.
 ///
 /// [`Response::bytes`] reads whatever the endpoint sends, and a page is bounded when it is encoded,
 /// so a body past this size is either a bug on the far side or a socket someone is filling.
-const ANSWER_LIMIT: usize = (crate::sandbox::backend::PAGE_BYTES / 3 + 1) * 4 + 8 * 1024;
+const ANSWER_LIMIT: usize = MAX_ENCODED_BYTES;
 
 /// The connection to one endpoint, with the credential every request carries.
 ///

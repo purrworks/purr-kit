@@ -34,6 +34,11 @@ pub struct Enforcement {
     /// The disk ceiling is enforced.
     #[serde(default)]
     pub disk_cap: bool,
+    /// The per-command deadline is enforced: the boundary's
+    /// [`ExecPolicy::timeout_millis`] is a ceiling, and a session's
+    /// [`ExecOptions::timeout_millis`] may lower it.
+    #[serde(default)]
+    pub deadline: bool,
     /// The output cap is enforced: output past it is dropped rather than kept,
     /// and the page a caller reads says what it missed.
     #[serde(default)]
@@ -88,6 +93,13 @@ impl Enforcement {
         }
         if confine.resources.disk_bytes.is_some() && !self.disk_cap {
             return unsupported("a disk ceiling");
+        }
+        if confine.exec.timeout_millis.is_some() && !self.deadline {
+            return Err(Error::new(
+                crate::ErrorKind::Unsupported,
+                "this sandbox backend cannot enforce a deadline",
+            )
+            .at("exec.timeout_millis"));
         }
         if confine.resources.max_output_bytes.is_some() && !self.max_output_bytes {
             return unsupported("an output cap");

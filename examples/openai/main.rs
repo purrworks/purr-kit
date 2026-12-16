@@ -68,6 +68,10 @@ async fn main() {
 }
 
 /// What one answer's identifiers and account look like, one line per route.
+fn meter(value: Option<u64>) -> String {
+    value.map_or_else(|| "unreported".to_owned(), |value| value.to_string())
+}
+
 fn receipt(response: &purr_kit::inference::GenerateResponse) {
     ids(
         &response.outcome.receipt,
@@ -289,7 +293,7 @@ async fn image(provider: &Provider) -> ExampleResult {
         response.model,
         image_parts,
         first_inline_bytes,
-        response.outcome.usage.work_value(WorkKind::ImagesGenerated)
+        meter(response.outcome.usage.work_value(WorkKind::ImagesGenerated))
     );
     receipt(&response);
     Ok(())
@@ -333,7 +337,7 @@ async fn speech(provider: &Provider) -> ExampleResult {
         response.model,
         source.media_type(),
         bytes,
-        response.outcome.usage.work_value(WorkKind::InputCharacters)
+        meter(response.outcome.usage.work_value(WorkKind::InputCharacters))
     );
     receipt(&response);
     Ok(())

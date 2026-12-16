@@ -138,8 +138,20 @@ impl Target {
                     )
                     .at("mcp")
                 };
-                let stdin = child.stdin.take().ok_or_else(absent)?;
-                let stdout = child.stdout.take().ok_or_else(absent)?;
+                let stdin = match child.stdin.take() {
+                    Some(stdin) => stdin,
+                    None => {
+                        let _ = child.start_kill();
+                        return Err(absent());
+                    }
+                };
+                let stdout = match child.stdout.take() {
+                    Some(stdout) => stdout,
+                    None => {
+                        let _ = child.start_kill();
+                        return Err(absent());
+                    }
+                };
                 let service = ().serve((stdout, stdin)).await.map_err(|error| {
                     // The handshake failed, so the process is not a server for anything: it is killed
                     // rather than left as a child of a connection that was never made.

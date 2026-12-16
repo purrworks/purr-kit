@@ -187,12 +187,15 @@ impl Provider {
         Ok(response)
     }
 
-    /// One call, answered incrementally, with the conversation and the assembled answer checked.
+    /// One call, answered incrementally, with the conversation, shape, options and assembled answer
+    /// checked.
     ///
     /// # Errors
     ///
     /// The conversation is not well formed, the request names an operation rather than a shape, carries
-    /// an unknown option, or the provider refused to start.
+    /// an unknown option, or the provider refused to start. The returned stream validates every usage
+    /// event and its assembled answer when [`Stream::result`] is called, so a contradictory interim
+    /// account or final answer is refused there.
     pub async fn generate_stream(
         &self,
         model: &ModelRef,
@@ -205,12 +208,15 @@ impl Provider {
         Ok(Box::new(CheckedStream { inner: stream }))
     }
 
-    /// Embed, with the options and the vector count checked.
+    /// Embed, with the options, the vector count and the requested width checked.
     ///
     /// # Errors
     ///
     /// This vendor serves no embeddings, the request carries an unknown option, the provider failed,
-    /// or it answered a different number of documents than it was given.
+    /// or it answered a different number of documents than it was given
+    /// ([`ErrorKind::Unusable`](crate::ErrorKind::Unusable) at `vectors`), or a vector is not the
+    /// width the request asked for ([`ErrorKind::Unusable`](crate::ErrorKind::Unusable) at
+    /// `vectors`).
     pub async fn embed(&self, model: &ModelRef, request: EmbedRequest) -> Result<EmbedResponse> {
         let embedder = self.embedder.as_ref().ok_or_else(|| {
             Error::new(ErrorKind::Unsupported, "this vendor serves no embeddings")
@@ -236,12 +242,19 @@ impl Provider {
         Ok(response)
     }
 
-    /// Decide, with the options and the answer count checked.
+    /// Decide, with the questions, options and answer checked.
+    ///
+    /// A choice question with no choices is refused locally, before the driver is asked. The answer
+    /// is then checked against every question: the verdict count, each verdict's shape, and any
+    /// label or candidate the question did not offer.
     ///
     /// # Errors
     ///
-    /// This vendor serves no judgments, the request carries an unknown option, the provider failed,
-    /// or it answered a different number of questions than it was asked.
+    /// The questions contain a choice question with no choices
+    /// ([`ErrorKind::Invalid`](crate::ErrorKind::Invalid)), this vendor serves no judgments, the
+    /// request carries an unknown option, the provider failed, or it answered a different number of
+    /// questions than it was asked or a verdict invalid for its question
+    /// ([`ErrorKind::Unusable`](crate::ErrorKind::Unusable)).
     pub async fn decide(
         &self,
         model: &ModelRef,
@@ -251,6 +264,7 @@ impl Provider {
             .decider
             .as_ref()
             .ok_or_else(|| Error::new(ErrorKind::Unsupported, "this vendor serves no judgments"))?;
+        super::decision::validate_questions(&request.questions)?;
         accept(&request.options, decider.accepts())?;
         // The questions are kept so the answers can be checked against them: a driver that answers a
         // choice question with an undeclared label, or with the wrong shape, has not answered it.
@@ -499,7 +513,7 @@ mod tests {
 
         let error = provider.generate(&model(), request).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
-        assert_eq!(error.field, None, "the path is in the message, not a field");
+        assert_eq!(error.field.as_deref(), Some("messages[1]"));
         assert!(error.message.contains("call_1"), "{error:?}");
         assert_eq!(
             reached.load(std::sync::atomic::Ordering::SeqCst),
@@ -563,8 +577,51 @@ mod tests {
             .embed(&model(), EmbedRequest::default())
             .await
             .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Internal);
+        assert_eq!(error.kind, ErrorKind::Unusable);
         assert_eq!(error.field.as_deref(), Some("vectors"));
+    }
+
+    #[tokio::test]
+    async fn a_decision_request_with_a_choiceless_choice_question_is_refused_before_dispatch() {
+        let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
+            verdicts: vec![Verdict::Refused { reason: None }],
+        }));
+        let mut request = one_question();
+        request.questions[0].choices.clear();
+        let error = provider.decide(&model(), request).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("questions[0].choices"));
+    }
+
+    #[tokio::test]
+    async fn validation_precedence_is_conversation_then_output_then_options() {
+        let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Provider::new(Arc::new(Counting(Arc::clone(&reached))));
+
+        // A malformed conversation is refused before the shape or options are looked at.
+        let mut malformed = request();
+        malformed.messages = unanswered_call();
+        malformed.output = Some(Output::Embed);
+        malformed.options.insert(Size(1));
+        let error = provider.generate(&model(), malformed).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("messages[1]"));
+
+        // A valid conversation but a non-shape output is refused before unknown options.
+        let mut bad_output = request();
+        bad_output.output = Some(Output::Embed);
+        bad_output.options.insert(Size(1));
+        let error = provider.generate(&model(), bad_output).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("output"));
+
+        // Only then does an unknown option reach the options check.
+        let mut bad_option = request();
+        bad_option.options.insert(Size(1));
+        let error = provider.generate(&model(), bad_option).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("options.test/image"));
+        assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

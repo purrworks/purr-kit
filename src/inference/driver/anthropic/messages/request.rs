@@ -75,6 +75,9 @@ pub(crate) fn build(
         ))
         .at("output"));
     }
+    if request.messages.is_empty() {
+        return Err(Error::invalid("a message request needs at least one message").at("messages"));
+    }
     let options = request.options.get::<MessagesOptions>();
     let (messages, mut warnings) = conversation(&request.messages)?;
 
@@ -123,7 +126,10 @@ pub(crate) fn build(
     let tools: Vec<Value> = request
         .tools
         .iter()
-        .map(function_tool)
+        .enumerate()
+        .map(|(index, definition)| {
+            function_tool(definition).map_err(|error| locate_tool(error, index))
+        })
         .collect::<Result<Vec<_>>>()?;
     if !tools.is_empty() {
         // Absent rather than `[]`: an empty array is a request the host may read as "no tools allowed"
@@ -145,6 +151,16 @@ pub(crate) fn build(
     })
 }
 
+/// Put one tool's coordinate in front of a definition failure.
+fn locate_tool(mut error: Error, index: usize) -> Error {
+    let field = match error.field.as_deref() {
+        Some(path) => format!("tools[{index}].{path}"),
+        None => format!("tools[{index}]"),
+    };
+    error.field = Some(field);
+    error
+}
+
 /// One function definition, in the flat shape this wire uses.
 fn function_tool(definition: &ToolDefinition) -> Result<Value> {
     definition.validate()?;
@@ -162,6 +178,22 @@ fn apply(
     max_tokens: u32,
     warnings: &mut Vec<Warning>,
 ) -> Result<()> {
+    let at = |field: &str| format!("options.{}.{field}", MessagesOptions::ID);
+    if let Some(temperature) = options.temperature
+        && (!temperature.is_finite() || !(0.0..=1.0).contains(&temperature))
+    {
+        return Err(
+            Error::invalid("temperature must be a finite number between 0 and 1")
+                .at(at("temperature")),
+        );
+    }
+    if let Some(top_p) = options.top_p
+        && (!top_p.is_finite() || !(0.0..=1.0).contains(&top_p))
+    {
+        return Err(
+            Error::invalid("top_p must be a finite number between 0 and 1").at(at("top_p")),
+        );
+    }
     if let Some(thinking) = options.thinking {
         // The wire accepts one temperature beside a thinking config: anything else is a contradiction
         // it answers with a 400, so it is refused where the request is built.
@@ -230,7 +262,7 @@ fn apply(
             }),
         );
     }
-    let output_config = output_config_value(options);
+    let output_config = output_config_value(options)?;
     if !output_config.is_empty() {
         body.insert("output_config".to_owned(), Value::Object(output_config));
     }
@@ -300,7 +332,7 @@ fn cache_control_value(cache: CacheControl) -> Value {
 }
 
 /// The `output_config` object, with only the keys the caller set.
-fn output_config_value(options: &MessagesOptions) -> Map<String, Value> {
+fn output_config_value(options: &MessagesOptions) -> Result<Map<String, Value>> {
     let mut output_config = Map::new();
     if let Some(effort) = options.effort {
         output_config.insert(
@@ -316,12 +348,20 @@ fn output_config_value(options: &MessagesOptions) -> Map<String, Value> {
     }
     if let Some(format) = &options.output_format {
         let OutputFormat::JsonSchema { schema } = format;
+        if !schema.is_object() {
+            return Err(
+                Error::invalid("a response schema on this wire must be a JSON object").at(format!(
+                    "options.{}.output_format.schema",
+                    MessagesOptions::ID
+                )),
+            );
+        }
         output_config.insert(
             "format".to_owned(),
             json!({"type": "json_schema", "schema": schema}),
         );
     }
-    output_config
+    Ok(output_config)
 }
 
 /// The `messages` array, and what had to be left behind to build it.
@@ -424,10 +464,20 @@ fn block(role: Role, part: &Part, at: &str, warnings: &mut Vec<Warning>) -> Resu
         Part::ToolCall { call } if role == Role::Assistant => tool_use(call, at)?,
         Part::Reasoning {
             text, signature, ..
-        } if role == Role::Assistant => match signature {
+        } if role == Role::Assistant => match signature.as_deref() {
             // A block with no prose and a signature is a redacted trace: the wire has a shape for it,
             // and replaying its data as a thinking signature would be a block about a thought nobody
             // had.
+            Some("") => {
+                warnings.push(Warning {
+                    field: Field::Messages,
+                    code: "reasoning_not_replayable".to_owned(),
+                    message: format!(
+                        "{at} carries reasoning with an empty signature, so it was not replayed"
+                    ),
+                });
+                return Ok(None);
+            }
             Some(signature) if text.is_empty() => {
                 json!({"type": "redacted_thinking", "data": signature})
             }
@@ -438,7 +488,7 @@ fn block(role: Role, part: &Part, at: &str, warnings: &mut Vec<Warning>) -> Resu
             }),
             None => {
                 // Without its signature a trace is a fragment the host refuses, so it is dropped and
-                // reported rather than sent and rejected.
+                // reported rather than sent and rejected. An empty signature is no signature.
                 warnings.push(Warning {
                     field: Field::Messages,
                     code: "reasoning_not_replayable".to_owned(),

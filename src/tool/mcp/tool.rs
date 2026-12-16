@@ -81,13 +81,14 @@ impl Tool for Remote {
             "mcp.result"
         );
 
-        // A result the server marked as an error is the failure the model must read, and the summary
-        // is the whole signal this crate's error shape can carry: the parts are the recovery
-        // information and a caller that needs them can call again with its own handling. The kind is
-        // `Denied` because the tool answered — it is the tool's own refusal, not a transport that
-        // could not deliver the request.
+        // A result the server marked as an error is the failure the model must read. The whole content
+        // is summarized rather than its text alone, so an image-only or structured-only error still
+        // says what the server sent instead of reading as silence. The kind is `Denied`, this crate's
+        // kind for a tool's own refusal: the tool answered and refused the action, which is not a
+        // transport failure the dispatcher should retry.
+        let content = content::parts(&result)?;
         if result.is_error == Some(true) {
-            let message = content::parts(&result)?.as_text();
+            let message = content::summary(&content);
             return Err(Error::new(
                 ErrorKind::Denied,
                 if message.is_empty() {
@@ -98,6 +99,6 @@ impl Tool for Remote {
             )
             .at("tool"));
         }
-        content::parts(&result)
+        Ok(content)
     }
 }

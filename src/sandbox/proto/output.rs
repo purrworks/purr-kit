@@ -6,6 +6,23 @@ use super::super::backend::PAGE_BYTES;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{OutputChunk, SessionOutput, SessionStream};
 
+/// The most chunks one page may carry.
+///
+/// A page's byte cap alone does not bound its encoded size: every chunk adds a JSON object around
+/// its bytes, so a page of many tiny chunks could exceed what the remote client reads in one
+/// answer. Sixty-four chunks keep the worst-case encoded page, with every seq and envelope field
+/// at its widest, inside [`MAX_ENCODED_BYTES`], and the remote wire's answer cap is the same
+/// number.
+pub(crate) const MAX_CHUNKS: usize = 64;
+
+/// The most bytes one encoded page or answer may occupy.
+///
+/// The base64 form of a page's `PAGE_BYTES` bytes, plus 8 KiB for the JSON envelope, sequence
+/// numbers, chunk headers and chunk padding. `MAX_CHUNKS` and a `PAGE_BYTES` total were chosen so
+/// the largest legal page stays inside this bound.
+#[cfg(any(feature = "sandbox-remote", test))]
+pub(crate) const MAX_ENCODED_BYTES: usize = (PAGE_BYTES / 3 + 1) * 4 + 8 * 1024;
+
 /// Which stream a chunk came from, named for the wire.
 ///
 /// Separate from [`SessionStream`] so the protocol's spelling is its own decision: a variant added to
@@ -86,6 +103,16 @@ impl OutputPage {
             )
             .at("max_bytes"));
         }
+        if output.chunks.len() > MAX_CHUNKS {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                format!(
+                    "a session page carried {} chunks, more than the {MAX_CHUNKS} one answer may hold",
+                    output.chunks.len()
+                ),
+            )
+            .at("chunks"));
+        }
         Ok(Self {
             next_seq: output.next_seq,
             chunks: output
@@ -111,14 +138,24 @@ impl OutputPage {
     /// base64 characters alone would be arithmetic about padding rather than about bytes, and a page of
     /// many small chunks would pass it while carrying more than a page.
     pub fn decode(self) -> Result<SessionOutput> {
+        if self.chunks.len() > MAX_CHUNKS {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                format!(
+                    "a session page carried {} chunks, more than the {MAX_CHUNKS} one answer may hold",
+                    self.chunks.len()
+                ),
+            )
+            .at("chunks"));
+        }
         let mut chunks = Vec::new();
-        let mut total = 0;
+        let mut total: usize = 0;
         for (index, chunk) in self.chunks.into_iter().enumerate() {
             let bytes = STANDARD.decode(&chunk.bytes).map_err(|_| {
                 Error::new(ErrorKind::Unusable, "a chunk's bytes are not base64")
                     .at(format!("chunks[{index}].bytes"))
             })?;
-            total += bytes.len();
+            total = total.saturating_add(bytes.len());
             if total > PAGE_BYTES {
                 return Err(Error::new(
                     ErrorKind::Unusable,

@@ -195,7 +195,7 @@ impl Assembler {
                     text: event["delta"].as_str().unwrap_or_default().to_owned(),
                     signature: None,
                     id: event["item_id"].as_str().map(str::to_owned),
-                    source: Some("openai".to_owned()),
+                    source: Some(self.vendor.clone()),
                 }))
             }
             "response.completed" | "response.incomplete" => self.settle(&event["response"]),
@@ -280,11 +280,9 @@ fn error_frame(event: &Value) -> Error {
 
 /// The assembler a bench drives, with the same defaults a real call has.
 #[doc(hidden)]
-#[must_use]
-pub fn stream_assembler_for_bench(vendor: &str) -> Assembler {
-    let requested = ModelRef::new(format!("{vendor}/gpt-5"))
-        .unwrap_or_else(|_| unreachable!("a vendor and a model always form a reference"));
-    Assembler::new(vendor, requested, None, Vec::new())
+pub fn stream_assembler_for_bench(vendor: &str) -> Result<Assembler> {
+    let requested = ModelRef::new(format!("{vendor}/gpt-5"))?;
+    Ok(Assembler::new(vendor, requested, None, Vec::new()))
 }
 
 impl StreamAssembler for Assembler {
@@ -754,5 +752,29 @@ mod tests {
         ));
         let answer = assembler.into_answer().unwrap();
         assert_eq!(answer.message.content.as_text(), "done");
+    }
+
+    #[test]
+    fn a_reasoning_delta_carries_the_configured_vendor() {
+        let mut assembler = Assembler::new(
+            "azure",
+            ModelRef::new("azure/gpt-5").unwrap(),
+            None,
+            Vec::new(),
+        );
+        let event = feed(
+            &mut assembler,
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "item_id": "rs_1",
+                "delta": "think"
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(event, StreamEvent::Reasoning { source: Some(ref source), .. } if source == "azure"),
+            "{event:?}"
+        );
     }
 }

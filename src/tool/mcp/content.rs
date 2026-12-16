@@ -38,6 +38,30 @@ pub(super) fn parts(result: &CallToolResult) -> Result<Content> {
     Ok(Content::new(parts))
 }
 
+/// A result's whole content as one message, for the error a failed tool returns.
+///
+/// Text alone stays the prose the server wrote; once a non-text block or structured value is
+/// present, every part is serialized so an image-only or structured-only failure says what it
+/// carried instead of reading as silence.
+pub(super) fn summary(content: &Content) -> String {
+    if content
+        .0
+        .iter()
+        .all(|part| matches!(part, Part::Text { .. }))
+    {
+        return content.as_text();
+    }
+    content
+        .0
+        .iter()
+        .map(|part| match part {
+            Part::Text { text } => text.clone(),
+            other => serde_json::to_string(other).unwrap_or_else(|_| format!("{:?}", other.kind())),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// One block as one part.
 fn part(block: &ContentBlock) -> Result<Part> {
     match block {

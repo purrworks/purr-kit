@@ -66,7 +66,7 @@ pub(crate) fn build(model: &ModelRef, request: &ModelRequest, config: &Config) -
     if let Some(mode) = options.prompt_extend_mode {
         if mode == PromptExtendMode::Agent && has_image {
             return Err(Error::invalid(
-                "the agent prompt-extend mode is valid for text-to-image, not for an edit with an                  input picture",
+                "the agent prompt-extend mode is valid for text-to-image, not for an edit with an input picture",
             )
             .at(format!(
                 "options.{}.prompt_extend_mode",

@@ -14,7 +14,7 @@ use super::options::{
 };
 use crate::error::{Error, Result};
 use crate::inference::driver::openai::config::Config;
-use crate::inference::{ModelRef, ModelRequest, Warning};
+use crate::inference::{ModelRef, ModelRequest, ProviderOptions, Warning};
 use crate::message::ToolDefinition;
 
 /// A body ready to send, with everything the caller should be told about what it left behind.
@@ -60,16 +60,23 @@ pub(crate) fn build(
     body.insert("input".to_owned(), Value::Array(items));
 
     if let Some(instructions) = &request.instructions {
-        // The wire takes a prefix as one string. Anything richer belongs in the conversation, and a
-        // dropped image would be a silent change to what the model was told.
-        if let Some(part) = instructions.0.iter().find(|part| !is_text(part)) {
-            return Err(Error::unsupported(format!(
-                "instructions on this surface are prose, not a {:?} part",
-                part.kind()
-            ))
-            .at("instructions"));
+        // The wire takes a prefix as one string. Text is carried as prose and data as its JSON
+        // text; anything richer belongs in the conversation, and a dropped image would be a silent
+        // change to what the model was told.
+        let mut text = String::new();
+        for part in &instructions.0 {
+            match part {
+                crate::message::Part::Text { text: fragment } => text.push_str(fragment),
+                crate::message::Part::Data { value, .. } => text.push_str(&value.to_string()),
+                other => {
+                    return Err(Error::unsupported(format!(
+                        "instructions on this surface are prose, not a {:?} part",
+                        other.kind()
+                    ))
+                    .at("instructions"));
+                }
+            }
         }
-        let text = instructions.as_text();
         if !text.is_empty() {
             body.insert("instructions".to_owned(), json!(text));
         }
@@ -89,6 +96,7 @@ pub(crate) fn build(
     let store = options.and_then(|o| o.store).unwrap_or(false);
 
     if let Some(options) = options {
+        validate_options(options, &request.tools)?;
         refuse_hosted_tool_options(options)?;
         apply(&mut body, options)?;
         if options.top_logprobs.is_some() && !include.contains(&Include::MessageOutputTextLogprobs)
@@ -142,6 +150,42 @@ fn function_tool(definition: &ToolDefinition) -> Result<Value> {
     tool.insert("description".to_owned(), json!(definition.description));
     tool.insert("parameters".to_owned(), definition.input_schema.clone());
     Ok(Value::Object(tool))
+}
+
+/// Refuse option values the wire would reject before any request is spent.
+fn validate_options(options: &ResponsesOptions, tools: &[ToolDefinition]) -> Result<()> {
+    let path = |field: &str| format!("options.{}.{field}", ResponsesOptions::ID);
+    if let Some(temperature) = options.temperature
+        && (!temperature.is_finite() || !(0.0..=2.0).contains(&temperature))
+    {
+        return Err(
+            Error::invalid("temperature must be a finite number between 0 and 2")
+                .at(path("temperature")),
+        );
+    }
+    if let Some(top_p) = options.top_p
+        && (!top_p.is_finite() || !(0.0..=1.0).contains(&top_p))
+    {
+        return Err(
+            Error::invalid("top_p must be a finite number between 0 and 1").at(path("top_p")),
+        );
+    }
+    if let Some(count) = options.top_logprobs
+        && count > 20
+    {
+        return Err(
+            Error::invalid("top_logprobs must be between 0 and 20").at(path("top_logprobs"))
+        );
+    }
+    if let Some(ToolChoice::Named(name)) = &options.tool_choice
+        && !tools.iter().any(|tool| &tool.name == name)
+    {
+        return Err(Error::invalid(format!(
+            "tool_choice names {name:?}, which this request does not offer"
+        ))
+        .at(path("tool_choice")));
+    }
+    Ok(())
 }
 
 /// Refuse hosted tool requests and their includes before anything is sent.
@@ -371,14 +415,6 @@ const fn wire_include(include: Include) -> &'static str {
         Include::ReasoningEncryptedContent => "reasoning.encrypted_content",
         Include::MessageOutputTextLogprobs => "message.output_text.logprobs",
     }
-}
-
-/// Whether a part can be carried as prose.
-fn is_text(part: &crate::message::Part) -> bool {
-    matches!(
-        part,
-        crate::message::Part::Text { .. } | crate::message::Part::Data { .. }
-    )
 }
 
 #[cfg(test)]
@@ -649,10 +685,16 @@ mod tests {
 
     #[test]
     fn a_named_tool_choice_is_an_object_and_the_rest_are_words() {
-        let named = body(&with(ResponsesOptions {
+        let mut named_request = with(ResponsesOptions {
             tool_choice: Some(ToolChoice::Named(ToolName::new("read").unwrap())),
             ..ResponsesOptions::default()
-        }));
+        });
+        named_request.tools = Arc::from(vec![ToolDefinition {
+            name: ToolName::new("read").unwrap(),
+            description: "read".to_owned(),
+            input_schema: json!({"type": "object"}),
+        }]);
+        let named = body(&named_request);
         assert_eq!(named["tool_choice"]["type"], "function");
         assert_eq!(named["tool_choice"]["name"], "read");
 
@@ -840,5 +882,127 @@ mod tests {
             metadata: None,
         }]));
         assert_eq!(body["input"][0]["content"][0]["text"], r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn an_assistant_replay_keeps_its_parts_in_order() {
+        let call = ToolCall {
+            id: "call_1".to_owned(),
+            name: ToolName::new("read").unwrap(),
+            arguments: ToolArguments::new(r#"{"path":"a"}"#).unwrap(),
+        };
+        let body = body(&request(vec![Message {
+            role: crate::message::Role::Assistant,
+            content: Content::new([
+                Part::Text {
+                    text: "let me check".to_owned(),
+                },
+                Part::ToolCall { call },
+                Part::Text {
+                    text: "done".to_owned(),
+                },
+            ]),
+            metadata: None,
+        }]));
+        let items = body["input"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert_eq!(items[0]["role"], "assistant");
+        assert_eq!(items[0]["content"][0]["text"], "let me check");
+        assert_eq!(items[1]["type"], "function_call");
+        assert_eq!(items[2]["role"], "assistant");
+        assert_eq!(items[2]["content"][0]["text"], "done");
+    }
+
+    #[test]
+    fn instructions_carry_data_as_its_json_text() {
+        let mut request = request(vec![Message::user("hi")]);
+        request.instructions = Some(Arc::new(Content::new([Part::Data {
+            media_type: Some("application/json".to_owned()),
+            value: json!({"tone": "calm"}),
+        }])));
+        let body = body(&request);
+        assert_eq!(body["instructions"], r#"{"tone":"calm"}"#);
+    }
+
+    #[test]
+    fn response_options_are_range_and_finiteness_checked_before_the_wire() {
+        for (options, field) in [
+            (
+                ResponsesOptions {
+                    temperature: Some(2.1),
+                    ..ResponsesOptions::default()
+                },
+                "temperature",
+            ),
+            (
+                ResponsesOptions {
+                    temperature: Some(f32::NAN),
+                    ..ResponsesOptions::default()
+                },
+                "temperature",
+            ),
+            (
+                ResponsesOptions {
+                    top_p: Some(f32::INFINITY),
+                    ..ResponsesOptions::default()
+                },
+                "top_p",
+            ),
+            (
+                ResponsesOptions {
+                    top_p: Some(1.5),
+                    ..ResponsesOptions::default()
+                },
+                "top_p",
+            ),
+            (
+                ResponsesOptions {
+                    top_logprobs: Some(21),
+                    ..ResponsesOptions::default()
+                },
+                "top_logprobs",
+            ),
+        ] {
+            let error = build(&model(), &with(options), &config(), false).unwrap_err();
+            assert_eq!(error.kind, crate::ErrorKind::Invalid, "{field}");
+            assert_eq!(
+                error.field.as_deref(),
+                Some(format!("options.openai/responses.{field}").as_str()),
+                "{field}"
+            );
+        }
+        for accepted in [
+            ResponsesOptions {
+                temperature: Some(2.0),
+                ..ResponsesOptions::default()
+            },
+            ResponsesOptions {
+                top_logprobs: Some(20),
+                ..ResponsesOptions::default()
+            },
+        ] {
+            assert!(build(&model(), &with(accepted), &config(), false).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_named_tool_choice_has_to_name_an_offered_tool() {
+        let mut request = with(ResponsesOptions {
+            tool_choice: Some(ToolChoice::Named(ToolName::new("read").unwrap())),
+            ..ResponsesOptions::default()
+        });
+        let error = build(&model(), &request, &config(), false).unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Invalid);
+        assert_eq!(
+            error.field.as_deref(),
+            Some("options.openai/responses.tool_choice")
+        );
+
+        request.tools = Arc::from(vec![ToolDefinition {
+            name: ToolName::new("read").unwrap(),
+            description: "read".to_owned(),
+            input_schema: json!({"type": "object"}),
+        }]);
+        assert!(build(&model(), &request, &config(), false).is_ok());
     }
 }

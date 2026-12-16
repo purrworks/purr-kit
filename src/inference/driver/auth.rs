@@ -5,6 +5,38 @@
 
 use crate::error::{Error, Result};
 
+/// Whether a string is an HTTP header name (an RFC 7230 token).
+///
+/// Empty is not a name, and a colon, space or control character changes what the header means.
+pub(crate) fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(
+                    character,
+                    '!' | '#'
+                        | '$'
+                        | '%'
+                        | '&'
+                        | '\''
+                        | '*'
+                        | '+'
+                        | '-'
+                        | '.'
+                        | '^'
+                        | '_'
+                        | '`'
+                        | '|'
+                        | '~'
+                )
+        })
+}
+
+/// Whether a string carries a control character, which a header value cannot.
+pub(crate) fn has_control(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
 /// How a credential travels.
 ///
 /// Two shapes because two hosts want different ones: a bearer token, and a named header. Azure's v1
@@ -60,13 +92,13 @@ impl Auth {
             }
             // A header name with a colon or a space does not reach the wire, and a value with a
             // newline splits the request in two — the one place an injected newline matters.
-            if name.contains([':', ' ', '\t']) || name.chars().any(char::is_control) {
+            if !valid_header_name(name) {
                 return Err(
                     Error::invalid(format!("{name:?} is not a header name")).at("auth.name")
                 );
             }
         }
-        if self.value().chars().any(char::is_control) {
+        if has_control(self.value()) {
             return Err(Error::invalid("a credential cannot carry a control character").at("auth"));
         }
         Ok(())
@@ -147,7 +179,14 @@ mod tests {
     #[test]
     fn a_header_name_that_cannot_cross_the_wire_is_refused() {
         // A newline in a value splits the request in two; a colon in a name renames the header.
-        for (name, value) in [("x-key:", "k"), ("x key", "k"), ("x-key", "a\nb")] {
+        for (name, value) in [
+            ("x-key:", "k"),
+            ("x key", "k"),
+            ("x-key", "a\nb"),
+            ("", "k"),
+            ("x(key)", "k"),
+            ("x-key", "a\tb"),
+        ] {
             let credential = Auth::Header {
                 name: name.to_owned(),
                 value: value.to_owned(),

@@ -83,14 +83,17 @@ pub(crate) fn parse(
                 }
             }
             "thinking" => {
-                let signature = block["signature"].as_str().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::Unusable,
-                        "a thinking block carries no signature, and the answer is refused because \
-                         of it: a trace nobody can replay breaks the next turn",
-                    )
-                    .at(&at)
-                })?;
+                let signature = block["signature"]
+                    .as_str()
+                    .filter(|signature| !signature.is_empty())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Unusable,
+                            "a thinking block carries no usable signature, and the answer is refused \
+                             because of it: a trace nobody can replay breaks the next turn",
+                        )
+                        .at(&at)
+                    })?;
                 parts.push(Part::Reasoning {
                     text: block["thinking"].as_str().unwrap_or_default().to_owned(),
                     signature: Some(signature.to_owned()),

@@ -1,4 +1,4 @@
-//! The telemetry layer: two macros, and the rule that nothing below them writes a log line.
+//! The telemetry layer: two macros, and the rules that decide what may be emitted.
 //!
 //! With the `tracing` feature on, [`event!`](event) and [`span!`](span) forward to the `tracing`
 //! crate; with it off, they expand to nothing, so a build that did not ask for telemetry carries no

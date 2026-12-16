@@ -211,8 +211,17 @@ impl Anthropic {
     }
 
     /// The headers every request carries.
+    ///
+    /// Custom headers go first; the credential and `anthropic-version` come after, so a gateway
+    /// header cannot replace either. `accept` and `content-type` belong to the request builder and
+    /// are dropped from configuration rather than allowed to collide with it.
     fn header_map(&self) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
+        for (name, value) in &self.config.headers {
+            insert(&mut headers, name, value)?;
+        }
+        headers.remove("accept");
+        headers.remove("content-type");
         let (name, value) = self.config.auth.header();
         insert(&mut headers, name, &value)?;
         // Sent on every request rather than only when a caller named a version: without it the host
@@ -222,9 +231,6 @@ impl Anthropic {
             "anthropic-version",
             &self.config.extra.api_version,
         )?;
-        for (name, value) in &self.config.headers {
-            insert(&mut headers, name, value)?;
-        }
         Ok(headers)
     }
 }

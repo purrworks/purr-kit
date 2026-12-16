@@ -94,7 +94,8 @@ pub trait SkillIndex: Send + Sync {
 /// from, so which copy is active is answerable from the catalogue itself.
 ///
 /// A failing index fails the whole query, including [`Sources::list`]. Skipping a source that could not
-/// be read would present a partial catalogue as a whole one.
+/// be read would present a partial catalogue as a whole one, so every source is asked even when an
+/// earlier one has already filled the page: an error in a later source is still an error.
 pub struct Sources {
     indexes: Vec<Box<dyn SkillIndex>>,
 }
@@ -123,8 +124,6 @@ impl SkillIndex for Sources {
             },
             None => Query { offset: 0, ..query },
         };
-        let need = probe.limit;
-
         let mut seen = BTreeSet::new();
         let mut catalogue = Vec::new();
         for index in &self.indexes {
@@ -132,9 +131,6 @@ impl SkillIndex for Sources {
                 if seen.insert(skill.name.clone()) {
                     catalogue.push(skill);
                 }
-            }
-            if need.is_some_and(|need| catalogue.len() >= need) {
-                break;
             }
         }
 
@@ -387,6 +383,48 @@ mod tests {
         let page = combined.search(Query::all().offset(1).limit(2)).unwrap();
         let names: Vec<_> = page.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["two", "three"]);
+    }
+
+    #[test]
+    fn a_later_source_failing_still_fails_a_page_an_earlier_source_filled() {
+        struct Broken;
+
+        impl SkillIndex for Broken {
+            fn search(&self, _query: Query<'_>) -> Result<Vec<Skill>> {
+                Err(crate::error::Error::invalid("later source is broken").at("root"))
+            }
+        }
+
+        let combined = Sources::new(vec![
+            Box::new(Fixed(vec![skill("one", "First"), skill("two", "Second")])),
+            Box::new(Broken),
+        ]);
+        let error = combined.search(Query::all().limit(1)).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("root"));
+        let error = combined.search(Query::all().limit(0)).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("root"));
+    }
+
+    #[test]
+    fn a_zero_limit_still_asks_every_source() {
+        struct Counting(Arc<Mutex<usize>>);
+
+        impl SkillIndex for Counting {
+            fn search(&self, _query: Query<'_>) -> Result<Vec<Skill>> {
+                *self.0.lock().unwrap() += 1;
+                Ok(vec![skill("one", "First")])
+            }
+        }
+
+        let first = Arc::new(Mutex::new(0));
+        let second = Arc::new(Mutex::new(0));
+        let combined = Sources::new(vec![
+            Box::new(Counting(Arc::clone(&first))),
+            Box::new(Counting(Arc::clone(&second))),
+        ]);
+        assert!(combined.search(Query::all().limit(0)).unwrap().is_empty());
+        assert_eq!(*first.lock().unwrap(), 1);
+        assert_eq!(*second.lock().unwrap(), 1);
     }
 
     #[test]

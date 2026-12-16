@@ -422,6 +422,23 @@ async fn a_unix_socket_carries_the_same_session() {
 }
 
 #[tokio::test]
+async fn closing_a_remote_boundary_twice_is_not_an_error() {
+    within(async {
+        let address = serve(Sandbox::new(Local::new()), Credential::None).await;
+        let remote = Remote::connect(RemoteTarget::tcp(&address).unwrap(), Credential::None)
+            .await
+            .unwrap();
+        let manager = Sandbox::new(remote)
+            .open(&Confine::default())
+            .await
+            .unwrap();
+        manager.close().await.unwrap();
+        manager.close().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_boundary_the_endpoint_cannot_keep_is_refused_before_it_is_asked_for() {
     within(async {
         let address = serve(Sandbox::new(Local::new()), Credential::None).await;

@@ -114,7 +114,12 @@ fn a_price_in_another_currency_or_scale_is_refused_rather_than_converted() {
 fn a_meter_of_zero_is_reported_and_an_absent_one_is_not() {
     let mut usage = Usage::default();
     usage.work.insert(WorkKind::ImagesGenerated, 0);
-    assert_eq!(usage.work_value(WorkKind::ImagesGenerated), 0);
+    assert_eq!(usage.work_value(WorkKind::ImagesGenerated), Some(0));
+    assert_eq!(
+        usage.work_value(WorkKind::VideosGenerated),
+        None,
+        "an unreported meter is absent, not a measured zero"
+    );
     assert!(usage.work.contains_key(&WorkKind::ImagesGenerated));
     assert!(!usage.work.contains_key(&WorkKind::VideosGenerated));
 }

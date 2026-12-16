@@ -15,7 +15,9 @@ use crate::message::ToolName;
 /// compares and branches on.
 ///
 /// Each list is sorted by name, so two identical refreshing runs produce identical reports whatever
-/// order the sources answered in.
+/// order the sources answered in. A local [`register`](super::Registry::register) or
+/// [`extend`](super::Registry::extend) is published immediately and is not reported by a refresh:
+/// refresh compares the source listings that were swapped in, not the process's own table.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Refresh {
     /// Names that appeared.

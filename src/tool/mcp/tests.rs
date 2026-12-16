@@ -37,7 +37,7 @@ use serde_json::json;
 
 use crate::error::ErrorKind;
 use crate::message::{
-    Content, MediaSource, Part, ToolArguments, ToolCall, ToolDefinition, ToolName,
+    Content, MediaSource, Part, PartKind, ToolArguments, ToolCall, ToolDefinition, ToolName,
 };
 use crate::tool::{CapSet, Mcp, Registry, Source};
 
@@ -126,10 +126,34 @@ impl ServerHandler for Server {
                 CallToolResult::success(vec![ContentBlock::text(text)])
             }
             "failing" => {
-                let mut result =
-                    CallToolResult::success(vec![ContentBlock::text("it did not work")]);
-                result.is_error = Some(true);
-                result
+                let mode = request
+                    .arguments
+                    .as_ref()
+                    .and_then(|arguments| arguments.get("text"))
+                    .and_then(|text| text.as_str())
+                    .unwrap_or_default();
+                match mode {
+                    "structured" => {
+                        let mut result = CallToolResult::success(Vec::new());
+                        result.is_error = Some(true);
+                        result.structured_content = Some(json!({"detail": "structured failure"}));
+                        result
+                    }
+                    "image" => {
+                        let mut result = CallToolResult::success(vec![ContentBlock::image(
+                            "aGVsbG8=",
+                            "image/png",
+                        )]);
+                        result.is_error = Some(true);
+                        result
+                    }
+                    _ => {
+                        let mut result =
+                            CallToolResult::success(vec![ContentBlock::text("it did not work")]);
+                        result.is_error = Some(true);
+                        result
+                    }
+                }
             }
             "structured" => {
                 let mut result = CallToolResult::success(Vec::new());
@@ -289,6 +313,62 @@ async fn call(tool: &Arc<dyn crate::tool::Tool>) -> crate::Result<Content> {
     tool.execute(binding, &ToolArguments::empty()).await
 }
 
+/// What a tool answers for a particular argument object, with no capability assembled.
+async fn call_with(tool: &Arc<dyn crate::tool::Tool>, arguments: &str) -> crate::Result<Content> {
+    let caps = CapSet::new();
+    let binding = crate::tool::Binding::new(caps.view());
+    tool.execute(binding, &ToolArguments::new(arguments).unwrap())
+        .await
+}
+
+#[tokio::test]
+async fn an_error_result_keeps_structured_or_image_content_in_its_message() {
+    let connected = Connected::new(Server::new());
+    let tools = connected.source.list().await.unwrap();
+    let failing = tools
+        .iter()
+        .find(|tool| tool.definition().name.as_str() == "failing")
+        .unwrap();
+
+    for (arguments, expected) in [
+        (r#"{"text":"structured"}"#, "structured failure"),
+        (r#"{"text":"image"}"#, "image/png"),
+    ] {
+        let error = call_with(failing, arguments).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Denied, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("tool"));
+        assert!(
+            error.message.contains(expected),
+            "the whole content is summarized, not just text: {error:?}"
+        );
+        assert!(
+            !error.message.contains("said nothing"),
+            "content was present, so the message must not claim silence: {error:?}"
+        );
+    }
+
+    // A result the server marked as an error still reaches the model as a failed ToolResult.
+    let mut registry = Registry::new();
+    registry.add_source(Arc::new(connected.source) as Arc<dyn Source>);
+    registry.refresh().await;
+    let results = registry
+        .call_batch(
+            &[ToolCall {
+                id: "call-1".to_owned(),
+                name: ToolName::new("failing").unwrap(),
+                arguments: ToolArguments::new(r#"{"text":"structured"}"#).unwrap(),
+            }],
+            &CapSet::new().view(),
+        )
+        .await;
+    assert!(results[0].is_error);
+    assert!(
+        results[0].content.as_text().contains("structured failure"),
+        "{:?}",
+        results[0].content
+    );
+}
+
 #[tokio::test]
 async fn a_listing_arrives_with_its_names_descriptions_and_schemas_intact() {
     let connected = Connected::new(Server::new());
@@ -435,6 +515,15 @@ async fn a_tool_named_beyond_what_this_crate_can_carry_is_refused_rather_than_sk
     let error = listing_error(&connected.source).await;
     assert_eq!(error.kind, ErrorKind::Invalid, "{error}");
     assert_eq!(error.field.as_deref(), Some("tool.name"), "{error}");
+}
+
+#[test]
+fn the_debug_form_names_only_the_source() {
+    let source = Mcp::http("remote", "http://user:secret@127.0.0.1:1/mcp");
+    let printed = format!("{source:?}");
+    assert!(printed.contains("remote"), "{printed}");
+    assert!(!printed.contains("secret"), "{printed}");
+    assert!(!printed.contains("127.0.0.1"), "{printed}");
 }
 
 #[test]
@@ -601,6 +690,79 @@ async fn nothing_is_reached_before_the_first_listing() {
         error.message.contains("ghost"),
         "the failure names the source that could not be reached: {error}"
     );
+}
+
+/// A shell server whose first process closes its wire but stays alive, so a reconnect has to drop it.
+#[cfg(unix)]
+const DROPPED_CHILD_SERVER: &str = r#"
+marker=$1
+printf 'started\n' >> "$marker"
+printf '%s\n' "$$" > "$marker.new"
+if [ -f "$marker.pid" ]; then
+  old=$(cat "$marker.pid")
+  dead=0
+  i=0
+  while [ "$i" -lt 40 ]; do
+    if ! kill -0 "$old" 2>/dev/null; then dead=1; break; fi
+    i=$((i+1))
+    sleep 0.05
+  done
+  if [ "$dead" = "1" ]; then
+    printf 'old-dead\n' >> "$marker.check"
+  else
+    printf 'old-alive\n' >> "$marker.check"
+  fi
+fi
+mv "$marker.new" "$marker.pid"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      version=$(printf '%s\n' "$line" | sed -n 's/.*"protocolVersion":"\([^"]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"%s","capabilities":{"tools":{}},"serverInfo":{"name":"dropping","version":"0"}}}\n' "$id" "$version"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo","inputSchema":{"type":"object"}}]}}\n' "$id"
+      if [ -n "$PURR_MCP_CLOSE_STDOUT" ]; then
+        exec 1>&-
+        sleep 5
+        exit 0
+      fi
+      ;;
+  esac
+done
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lost_child_is_dropped_before_its_replacement_connects() {
+    let marker = marker("dropped-before-reconnect");
+    let pid_file = std::path::PathBuf::from(format!("{}.pid", marker.display()));
+    let check_file = std::path::PathBuf::from(format!("{}.check", marker.display()));
+    let _ = std::fs::remove_file(&pid_file);
+    let _ = std::fs::remove_file(&check_file);
+    let mut command = tokio::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg(DROPPED_CHILD_SERVER)
+        .arg("purr-kit-mcp")
+        .arg(&marker)
+        .env("PURR_MCP_CLOSE_STDOUT", "1");
+    let source = Mcp::child("dropping", command);
+
+    assert_eq!(definitions(&source).await.len(), 1);
+    let listed = listing_eventually(&source).await;
+    assert_eq!(listed.len(), 1, "the replacement answered a listing");
+    assert_eq!(spawns(&marker), 2, "a second process was started");
+    let check = std::fs::read_to_string(&check_file).unwrap_or_default();
+    assert!(
+        check.contains("old-dead") && !check.contains("old-alive"),
+        "the lost child was still alive while its replacement handshook: {check:?}"
+    );
+
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(&pid_file);
+    let _ = std::fs::remove_file(&check_file);
 }
 
 /// A server process this crate does not ship: the platform's own shell, answering three frames.
@@ -901,4 +1063,19 @@ async fn a_text_resource_arrives_as_its_text_and_a_link_as_its_uri() {
             name: Some("notes.txt".to_owned()),
         }]
     );
+
+    // A link that names its media type keeps it; only a missing one falls back to octets.
+    let typed = super::content::parts(&CallToolResult::success(vec![ContentBlock::ResourceLink(
+        Resource::new("https://example.invalid/report.pdf", "report.pdf")
+            .with_mime_type("application/pdf"),
+    )]))
+    .unwrap();
+    assert_eq!(typed.0[0].kind(), PartKind::File);
+    match &typed.0[0] {
+        Part::File {
+            source: MediaSource::Url { media_type, .. },
+            ..
+        } => assert_eq!(media_type, "application/pdf"),
+        other => panic!("{other:?}"),
+    }
 }

@@ -1099,3 +1099,140 @@ fn a_body_that_is_not_an_envelope_falls_back_to_the_status() {
         "the host's own word is kept: {error:?}"
     );
 }
+
+#[test]
+fn an_empty_message_list_is_refused_even_with_instructions() {
+    let mut request = ModelRequest {
+        messages: Arc::from(Vec::new()),
+        instructions: Some(Arc::new(Content::text("be helpful"))),
+        ..ModelRequest::default()
+    };
+    let error = build(&requested(), &request, &config(), false).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("messages"));
+
+    request.messages = vec![Message::user("hi")].into();
+    assert!(build(&requested(), &request, &config(), false).is_ok());
+}
+
+#[test]
+fn a_tool_definition_error_keeps_the_tool_index() {
+    let mut request = request(vec![Message::user("hi")]);
+    request.tools = Arc::from(vec![
+        crate::message::ToolDefinition {
+            name: ToolName::new("read").unwrap(),
+            description: "read".to_owned(),
+            input_schema: json!({"type": "object"}),
+        },
+        crate::message::ToolDefinition {
+            name: ToolName::new("broken").unwrap(),
+            description: "broken".to_owned(),
+            input_schema: json!("not an object"),
+        },
+    ]);
+    let error = build(&requested(), &request, &config(), false).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("tools[1].input_schema"));
+}
+
+#[test]
+fn empty_thinking_signatures_are_refused_on_read_and_not_replayed() {
+    let mut body = answer_body();
+    body["content"] = json!([{"type": "thinking", "thinking": "hmm", "signature": ""}]);
+    let error = parse(&body, "anthropic", &requested(), None).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+
+    let request = request(vec![
+        Message::user("hi"),
+        assistant([Part::Reasoning {
+            text: "hmm".to_owned(),
+            signature: Some(String::new()),
+            id: None,
+            source: Some("anthropic".to_owned()),
+        }]),
+    ]);
+    let prepared = build(&requested(), &request, &config(), false).unwrap();
+    assert_eq!(prepared.warnings.len(), 1);
+    assert_eq!(prepared.warnings[0].code, "reasoning_not_replayable");
+    assert_eq!(prepared.body["messages"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn temperature_top_p_and_json_schema_are_checked_before_the_wire() {
+    for (options, field) in [
+        (
+            MessagesOptions {
+                temperature: Some(-0.1),
+                ..MessagesOptions::default()
+            },
+            "temperature",
+        ),
+        (
+            MessagesOptions {
+                temperature: Some(f32::NAN),
+                ..MessagesOptions::default()
+            },
+            "temperature",
+        ),
+        (
+            MessagesOptions {
+                top_p: Some(1.1),
+                ..MessagesOptions::default()
+            },
+            "top_p",
+        ),
+        (
+            MessagesOptions {
+                top_p: Some(f32::INFINITY),
+                ..MessagesOptions::default()
+            },
+            "top_p",
+        ),
+    ] {
+        let error = build(&requested(), &with(options), &config(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{field}");
+        let expected = format!("options.anthropic/messages.{field}");
+        assert_eq!(error.field.as_deref(), Some(expected.as_str()));
+    }
+
+    let error = build(
+        &requested(),
+        &with(MessagesOptions {
+            output_format: Some(OutputFormat::JsonSchema {
+                schema: json!(["not", "an", "object"]),
+            }),
+            ..MessagesOptions::default()
+        }),
+        &config(),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(
+        error.field.as_deref(),
+        Some("options.anthropic/messages.output_format.schema")
+    );
+}
+
+#[test]
+fn custom_headers_cannot_replace_the_credential_or_version() {
+    let mut configured = config();
+    configured
+        .headers
+        .insert("x-api-key".to_owned(), "wrong".to_owned());
+    configured
+        .headers
+        .insert("anthropic-version".to_owned(), "wrong".to_owned());
+    configured
+        .headers
+        .insert("accept".to_owned(), "text/plain".to_owned());
+    configured
+        .headers
+        .insert("x-gateway".to_owned(), "yes".to_owned());
+    let headers = Anthropic::new(configured).unwrap().header_map().unwrap();
+    assert_eq!(headers["x-api-key"], "sk-ant-1");
+    assert_eq!(headers["anthropic-version"], "2026-10-21");
+    assert_eq!(headers["x-gateway"], "yes");
+    assert!(headers.get("accept").is_none(), "{headers:?}");
+}

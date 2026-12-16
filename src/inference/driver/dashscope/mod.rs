@@ -325,6 +325,10 @@ impl DashScope {
         for (name, value) in &self.config.headers {
             insert(&mut headers, name, value)?;
         }
+        // The request builder owns framing and content negotiation; a gateway header may not turn
+        // a JSON call into another encoding or collide with the route's accept header.
+        headers.remove("accept");
+        headers.remove("content-type");
         if let Some(workspace) = self.config.endpoint.workspace_header() {
             insert(&mut headers, "X-DashScope-WorkSpace", workspace.as_str())?;
         }

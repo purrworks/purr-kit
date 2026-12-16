@@ -220,7 +220,7 @@ fn an_image_comes_back_as_bytes_in_the_container_it_was_asked_for() {
     assert_eq!(response.finish, FinishReason::Stop);
     assert_eq!(
         response.outcome.usage.work_value(WorkKind::ImagesGenerated),
-        1
+        Some(1)
     );
 }
 
@@ -335,4 +335,212 @@ fn a_model_from_another_vendor_is_refused_by_both_image_routes() {
     .unwrap();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("model"));
+}
+
+#[test]
+fn image_option_ranges_are_checked_before_the_wire() {
+    for (options, field) in [
+        (
+            ImagesOptions {
+                n: Some(0),
+                ..ImagesOptions::default()
+            },
+            "n",
+        ),
+        (
+            ImagesOptions {
+                n: Some(11),
+                ..ImagesOptions::default()
+            },
+            "n",
+        ),
+        (
+            ImagesOptions {
+                output_compression: Some(101),
+                ..ImagesOptions::default()
+            },
+            "output_compression",
+        ),
+        (
+            ImagesOptions {
+                partial_images: Some(4),
+                ..ImagesOptions::default()
+            },
+            "partial_images",
+        ),
+    ] {
+        let error = generations(
+            &model(),
+            &request(vec![Message::user("a cat")]),
+            &config(),
+            &options,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{field}");
+        let expected = format!("options.openai/images.{field}");
+        assert_eq!(error.field.as_deref(), Some(expected.as_str()));
+    }
+
+    for (options, field) in [
+        (
+            ImageEditOptions {
+                n: Some(11),
+                ..ImageEditOptions::default()
+            },
+            "n",
+        ),
+        (
+            ImageEditOptions {
+                output_compression: Some(101),
+                ..ImageEditOptions::default()
+            },
+            "output_compression",
+        ),
+        (
+            ImageEditOptions {
+                partial_images: Some(4),
+                ..ImageEditOptions::default()
+            },
+            "partial_images",
+        ),
+    ] {
+        let mut message = one_image();
+        message.content.0.push(Part::Text {
+            text: "make it winter".to_owned(),
+        });
+        let error = edits(&model(), &request(vec![message]), &config(), &options)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{field}");
+        let expected = format!("options.openai/image-edit.{field}");
+        assert_eq!(error.field.as_deref(), Some(expected.as_str()));
+    }
+}
+
+#[test]
+fn a_mask_url_is_refused_at_the_mask_field() {
+    let mut message = one_image();
+    message.content.0.push(Part::Text {
+        text: "make it winter".to_owned(),
+    });
+    let error = edits(
+        &model(),
+        &request(vec![message]),
+        &config(),
+        &ImageEditOptions {
+            mask: Some(MediaSource::Url {
+                media_type: "image/png".to_owned(),
+                url: "https://example.com/mask.png".to_owned(),
+            }),
+            ..ImageEditOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(error.field.as_deref(), Some("options.mask"));
+}
+
+#[test]
+fn an_edit_image_error_names_its_content_coordinate_not_its_image_ordinal() {
+    let error = edits(
+        &model(),
+        &request(vec![Message {
+            role: Role::User,
+            content: Content::new([
+                Part::Text {
+                    text: "make it winter".to_owned(),
+                },
+                Part::Image {
+                    source: MediaSource::Url {
+                        media_type: "image/png".to_owned(),
+                        url: "https://example.com/a.png".to_owned(),
+                    },
+                },
+            ]),
+            metadata: None,
+        }]),
+        &config(),
+        &ImageEditOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(error.field.as_deref(), Some("messages[0].content[1]"));
+}
+
+#[test]
+fn an_edit_with_an_empty_or_invalid_media_type_is_refused_by_coordinate() {
+    for media_type in ["", "not a media type"] {
+        let error = edits(
+            &model(),
+            &request(vec![Message {
+                role: Role::User,
+                content: Content::new([
+                    Part::Image {
+                        source: MediaSource::Inline {
+                            media_type: media_type.to_owned(),
+                            bytes: vec![1, 2, 3],
+                        },
+                    },
+                    Part::Text {
+                        text: "colour it".to_owned(),
+                    },
+                ]),
+                metadata: None,
+            }]),
+            &config(),
+            &ImageEditOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{media_type:?}");
+        assert_eq!(
+            error.field.as_deref(),
+            Some("messages[0].content[0]"),
+            "{media_type:?}"
+        );
+    }
+}
+
+#[test]
+fn empty_inline_image_bytes_are_refused() {
+    let error = edits(
+        &model(),
+        &request(vec![Message {
+            role: Role::User,
+            content: Content::new([
+                Part::Image {
+                    source: MediaSource::Inline {
+                        media_type: "image/png".to_owned(),
+                        bytes: Vec::new(),
+                    },
+                },
+                Part::Text {
+                    text: "colour it".to_owned(),
+                },
+            ]),
+            metadata: None,
+        }]),
+        &config(),
+        &ImageEditOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("messages[0].content[0]"));
+}
+
+#[test]
+fn a_single_empty_base64_or_url_answer_is_unusable() {
+    for data in [json!([{"b64_json": ""}]), json!([{"url": ""}])] {
+        let mut body = answer();
+        body["data"] = data;
+        let error = parse(&body, &ModelRef::new("openai/x").unwrap(), None, None)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("data[0]"));
+    }
 }

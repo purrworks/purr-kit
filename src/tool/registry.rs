@@ -42,9 +42,10 @@ use super::source::Source;
 
 /// Advisory, execution-relevant metadata.
 ///
-/// Every field is a claim. `mutates_state: false` is the conservative direction: a caller that does not
-/// know better should assume a tool **may** mutate state, so a retry is unsafe.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// Every field is a claim, and the default is the conservative claim: a tool that declares nothing
+/// is assumed to **may** mutate state (`mutates_state: true`), so a caller does not retry it, and to
+/// have no timeout of its own (`self_timeout: false`), so a supervisor imposes one.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToolMeta {
     /// Calls per minute this tool can sustain. Absent means no claim.
     ///
@@ -54,6 +55,16 @@ pub struct ToolMeta {
     pub mutates_state: bool,
     /// Whether it already bounds its own execution time, so a supervisor need not impose one.
     pub self_timeout: bool,
+}
+
+impl Default for ToolMeta {
+    fn default() -> Self {
+        Self {
+            rate_limit_per_minute: None,
+            mutates_state: true,
+            self_timeout: false,
+        }
+    }
 }
 
 /// One tool an application offers.
@@ -198,6 +209,9 @@ impl Registry {
     /// captured at its own moment, a swap can also put an older listing over a newer one for one source.
     /// That is left to heal on the next refresh rather than prevented here: ordering two callers who both
     /// asked is a sequence number kept for a race the caller created.
+    ///
+    /// The report is about source listings: tools added or replaced through [`register`](Registry::register)
+    /// or [`extend`](Registry::extend) are published immediately and are not named in the report.
     pub async fn refresh(&self) -> Refresh {
         // A span rather than an event: the fact is the interval, and a refresh that takes eight
         // seconds because one source's network is slow is invisible in `Refresh`, which names what
@@ -334,11 +348,12 @@ impl Registry {
         results
     }
 
-    /// What a tool claims about itself, when it makes any claim.
+    /// What a tool claims about itself.
     ///
-    /// The registry does not act on these: a rate limit is a caller's limiter to enforce, and
-    /// `mutates_state` is a caller's decision about whether a retry is safe. Exposing them here is
-    /// what keeps the declarations from being write-only.
+    /// `None` only when no tool answers to the name; a served tool always has a meta, and one that
+    /// declared nothing carries the conservative default: it may mutate state, has no timeout of its
+    /// own, and claims no rate limit. The registry does not act on these: a rate limit is a caller's
+    /// limiter to enforce, and `mutates_state` is a caller's decision about whether a retry is safe.
     #[must_use]
     pub fn meta(&self, name: &str) -> Option<ToolMeta> {
         // A string no `ToolName` can hold is a name no tool can be registered under.
@@ -634,18 +649,20 @@ fn difference(local: &Local, previous: &Snapshot, next: &Snapshot) -> Refresh {
     let before = serving(local, previous);
     let after = serving(local, next);
 
+    let mut failed: Vec<SourceFailure> = next
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.listing {
+            Listing::Failed(error) => Some(SourceFailure {
+                source: entry.source.clone(),
+                error: error.clone(),
+            }),
+            Listing::Never | Listing::Succeeded => None,
+        })
+        .collect();
+    failed.sort_by(|left, right| left.source.cmp(&right.source));
     let mut refresh = Refresh {
-        failed: next
-            .entries
-            .iter()
-            .filter_map(|entry| match &entry.listing {
-                Listing::Failed(error) => Some(SourceFailure {
-                    source: entry.source.clone(),
-                    error: error.clone(),
-                }),
-                Listing::Never | Listing::Succeeded => None,
-            })
-            .collect(),
+        failed,
         ..Refresh::default()
     };
 

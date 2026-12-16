@@ -275,10 +275,12 @@ impl Run {
     }
 
     /// Keep the one answer the child's exit produced, for every handle that asks for it later.
+    ///
+    /// A poisoned lock is not a fact about the exit, so the value is written through the poison
+    /// rather than dropped: losing it would make every later `wait` park forever on a task that
+    /// already ended.
     fn record(&self, outcome: io::Result<SessionExit>) {
-        if let Ok(mut exit) = self.exit.lock() {
-            *exit = Some(outcome);
-        }
+        *self.exit.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
         let _ = self.changes.send(());
     }
 
@@ -496,5 +498,19 @@ mod tests {
 
         let exit = run.exit().ok().flatten().and_then(|exit| exit.code);
         assert_eq!(exit, Some(0), "a poisoned lock must not hide an exit");
+
+        // And a record that arrives after the poison must still be kept, or the wait that asks for
+        // it would park forever.
+        run.record(Ok(SessionExit {
+            code: Some(9),
+            signal: None,
+            reason: ExitReason::Exited,
+        }));
+        let exit = run.exit().ok().flatten().and_then(|exit| exit.code);
+        assert_eq!(
+            exit,
+            Some(9),
+            "a poisoned lock must not drop a recorded exit"
+        );
     }
 }

@@ -14,7 +14,11 @@ pub enum MediaSource {
     },
     /// A URL the consumer fetches.
     Url {
-        /// The media type, when known before fetching.
+        /// The media type to assume for the payload.
+        ///
+        /// Required because a consumer decides what to do with the URL before fetching it; a wire
+        /// that names no type for a link uses `application/octet-stream`, the statement that these
+        /// are bytes and nothing more specific is known.
         media_type: String,
         /// Where it lives.
         url: String,

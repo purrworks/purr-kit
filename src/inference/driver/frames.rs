@@ -134,6 +134,9 @@ pub(crate) struct ResponseStream<Assembler, S> {
     /// change that no returned value reports.
     frames: u64,
     bytes: u64,
+    /// The first stream-level failure, so `result` reports what ended the stream rather than the
+    /// truncation that followed it.
+    failure: Option<Error>,
 }
 
 impl<Assembler, S: Source> ResponseStream<Assembler, S> {
@@ -146,6 +149,7 @@ impl<Assembler, S: Source> ResponseStream<Assembler, S> {
             ended: false,
             frames: 0,
             bytes: 0,
+            failure: None,
         }
     }
 
@@ -161,6 +165,14 @@ impl<Assembler, S: Source> ResponseStream<Assembler, S> {
             bytes = self.bytes,
             "driver.stream.ended"
         );
+    }
+
+    /// Keep the first stream-level failure, because it explains everything after it.
+    fn fail(&mut self, error: Error) -> Error {
+        if self.failure.is_none() {
+            self.failure = Some(error.clone());
+        }
+        error
     }
 }
 
@@ -185,11 +197,13 @@ where
             let frame = match timeout(self.idle, self.source.next()).await {
                 Err(_) => {
                     self.finish();
-                    return Some(Err(Error::new(
-                        ErrorKind::Timeout,
-                        format!("the stream said nothing for {:?}", self.idle),
-                    )
-                    .at("stream")));
+                    return Some(Err(self.fail(
+                        Error::new(
+                            ErrorKind::Timeout,
+                            format!("the stream said nothing for {:?}", self.idle),
+                        )
+                        .at("stream"),
+                    )));
                 }
                 Ok(frame) => frame,
             };
@@ -200,7 +214,7 @@ where
                 Ok(event) if event.data == "[DONE]" => {
                     if let Err(error) = self.assembler.done() {
                         self.finish();
-                        return Some(Err(error));
+                        return Some(Err(self.fail(error)));
                     }
                     if let Some(event) = self.assembler.drain() {
                         return Some(event);
@@ -220,7 +234,7 @@ where
                         Ok(None) => continue,
                         Err(error) => {
                             self.finish();
-                            return Some(Err(error));
+                            return Some(Err(self.fail(error)));
                         }
                     }
                 }
@@ -231,7 +245,7 @@ where
                     return if self.assembler.settled() {
                         None
                     } else {
-                        Some(Err(error))
+                        Some(Err(self.fail(error)))
                     };
                 }
             }
@@ -239,7 +253,18 @@ where
     }
 
     fn result(self: Box<Self>) -> Result<GenerateResponse> {
-        StreamAssembler::result(Box::new(self.assembler))
+        let ResponseStream {
+            assembler, failure, ..
+        } = *self;
+        match failure {
+            // A stream-level failure ended the stream before the answer could be trusted, so it wins
+            // over whatever the assembler would have produced.
+            Some(error) => {
+                drop(assembler);
+                Err(error)
+            }
+            None => StreamAssembler::result(Box::new(assembler)),
+        }
     }
 
     async fn close(self: Box<Self>) {}
@@ -427,5 +452,60 @@ mod tests {
         let mut stream = ResponseStream::new(Answer, Ended, Duration::from_secs(1));
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.kind, ErrorKind::Truncated);
+    }
+
+    /// A source that fails with an error of its own, so the loop can be shown preserving it.
+    struct Broken;
+
+    impl Source for Broken {
+        fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Event>> + Send + '_>> {
+            Box::pin(async {
+                Err(Error::new(ErrorKind::Unavailable, "the connection dropped").at("stream"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_timeout_is_the_error_result_reports() {
+        let mut stream = ResponseStream::new(Answer, Never, Duration::from_millis(50));
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert_eq!(Box::new(stream).result().unwrap_err(), error);
+    }
+
+    #[tokio::test]
+    async fn a_source_failure_is_the_error_result_reports() {
+        let mut stream = ResponseStream::new(Answer, Broken, Duration::from_secs(1));
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unavailable);
+        assert_eq!(Box::new(stream).result().unwrap_err(), error);
+    }
+
+    #[tokio::test]
+    async fn an_assembler_failure_is_the_error_result_reports() {
+        struct Refusing;
+
+        impl StreamAssembler for Refusing {
+            fn apply(&mut self, _data: &str) -> Result<Option<StreamEvent>> {
+                Err(Error::new(ErrorKind::Unusable, "a malformed frame").at("event"))
+            }
+
+            fn settled(&self) -> bool {
+                false
+            }
+
+            fn result(self: Box<Self>) -> Result<GenerateResponse> {
+                Err(Error::new(ErrorKind::Truncated, "assembled too late").at("stream"))
+            }
+        }
+
+        let frames = vec![Event {
+            data: "one".to_owned(),
+            ..Event::default()
+        }];
+        let mut stream = ResponseStream::new(Refusing, List::new(frames), Duration::from_secs(1));
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(Box::new(stream).result().unwrap_err(), error);
     }
 }

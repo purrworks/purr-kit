@@ -342,3 +342,14 @@ async fn a_silent_speech_stream_is_a_timeout() {
     assert_eq!(error.field.as_deref(), Some("stream"));
     assert!(stream.next().await.is_none());
 }
+
+#[tokio::test]
+async fn a_frame_with_a_malformed_envelope_is_refused() {
+    let mut stream = stream(vec![json!({
+        "data": {"audio": "0001", "status": 1},
+        "base_resp": {"status_code": "0", "status_msg": ""}
+    })]);
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("event.base_resp.status_code"));
+}
