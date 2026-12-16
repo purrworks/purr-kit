@@ -81,8 +81,16 @@ impl<Vendor: self::Vendor> Config<Vendor> {
             ))
             .at("endpoint.base_url"));
         }
-        if self.vendor.as_deref().is_some_and(str::is_empty) {
-            return Err(Error::invalid("a vendor label cannot be empty").at("vendor"));
+        if let Some(vendor) = self.vendor.as_deref() {
+            if vendor.is_empty() {
+                return Err(Error::invalid("a vendor label cannot be empty").at("vendor"));
+            }
+            if vendor.contains('/') {
+                return Err(
+                    Error::invalid("a vendor label cannot contain `/`, it is the first half of a                                    `ModelRef`")
+                    .at("vendor"),
+                );
+            }
         }
         if self.timeout.is_zero() {
             return Err(Error::invalid("a timeout of zero refuses every call").at("timeout"));
@@ -256,6 +264,18 @@ mod tests {
     fn an_empty_vendor_label_is_refused_rather_than_read_as_the_default() {
         let config = Config {
             vendor: Some(String::new()),
+            ..config()
+        };
+        assert_eq!(
+            config.validate().unwrap_err().field.as_deref(),
+            Some("vendor")
+        );
+    }
+
+    #[test]
+    fn a_vendor_label_with_a_slash_is_refused_because_it_cannot_match_a_model_ref() {
+        let config = Config {
+            vendor: Some("team/openai".to_owned()),
             ..config()
         };
         assert_eq!(

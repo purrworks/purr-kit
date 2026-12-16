@@ -1,5 +1,3 @@
-//! What a call names, what a model declares, and what it cost.
-//!
 //! What a call names, what a model declares, what comes back, and what it cost.
 //!
 //! A call names a model ([`id`]); the model declares what it can do ([`model`]); a driver's own options

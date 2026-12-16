@@ -636,4 +636,18 @@ mod tests {
         let error = build(&model(), &request, &config(), false).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("options"));
     }
+
+    #[test]
+    fn a_model_from_another_vendor_is_refused() {
+        let wrong = ModelRef::new("openai/speech-2.8-hd").unwrap();
+        let error = build(
+            &wrong,
+            &request("say this", SpeechOptions::new("voice")),
+            &config(),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("model"));
+    }
 }

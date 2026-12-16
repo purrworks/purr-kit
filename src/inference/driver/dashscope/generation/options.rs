@@ -2,9 +2,9 @@
 //!
 //! One type for the one endpoint: every conversation — prose, a picture, an audio clip, a video or a
 //! file — posts to the same native resource, so there is no route for an option to select. Fields a
-//! [`ModelRequest`](crate::inference::ModelRequest) already carries — `model`, `messages`,
-//! `instructions`, `tools` and `max_output_tokens` — are not repeated here: one fact with two homes is
-//! one fact that can disagree with itself.
+//! [`ModelRequest`](crate::inference::ModelRequest) already carries — `messages`, `instructions`,
+//! `tools` and `max_output_tokens` — are not repeated here, and the model is the call's first
+//! argument: one fact with two homes is one fact that can disagree with itself.
 
 use std::collections::BTreeMap;
 

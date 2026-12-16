@@ -395,4 +395,12 @@ mod tests {
         let error = build(&model(), &request, &config()).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("messages[0].content"));
     }
+
+    #[test]
+    fn a_model_from_another_vendor_is_refused() {
+        let wrong = ModelRef::new("openai/qwen-image").unwrap();
+        let error = build(&wrong, &request(Content::text("a cat")), &config()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("model"));
+    }
 }

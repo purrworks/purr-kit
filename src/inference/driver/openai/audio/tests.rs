@@ -574,3 +574,29 @@ fn an_empty_timestamp_list_is_still_a_report() {
     let response = transcription(&body, &model(), None).unwrap();
     assert!(matches!(response.message.content.0[1], Part::Data { .. }));
 }
+
+#[test]
+fn a_model_from_another_vendor_is_refused_by_both_audio_routes() {
+    let wrong = ModelRef::new("azure/gpt-4o-mini-tts").unwrap();
+    let error = speech_request(
+        &wrong,
+        &request(vec![Message::user("hello")]),
+        &config(),
+        &AudioSpeechOptions::new(Voice::Alloy),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("model"));
+
+    let error = transcription_request(
+        &wrong,
+        &request(vec![Message::user("hello")]),
+        &config(),
+        &AudioTranscriptionOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("model"));
+}

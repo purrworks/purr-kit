@@ -310,3 +310,29 @@ fn a_call_that_names_one_image_route_gets_it() {
     edit.options.insert(ImageEditOptions::default());
     assert_eq!(named(&edit).unwrap(), Some(Named::Edit));
 }
+
+#[test]
+fn a_model_from_another_vendor_is_refused_by_both_image_routes() {
+    let wrong = ModelRef::new("azure/gpt-image-1").unwrap();
+    let error = generations(
+        &wrong,
+        &request(vec![Message::user("a cat")]),
+        &config(),
+        &ImagesOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("model"));
+
+    let error = edits(
+        &wrong,
+        &request(vec![Message::user("a cat")]),
+        &config(),
+        &ImageEditOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("model"));
+}

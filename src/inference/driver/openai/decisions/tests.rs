@@ -422,3 +422,17 @@ fn a_body_that_names_no_model_falls_back_to_the_one_the_call_named() {
     let parsed = parse_body(&body, &[question(QuestionKind::Predicate)]).unwrap();
     assert_eq!(parsed.model, model());
 }
+
+#[test]
+fn a_model_from_another_vendor_is_refused_at_the_model() {
+    let wrong = ModelRef::new("azure/gpt-6-luna").unwrap();
+    let error = build(
+        &wrong,
+        &request(questions()),
+        &config(),
+        &DecisionsOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("model"));
+}

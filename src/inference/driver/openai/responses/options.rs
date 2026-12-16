@@ -6,9 +6,9 @@
 //! `docs/plans/03-openai-dtos.md` §1 for the wire list this was transcribed from.
 //!
 //! Fields that a [`ModelRequest`](crate::inference::ModelRequest) already carries are not here:
-//! `model`, `input`, `instructions`, `tools` and `max_output_tokens` are the request's, and repeating
-//! them would give one fact two homes. Everything below is a knob the crate has no vocabulary for and
-//! therefore cannot own.
+//! `messages`, `instructions`, `tools` and `max_output_tokens` are the request's, and the model is
+//! the call's first argument; repeating them would give one fact two homes. Everything below is a
+//! knob the crate has no vocabulary for and therefore cannot own.
 
 use std::collections::BTreeMap;
 
