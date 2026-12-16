@@ -21,13 +21,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use purr_kit::error::ErrorKind;
+#[cfg(unix)]
+use purr_kit::sandbox::SessionStream;
 use purr_kit::sandbox::host::local::Local;
 use purr_kit::sandbox::host::remote::{Remote, RemoteTarget};
 use purr_kit::sandbox::proto::Credential;
 use purr_kit::sandbox::serve::Endpoint;
 use purr_kit::sandbox::{
     Backend, Confine, ExitReason, NetMode, NetPolicy, Sandbox, Session, SessionExit, SessionSpec,
-    SessionStream,
 };
 use tokio::net::{TcpListener, TcpStream};
 
