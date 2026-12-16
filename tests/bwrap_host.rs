@@ -112,6 +112,26 @@ fn read_only() -> Confine {
     }
 }
 
+/// One request to the bridge's loopback port, carrying the token the sandbox's `HTTP_PROXY` names.
+///
+/// The token comes from the proxy URL bwrap put in the sandbox's environment, and the credential is
+/// its `Basic` encoding. `base64` is resolved on the host and named by absolute path because the
+/// session's environment carries no `PATH`.
+fn request_through_bridge(port: u16, socat: &Path, base64: &Path) -> String {
+    format!(
+        concat!(
+            "token=${{HTTP_PROXY#http://}}; token=${{token%@*}}; ",
+            "credential=$(printf '%s:' \"$token\" | {}); ",
+            "printf 'GET http://127.0.0.1:{port}/ HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\n",
+            "Proxy-Authorization: Basic %s\\r\\nConnection: close\\r\\n\\r\\n' \"$credential\" | ",
+            "{} - TCP:127.0.0.1:18080"
+        ),
+        quote(base64),
+        quote(socat),
+        port = port
+    )
+}
+
 async fn open(confine: &Confine) -> Arc<dyn SessionManager> {
     Sandbox::new(Bwrap::new())
         .open(confine)
@@ -250,6 +270,9 @@ async fn an_allow_list_relays_through_the_sandboxed_bridge() {
     let Some(socat) = skip("socat") else {
         return;
     };
+    let Some(base64) = skip("base64") else {
+        return;
+    };
     let (port, received) = origin();
     let confine = Confine {
         net: NetPolicy {
@@ -263,10 +286,7 @@ async fn an_allow_list_relays_through_the_sandboxed_bridge() {
 
     // The client is the bridge's other half: a request to the proxy's loopback port, written from
     // inside the network namespace, is what a real caller does.
-    let script = format!(
-        "printf 'GET http://127.0.0.1:{port}/ HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n' | {} - TCP:127.0.0.1:18080",
-        quote(&socat)
-    );
+    let script = request_through_bridge(port, &socat, &base64);
     let (code, stdout, stderr) = run(&manager, "bridge", &["sh", "-c", script.as_str()]).await;
     manager.close().await.unwrap();
 
@@ -287,6 +307,9 @@ async fn a_first_outbound_request_finds_the_bridge_listening() {
     let Some(socat) = skip("socat") else {
         return;
     };
+    let Some(base64) = skip("base64") else {
+        return;
+    };
     let (port, received) = origin();
     let confine = Confine {
         net: NetPolicy {
@@ -300,10 +323,7 @@ async fn a_first_outbound_request_finds_the_bridge_listening() {
 
     // One attempt, as the command's first action: a bridge that is still binding its listener
     // answers ECONNREFUSED here, and no retry hides it.
-    let script = format!(
-        "printf 'GET http://127.0.0.1:{port}/ HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n' | {} - TCP:127.0.0.1:18080",
-        quote(&socat)
-    );
+    let script = request_through_bridge(port, &socat, &base64);
     let (code, stdout, stderr) =
         run(&manager, "first-request", &["sh", "-c", script.as_str()]).await;
     manager.close().await.unwrap();

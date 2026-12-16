@@ -35,7 +35,8 @@ use state::State;
 ///
 /// One endpoint owns the boundaries and sessions every connection reaches, so a client opens a
 /// boundary over one connection and starts a session on the next; the endpoint is the scope a
-/// boundary lives in, and the [`Identity`] it was served as is the scope that may reach it.
+/// boundary lives in — it outlives the connection that opened it, but not an endpoint restart — and
+/// the [`Identity`] it was served as is the scope that may reach it.
 pub struct Endpoint<B> {
     state: Arc<State<B>>,
 }

@@ -9,6 +9,9 @@ use super::Identity;
 use crate::sandbox::{Backend, Confine, Sandbox, Session, SessionExit, SessionManager};
 
 /// Everything one endpoint owns across connections.
+///
+/// A boundary lives here, in the endpoint process's memory: it outlives the connection that opened
+/// it, so a reconnecting client can name the same id, and does not outlive an endpoint restart.
 pub(super) struct State<B> {
     pub(super) sandbox: Sandbox<B>,
     pub(super) credential: Credential,

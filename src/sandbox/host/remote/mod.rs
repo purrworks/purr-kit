@@ -13,8 +13,10 @@
 //! endpoint's own claims rather than a guess made locally.
 //!
 //! What it promises is the seam and no more: sessions, their output by cursor, their writes, their
-//! exit. It does not promise that two clients see each other's sessions, that a boundary outlives the
-//! connection that opened it, or that a token is verified by anything other than the endpoint.
+//! exit. A boundary lives in the endpoint process's memory, so it outlives the connection that opened
+//! it — a reconnecting client can use the existing boundary id — but not a restart of the endpoint.
+//! It does not promise that two clients see each other's sessions, or that a token is verified by
+//! anything other than the endpoint.
 
 mod manager;
 mod session;

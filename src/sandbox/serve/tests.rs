@@ -540,11 +540,20 @@ async fn a_boundary_is_opened_closed_and_answered_by_id() {
     let again = open(&endpoint, "build").await;
     assert_eq!(status(&again), 409);
     assert_eq!(failure(&again).field.as_deref(), Some("id"));
-    assert_eq!(calls.boundary_closes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        calls.boundaries.lock().unwrap().len(),
+        1,
+        "a taken id opened another backend boundary"
+    );
+    assert_eq!(
+        calls.boundary_closes.load(Ordering::Relaxed),
+        0,
+        "a taken id opened a manager only to close it"
+    );
 
     let closed = call(&endpoint, &request("DELETE", "/v1/boundaries/build", "")).await;
     assert_eq!(status(&closed), 204);
-    assert_eq!(calls.boundary_closes.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.boundary_closes.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -925,8 +934,9 @@ async fn a_close_does_not_remove_the_session_that_replaced_it() {
     );
 }
 
-/// A boundary another identity opened does not exist as far as this one can tell, so every route
-/// that names it answers the same refusal and nothing reaches the backend.
+/// A boundary another identity opened is not reachable under this one: every route that names it
+/// answers `403` before reaching the backend. Opening under the taken id is the exception — a
+/// conflict for every identity rather than a refusal of ownership.
 #[tokio::test]
 async fn an_identity_cannot_name_another_identitys_boundary() {
     let (endpoint, calls) = endpoint();
@@ -972,6 +982,19 @@ async fn an_identity_cannot_name_another_identitys_boundary() {
         assert_eq!(error.kind, "denied", "{method} {path}");
         assert_eq!(error.field.as_deref(), Some("id"), "{method} {path}");
     }
+
+    // Opening another boundary under the same id is not a 403 but a conflict: the id is taken for
+    // every identity, and the conflict is answered without asking the backend to open another
+    // manager.
+    let taken = open_as(&endpoint, b(), "build").await;
+    assert_eq!(status(&taken), 409, "{taken}");
+    assert_eq!(failure(&taken).kind, "conflict");
+    assert_eq!(failure(&taken).field.as_deref(), Some("id"));
+    assert_eq!(
+        calls.boundaries.lock().unwrap().len(),
+        1,
+        "a conflicting open reached the backend"
+    );
 
     // Reading the owner's own state proves the refusals were a policy, not a broken endpoint.
     let state = call_as(&endpoint, a(), &request("GET", session, "")).await;

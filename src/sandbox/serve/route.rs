@@ -220,6 +220,15 @@ async fn open_boundary<B: Backend + 'static>(
     {
         return failure(&error);
     }
+    // An id that is already open is refused before the backend is asked, so a conflict does not open
+    // a manager only to close it. The check is repeated under the lock after opening because another
+    // request can claim the same id while this one is awaiting the backend.
+    if let Some(id) = &id {
+        let boundaries = state.boundaries.lock().await;
+        if boundaries.contains_key(id) {
+            return failure(&boundary_already_open(id));
+        }
+    }
     let manager = match state.sandbox.open(&confine).await {
         Ok(manager) => manager,
         Err(error) => return failure(&error),
@@ -229,13 +238,7 @@ async fn open_boundary<B: Backend + 'static>(
         Some(id) if boundaries.contains_key(&id) => {
             drop(boundaries);
             let _ = manager.close().await;
-            return failure(
-                &Error::new(
-                    ErrorKind::Conflict,
-                    format!("boundary {id:?} is already open"),
-                )
-                .at("id"),
-            );
+            return failure(&boundary_already_open(&id));
         }
         Some(id) => id,
         None => loop {
@@ -602,6 +605,14 @@ async fn owns<B: Backend + 'static>(
 
 fn not_found_boundary(id: &str) -> Error {
     not_found_boundary_at(id, "id")
+}
+
+fn boundary_already_open(id: &str) -> Error {
+    Error::new(
+        ErrorKind::Conflict,
+        format!("boundary {id:?} is already open"),
+    )
+    .at("id")
 }
 
 fn not_found_boundary_at(id: &str, field: &str) -> Error {

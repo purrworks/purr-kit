@@ -119,28 +119,34 @@ for one `Sandbox`. The promise is the `Backend`, `SessionManager` and `Session` 
 beyond it: a boundary opened, sessions started in it, output read by cursor, input written, an exit,
 and a close.
 
-What the pair does not promise is a decision rather than an omission, and each absence is named here
-because a caller who assumed it is the one it would surprise:
+What the pair does and does not promise is a decision rather than an omission, and each limit is
+named here because a caller who assumed it is the one it would surprise:
 
-- **A boundary does not outlive the connection that opened it.** It lives in the endpoint's memory,
-  so a restart of the server loses it and a client that reconnects has to open another.
+- **A boundary lives in the endpoint's process memory, not in the connection that opened it.** It
+  outlives that connection, so a client that reconnects can use the existing boundary id; it does
+  not outlive a restart of the endpoint process, which loses every boundary and makes the client
+  open another.
 - **One identity does not reach another's boundary or sessions.** A boundary records the identity that
-  opened it, a session belongs to its boundary's owner, and every route that names either answers
-  `403` to another identity before the route's own rules run. `SessionManager::list` still answers
-  with an empty list because the protocol has no route that lists sessions — the seam's own word for
-  "no reliable source" rather than a claim that none is running. A start that outlives its boundary is
-  refused and the process closed, rather than registered under the boundary that replaced it: a close
-  removes its entry before awaiting, so an id can change hands while a process is being started, and
-  what is compared is the manager that was authorized, not the id.
+  opened it, a session belongs to its boundary's owner, and a route naming an existing boundary or
+  session answers `403` to another identity before the route's own rules run. Opening a boundary is
+  the exception: `POST /v1/boundaries` with an id that is already open answers `409` to every caller,
+  owner or not, because that id is a conflict rather than a way to reach the boundary behind it.
+  `SessionManager::list` still answers with an empty list because the protocol has no route that
+  lists sessions — the seam's own word for "no reliable source" rather than a claim that none is
+  running. A start that outlives its boundary is refused and the process closed, rather than
+  registered under the boundary that replaced it: a close removes its entry before awaiting, so an
+  id can change hands while a process is being started, and what is compared is the manager that was
+  authorized, not the id.
 - **The wire is not a security boundary by itself.** The endpoint compares a bearer token when it is
   given one, and plain HTTP is refused off loopback because a token and a boundary request must not
   cross a network in the clear; TLS, if it is wanted, is the caller's, by handing `Endpoint::serve_as`
   a stream it wrapped itself. A Unix socket's peer credentials are likewise the server half's
   caller's business, because `serve_as` is given bytes and no peer. What the endpoint does keep is
-  ownership: a connection serves as the `Identity` its caller named, and another identity's boundary
-  is refused with `403` rather than hidden, because hiding it would be a second policy and `401` is
-  the gateway's answer to a request that never reached here. A deployed endpoint is authenticated by
-  the gateway in front of it; `Credential` is for a client on the same machine.
+  ownership: a connection serves as the `Identity` its caller named, and a route naming another
+  identity's boundary or session is refused with `403` rather than hidden, because hiding it would be
+  a second policy and `401` is the gateway's answer to a request that never reached here. A deployed
+  endpoint is authenticated by the gateway in front of it; `Credential` is for a client on the same
+  machine.
 - **A pty, a deadline and a disk ceiling are still the far host's to refuse.** The protocol carries
   the same `SessionSpec` and `Confine` the in-process hosts take, so a session the endpoint's host
   cannot run is refused there, with the same `kind` a local caller would see.
@@ -153,21 +159,23 @@ caller passed, and the endpoint checks it twice — `can_enforce` before it open
 runs is a check an older caller can skip.
 
 Ids are the endpoint's to assign when a request names none, and the caller's when it does; a second
-boundary or session with a taken id is a conflict. A write is one request per write, which is what
-makes it atomic at the seam: the body either arrived whole or it did not arrive, and nothing a caller
-does afterwards can change what was written. Output is the same page the in-process hosts return —
-chunks, the cursor past them, `dropped_before`, `tail_lost` and `eof` — and a page larger than one
-answer's 64 KiB is refused by the encoder rather than split by the transport, because the reader's
-cursor is the only thing that says what it has seen. `wait` polls the session's state with a short
-backoff, because the seam has no watch channel to subscribe to over a wire.
+boundary or session with a taken id is a conflict; for a boundary, every identity gets `409` at `id`.
+A write is one request per write, which is what makes it atomic at the seam: the body either arrived
+whole or it did not arrive, and nothing a caller does afterwards can change what was written. Output
+is the same page the in-process hosts return — chunks, the cursor past them, `dropped_before`,
+`tail_lost` and `eof` — and a page larger than one answer's 64 KiB is refused by the encoder rather
+than split by the transport, because the reader's cursor is the only thing that says what it has
+seen. `wait` polls the session's state with a short backoff, because the seam has no watch channel
+to subscribe to over a wire.
 
 ## Serving one
 
 An `Endpoint` serves one connection, not a listener: `Endpoint::serve_as` takes a stream the
 caller accepted and the `Identity` its accept loop authenticated, and returns when that
-connection ends. The listener, the accept loop, TLS and signals are therefore the
-application's, and so is a Unix socket's peer credentials, because the endpoint is given
-bytes and no peer. A deployed endpoint is authenticated by the gateway in front of it;
-`Credential` is for a client on the same machine, by a loopback token or a socket's peer
-credentials. [examples/serve](../examples/serve/) writes the accept loop out once: socket
-hygiene, one identity per peer, and shutdown.
+connection ends. That connection ending does not end the endpoint: the boundaries and sessions opened
+through it stay reachable from later connections until they are closed or the endpoint process ends.
+The listener, the accept loop, TLS and signals are therefore the application's, and so is a Unix
+socket's peer credentials, because the endpoint is given bytes and no peer. A deployed endpoint is
+authenticated by the gateway in front of it; `Credential` is for a client on the same machine, by a
+loopback token or a socket's peer credentials. [examples/serve](../examples/serve/) writes the accept
+loop out once: socket hygiene, one identity per peer, and shutdown.
