@@ -62,6 +62,25 @@ fn shell(script: &str) -> Vec<String> {
     }
 }
 
+/// A program's path on the test host, because the session's cleared environment has no `PATH`.
+#[cfg(unix)]
+fn program(name: &str) -> String {
+    let on_path = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|directory| directory.join(name))
+            .find(|candidate| candidate.is_file())
+    });
+    let found = on_path.or_else(|| {
+        ["/bin", "/usr/bin"]
+            .iter()
+            .map(|directory| std::path::Path::new(directory).join(name))
+            .find(|candidate| candidate.is_file())
+    });
+    found
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_owned())
+}
+
 /// A command line that copies its input to its output, so a test can see what it wrote arrive.
 fn echo_stdin() -> Vec<String> {
     if cfg!(unix) {
@@ -263,7 +282,10 @@ async fn a_page_of_many_interleaved_chunks_is_split_across_answers() {
     within(async {
         // Alternating streams with a pause between writes keeps each write in its own chunk, so the
         // session holds more than one page's worth of chunks while carrying only a few hundred bytes.
-        let script = r#"i=0; while [ "$i" -lt 100 ]; do printf a; sleep 0.005; printf b >&2; sleep 0.005; i=$((i+1)); done"#;
+        let sleep = program("sleep");
+        let script = format!(
+            r#"i=0; while [ "$i" -lt 100 ]; do printf a; {sleep} 0.005; printf b >&2; {sleep} 0.005; i=$((i+1)); done"#
+        );
         let address = serve(Sandbox::new(Local::new()), Credential::None).await;
         let remote = Remote::connect(RemoteTarget::tcp(&address).unwrap(), Credential::None)
             .await
@@ -272,7 +294,7 @@ async fn a_page_of_many_interleaved_chunks_is_split_across_answers() {
             .open(&Confine::default())
             .await
             .unwrap();
-        let session = manager.start(spec(shell(script))).await.unwrap();
+        let session = manager.start(spec(shell(&script))).await.unwrap();
 
         let mut after = 0;
         let mut pages = 0;
