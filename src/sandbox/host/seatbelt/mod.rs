@@ -19,8 +19,9 @@
 //! write list means every path the boundary can see is writable. The runtime paths in
 //! [`Seatbelt::base_paths`] are also required to be covered by `Confine::files.read`: a narrowed
 //! boundary cannot quietly gain `/usr` behind the caller's back, and a read list that omits a
-//! runtime path is refused at `open` rather than at the first command. [`Files::read_only`]
-//! accepts the runtime reads without accepting a single write.
+//! runtime path is refused at `open` rather than at the first command.
+//! [`Files::read_only`](crate::sandbox::Files::read_only) accepts the runtime reads without
+//! accepting a single write.
 //!
 //! A root is written into the profile as the caller spelled it, and the kernel matches resolved
 //! paths, so a root named through a symlink (macOS spells `/tmp` as `/private/tmp`) grants the
