@@ -87,7 +87,6 @@ fn the_provider_reports_every_route_this_driver_declares() {
 #[test]
 fn an_image_output_without_image_options_is_refused_rather_than_guessed() {
     let request = ModelRequest {
-        model: Some(crate::inference::ModelRef::new("openai/gpt-image-1").unwrap()),
         output: Some(crate::inference::Output::Image),
         ..ModelRequest::default()
     };
@@ -99,7 +98,6 @@ fn an_image_output_without_image_options_is_refused_rather_than_guessed() {
 #[test]
 fn image_options_alone_name_the_route_because_output_silent_is_not_output_text() {
     let mut request = ModelRequest {
-        model: Some(crate::inference::ModelRef::new("openai/gpt-image-1").unwrap()),
         ..ModelRequest::default()
     };
     request.options.insert(ImagesOptions::default());
@@ -231,24 +229,36 @@ async fn a_stream_of_an_audio_route_says_that_it_does_not_stream() {
     // shipped, so the refusal names streaming rather than quietly answering whole.
     let built = driver(Auth::Bearer("sk-1".to_owned())).unwrap();
     let mut speech = ModelRequest {
-        model: Some(crate::inference::ModelRef::new("openai/gpt-4o-mini-tts").unwrap()),
         messages: std::sync::Arc::from([crate::message::Message::user("hi")]),
         ..ModelRequest::default()
     };
     speech.options.insert(AudioSpeechOptions::new(Voice::Alloy));
-    let error = built.generate_stream(speech).await.err().unwrap();
+    let error = built
+        .generate_stream(
+            &crate::inference::ModelRef::new("openai/gpt-4o-mini-tts").unwrap(),
+            speech,
+        )
+        .await
+        .err()
+        .unwrap();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert!(error.message.contains("stream"), "{error:?}");
 
     let mut transcription = ModelRequest {
-        model: Some(crate::inference::ModelRef::new("openai/whisper-1").unwrap()),
         messages: std::sync::Arc::from([crate::message::Message::user("hi")]),
         ..ModelRequest::default()
     };
     transcription
         .options
         .insert(AudioTranscriptionOptions::default());
-    let error = built.generate_stream(transcription).await.err().unwrap();
+    let error = built
+        .generate_stream(
+            &crate::inference::ModelRef::new("openai/whisper-1").unwrap(),
+            transcription,
+        )
+        .await
+        .err()
+        .unwrap();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert!(error.message.contains("stream"), "{error:?}");
 }

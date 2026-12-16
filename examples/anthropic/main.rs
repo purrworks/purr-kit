@@ -117,14 +117,16 @@ async fn attempt(label: &str, model: &str, call: impl std::future::Future<Output
 
 async fn text_turn(provider: &Provider, model: &str) -> ExampleResult {
     let response = provider
-        .generate(ModelRequest {
-            model: Some(ModelRef::new(model)?),
-            messages: vec![Message::user(
-                "In one sentence, what can an application build with purr-kit?",
-            )]
-            .into(),
-            ..ModelRequest::default()
-        })
+        .generate(
+            &ModelRef::new(model)?,
+            ModelRequest {
+                messages: vec![Message::user(
+                    "In one sentence, what can an application build with purr-kit?",
+                )]
+                .into(),
+                ..ModelRequest::default()
+            },
+        )
         .await?;
     println!(
         "text: model={} response_id={:?} text={:?} input_tokens={} output_tokens={}",
@@ -155,12 +157,14 @@ async fn tool_round_trip(provider: &Provider, model: &str) -> ExampleResult {
         "Call read_file exactly once for hello.txt, then wait for its contents. Do not answer from memory.",
     )];
     let first = provider
-        .generate(ModelRequest {
-            model: Some(ModelRef::new(model)?),
-            messages: conversation.clone().into(),
-            tools: vec![read_file.clone()].into(),
-            ..ModelRequest::default()
-        })
+        .generate(
+            &ModelRef::new(model)?,
+            ModelRequest {
+                messages: conversation.clone().into(),
+                tools: vec![read_file.clone()].into(),
+                ..ModelRequest::default()
+            },
+        )
         .await?;
     let call = first
         .message
@@ -198,12 +202,14 @@ async fn tool_round_trip(provider: &Provider, model: &str) -> ExampleResult {
         metadata: None,
     });
     let final_answer = provider
-        .generate(ModelRequest {
-            model: Some(ModelRef::new(model)?),
-            messages: conversation.into(),
-            tools: vec![read_file].into(),
-            ..ModelRequest::default()
-        })
+        .generate(
+            &ModelRef::new(model)?,
+            ModelRequest {
+                messages: conversation.into(),
+                tools: vec![read_file].into(),
+                ..ModelRequest::default()
+            },
+        )
         .await?;
     println!(
         "tool-result: model={} final_text={:?} (the result went back as a tool_result block in a user message)",
@@ -215,14 +221,16 @@ async fn tool_round_trip(provider: &Provider, model: &str) -> ExampleResult {
 
 async fn streamed_turn(provider: &Provider, model: &str) -> ExampleResult {
     let mut stream = provider
-        .generate_stream(ModelRequest {
-            model: Some(ModelRef::new(model)?),
-            messages: vec![Message::user(
-                "Count from one to five, with one word per number.",
-            )]
-            .into(),
-            ..ModelRequest::default()
-        })
+        .generate_stream(
+            &ModelRef::new(model)?,
+            ModelRequest {
+                messages: vec![Message::user(
+                    "Count from one to five, with one word per number.",
+                )]
+                .into(),
+                ..ModelRequest::default()
+            },
+        )
         .await?;
     print!("stream-fragments: model={model} text=");
     std::io::stdout().flush()?;

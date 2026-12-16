@@ -23,7 +23,6 @@ fn config() -> Config {
 
 fn request(messages: Vec<Message>) -> ModelRequest {
     ModelRequest {
-        model: Some(ModelRef::new("openai/gpt-4o-mini-tts").unwrap()),
         messages: messages.into(),
         ..ModelRequest::default()
     }
@@ -53,6 +52,7 @@ fn the_ids_name_the_two_routes() {
 #[test]
 fn a_speech_body_is_the_sentence_the_voice_and_only_the_knobs_that_were_set() {
     let prepared = speech_request(
+        &model(),
         &request(vec![Message::user("a quiet harbour")]),
         &config(),
         &AudioSpeechOptions {
@@ -85,6 +85,7 @@ fn a_speech_body_is_the_sentence_the_voice_and_only_the_knobs_that_were_set() {
 #[test]
 fn a_custom_voice_travels_as_an_id_rather_than_as_a_name() {
     let prepared = speech_request(
+        &model(),
         &request(vec![Message::user("hello")]),
         &config(),
         &AudioSpeechOptions::new(Voice::Custom("voice_1234".to_owned())),
@@ -101,6 +102,7 @@ fn every_built_in_voice_is_sent_as_a_name_and_only_a_custom_one_as_an_id() {
     assert_eq!(all.len(), 13, "a voice was added without listing it");
     for voice in all {
         let prepared = speech_request(
+            &model(),
             &request(vec![Message::user("hello")]),
             &config(),
             &AudioSpeechOptions::new(voice.clone()),
@@ -110,6 +112,7 @@ fn every_built_in_voice_is_sent_as_a_name_and_only_a_custom_one_as_an_id() {
         assert!(sent.is_string(), "{voice:?} was sent as {sent}");
     }
     let custom = speech_request(
+        &model(),
         &request(vec![Message::user("hello")]),
         &config(),
         &AudioSpeechOptions::new(Voice::Custom("voice_1234".to_owned())),
@@ -127,6 +130,7 @@ fn timestamps_without_the_verbose_shape_are_refused_before_the_request_is_spent(
     // timestamps, so the alternative to refusing is a paid round trip that names the field anyway.
     for format in [None, Some(TranscriptionResponseFormat::Json)] {
         let error = transcription_request(
+            &model(),
             &request(vec![Message {
                 role: Role::User,
                 content: Content::new([recording("audio/wav", &[1, 2, 3])]),
@@ -155,6 +159,7 @@ fn a_speech_call_that_is_not_one_sentence_is_refused_by_field() {
     // This wire has a `string` where a conversation would be, so the alternative to refusing is a
     // flattening rule the caller cannot see in the request they wrote.
     let error = speech_request(
+        &model(),
         &request(vec![Message::user("a"), Message::user("b")]),
         &config(),
         &AudioSpeechOptions::new(Voice::Alloy),
@@ -180,6 +185,7 @@ fn an_audio_part_in_a_speech_prompt_is_refused_where_it_was_written() {
         },
     ] {
         let error = speech_request(
+            &model(),
             &request(vec![Message {
                 role: Role::User,
                 content: Content::new([Part::Audio {
@@ -202,6 +208,7 @@ fn an_audio_part_in_a_speech_prompt_is_refused_where_it_was_written() {
 #[test]
 fn a_speech_call_with_nothing_to_say_is_refused() {
     let error = speech_request(
+        &model(),
         &request(vec![Message::user("")]),
         &config(),
         &AudioSpeechOptions::new(Voice::Alloy),
@@ -249,6 +256,7 @@ fn a_transcription_uploads_one_inline_recording_under_the_name_its_container_imp
     // The multipart body is opaque once built, so what this asserts is that a form with a real file
     // part, a model and every knob was accepted — the place a bad media type or a missing field shows.
     let prepared = transcription_request(
+        &model(),
         &request(messages),
         &config(),
         &AudioTranscriptionOptions {

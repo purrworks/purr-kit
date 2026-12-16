@@ -120,13 +120,10 @@ mod tests {
     )]
 
     use super::*;
-    use crate::inference::{ModelRef, Options, Output};
+    use crate::inference::{Options, Output};
 
     fn request() -> ModelRequest {
-        ModelRequest {
-            model: Some(ModelRef::new("dashscope/qwen3-vl-plus").unwrap()),
-            ..ModelRequest::default()
-        }
+        ModelRequest::default()
     }
 
     #[test]

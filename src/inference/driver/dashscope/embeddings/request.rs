@@ -69,28 +69,20 @@ pub(crate) fn route(request: &EmbedRequest) -> Result<Route> {
 
 /// Build one embedding request.
 pub(crate) fn build(
+    model: &ModelRef,
     request: &EmbedRequest,
     config: &Config,
     route: Route,
 ) -> Result<PreparedEmbedding> {
-    let model = resolve_model(request, config)?;
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     let dimension = dimension(request)?;
     let mut prepared = match route {
-        Route::Text => text(request, model, dimension)?,
-        Route::MultiModal => multimodal(request, model, dimension)?,
+        Route::Text => text(request, model.clone(), dimension)?,
+        Route::MultiModal => multimodal(request, model.clone(), dimension)?,
     };
     prepared.dimensions = dimension;
     prepared.output = output(request);
     Ok(prepared)
-}
-
-/// The model reference a call resolves to.
-fn resolve_model(request: &EmbedRequest, config: &Config) -> Result<ModelRef> {
-    crate::inference::driver::model::resolve_model(
-        request.model.as_ref(),
-        config.vendor(),
-        config.default_model.as_ref(),
-    )
 }
 
 /// The requested width, refusing a zero that no vector can satisfy.
@@ -378,13 +370,16 @@ mod tests {
     use crate::inference::driver::Auth;
     use crate::message::{Content, MediaSource, Part};
 
+    fn model() -> ModelRef {
+        ModelRef::new("dashscope/text-embedding-v4").unwrap()
+    }
+
     fn config() -> Config {
         Config::new(Auth::Bearer("k".to_owned()), Default::default())
     }
 
     fn request(input: Vec<Content>, options: impl FnOnce(&mut EmbedRequest)) -> EmbedRequest {
         let mut request = EmbedRequest {
-            model: Some(ModelRef::new("dashscope/text-embedding-v4").unwrap()),
             input,
             ..EmbedRequest::default()
         };
@@ -407,7 +402,7 @@ mod tests {
                 ..TextEmbeddingOptions::default()
             });
         });
-        let prepared = build(&request, &config(), Route::Text).unwrap();
+        let prepared = build(&model(), &request, &config(), Route::Text).unwrap();
         assert_eq!(prepared.expected, 2);
         assert_eq!(prepared.prepared.resource, Resource::TextEmbedding);
         assert_eq!(prepared.prepared.body["input"]["texts"][0], "one");
@@ -428,12 +423,12 @@ mod tests {
             }])],
             |_| {},
         );
-        let error = build(&media, &config(), Route::Text).unwrap_err();
+        let error = build(&model(), &media, &config(), Route::Text).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported);
         assert!(error.field.as_deref().unwrap().contains("content[0]"));
 
         let empty = request(vec![Content::default()], |_| {});
-        let error = build(&empty, &config(), Route::Text).unwrap_err();
+        let error = build(&model(), &empty, &config(), Route::Text).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("input[0]"));
     }
 
@@ -465,7 +460,7 @@ mod tests {
                 ..MultiModalEmbeddingOptions::default()
             });
         });
-        let prepared = build(&request, &config(), Route::MultiModal).unwrap();
+        let prepared = build(&model(), &request, &config(), Route::MultiModal).unwrap();
         assert_eq!(prepared.expected, 1);
         assert_eq!(prepared.prepared.resource, Resource::MultiModalEmbedding);
         let contents = prepared.prepared.body["input"]["contents"]
@@ -497,7 +492,7 @@ mod tests {
                 });
             },
         );
-        let prepared = build(&request, &config(), Route::MultiModal).unwrap();
+        let prepared = build(&model(), &request, &config(), Route::MultiModal).unwrap();
         assert_eq!(prepared.expected, 2);
         assert_eq!(
             prepared.prepared.body["input"]["contents"]
@@ -515,7 +510,7 @@ mod tests {
                 .options
                 .insert(MultiModalEmbeddingOptions::default());
         });
-        let error = build(&two, &config(), Route::MultiModal).unwrap_err();
+        let error = build(&model(), &two, &config(), Route::MultiModal).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
 
         let many_parts = request(
@@ -533,7 +528,7 @@ mod tests {
                     .insert(MultiModalEmbeddingOptions::default());
             },
         );
-        let error = build(&many_parts, &config(), Route::MultiModal).unwrap_err();
+        let error = build(&model(), &many_parts, &config(), Route::MultiModal).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
     }
 
@@ -555,7 +550,7 @@ mod tests {
                 });
             },
         );
-        let error = build(&request, &config(), Route::MultiModal).unwrap_err();
+        let error = build(&model(), &request, &config(), Route::MultiModal).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("input[0]"));
     }
 
@@ -570,7 +565,7 @@ mod tests {
                 ..MultiModalEmbeddingOptions::default()
             });
         });
-        let prepared = build(&valid, &config(), Route::MultiModal).unwrap();
+        let prepared = build(&model(), &valid, &config(), Route::MultiModal).unwrap();
         let parameters = &prepared.prepared.body["parameters"];
         assert_eq!(parameters["fps"], 0.0);
         assert_eq!(parameters["res_level"], 0);
@@ -596,7 +591,7 @@ mod tests {
             let invalid = request(vec![text("one")], |request| {
                 request.options.insert(options);
             });
-            assert!(build(&invalid, &config(), Route::MultiModal).is_err());
+            assert!(build(&model(), &invalid, &config(), Route::MultiModal).is_err());
         }
     }
 
@@ -605,7 +600,7 @@ mod tests {
         let zero = request(vec![text("one")], |request| {
             request.dimensions = Some(0);
         });
-        let error = build(&zero, &config(), Route::Text).unwrap_err();
+        let error = build(&model(), &zero, &config(), Route::Text).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("dimensions"));
 
         let collision = request(vec![text("one")], |request| {
@@ -617,7 +612,7 @@ mod tests {
                 ..TextEmbeddingOptions::default()
             });
         });
-        let error = build(&collision, &config(), Route::Text).unwrap_err();
+        let error = build(&model(), &collision, &config(), Route::Text).unwrap_err();
         assert_eq!(
             error.field.as_deref(),
             Some("options.dashscope/text-embedding.additional_parameters.dimension")
@@ -634,15 +629,15 @@ mod tests {
                 ..TextEmbeddingOptions::default()
             });
         });
-        let prepared = build(&request, &config(), Route::Text).unwrap();
+        let prepared = build(&model(), &request, &config(), Route::Text).unwrap();
         assert_eq!(prepared.prepared.body["parameters"]["custom"], true);
     }
 
     #[test]
     fn a_model_from_another_vendor_is_refused() {
-        let mut request = request(vec![text("one")], |_| {});
-        request.model = Some(ModelRef::new("openai/text-embedding-3").unwrap());
-        let error = build(&request, &config(), Route::Text).unwrap_err();
+        let wrong = ModelRef::new("openai/text-embedding-3").unwrap();
+        let request = request(vec![text("one")], |_| {});
+        let error = build(&wrong, &request, &config(), Route::Text).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("model"));
     }
 }

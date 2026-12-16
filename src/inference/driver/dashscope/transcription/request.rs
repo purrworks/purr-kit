@@ -18,8 +18,13 @@ use crate::message::{Part, Role};
 const ASR_FIELDS: &[&str] = &["language", "enable_itn", "incremental_output"];
 
 /// Build one transcription request.
-pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) -> Result<Prepared> {
-    let model = model_of(request, config)?;
+pub(crate) fn build(
+    model: &ModelRef,
+    request: &ModelRequest,
+    config: &Config,
+    streaming: bool,
+) -> Result<Prepared> {
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     let messages = messages(request)?;
     let options = request
         .options
@@ -59,7 +64,7 @@ pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) ->
             "input": {"messages": messages},
             "parameters": Value::Object(parameters),
         }),
-        model,
+        model: model.clone(),
     })
 }
 
@@ -133,15 +138,6 @@ fn messages(request: &ModelRequest) -> Result<Vec<Value>> {
     Ok(messages)
 }
 
-/// The model a request resolves to.
-fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    crate::inference::driver::model::resolve_model(
-        request.model.as_ref(),
-        config.vendor(),
-        config.default_model.as_ref(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     #![expect(
@@ -155,6 +151,10 @@ mod tests {
     use crate::ErrorKind;
     use crate::inference::driver::Auth;
     use crate::message::{Content, MediaSource};
+
+    fn model() -> ModelRef {
+        ModelRef::new("dashscope/qwen3-asr-flash").unwrap()
+    }
 
     fn config() -> Config {
         Config::new(Auth::Bearer("k".to_owned()), Default::default())
@@ -176,7 +176,6 @@ mod tests {
         options: TranscriptionOptions,
     ) -> ModelRequest {
         let mut request = ModelRequest {
-            model: Some(ModelRef::new("dashscope/qwen3-asr-flash").unwrap()),
             messages: messages.into(),
             ..ModelRequest::default()
         };
@@ -198,7 +197,7 @@ mod tests {
                 ..TranscriptionOptions::default()
             },
         );
-        let prepared = build(&request, &config(), false).unwrap();
+        let prepared = build(&model(), &request, &config(), false).unwrap();
         assert_eq!(prepared.resource, Resource::Generation);
         assert_eq!(
             prepared.body["input"]["messages"][0]["content"][0]["audio"],
@@ -232,7 +231,7 @@ mod tests {
                 ..TranscriptionOptions::default()
             },
         );
-        let prepared = build(&request, &config(), true).unwrap();
+        let prepared = build(&model(), &request, &config(), true).unwrap();
         assert_eq!(prepared.body["input"]["messages"][0]["role"], "system");
         assert_eq!(prepared.body["input"]["messages"][1]["role"], "user");
         assert_eq!(prepared.body["parameters"]["incremental_output"], true);
@@ -262,7 +261,7 @@ mod tests {
             }],
             TranscriptionOptions::default(),
         );
-        let error = build(&audio_and_text, &config(), false).unwrap_err();
+        let error = build(&model(), &audio_and_text, &config(), false).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert!(error.field.as_deref().unwrap().contains("content"));
 
@@ -280,7 +279,7 @@ mod tests {
             TranscriptionOptions::default(),
         );
         assert_eq!(
-            build(&image, &config(), false).unwrap_err().kind,
+            build(&model(), &image, &config(), false).unwrap_err().kind,
             ErrorKind::Invalid
         );
     }
@@ -299,7 +298,7 @@ mod tests {
             TranscriptionOptions::default(),
         );
         assert_eq!(
-            build(&history, &config(), false)
+            build(&model(), &history, &config(), false)
                 .unwrap_err()
                 .field
                 .as_deref(),
@@ -320,7 +319,7 @@ mod tests {
             input_schema: json!({"type": "object"}),
         }]);
         assert_eq!(
-            build(&tools, &config(), false)
+            build(&model(), &tools, &config(), false)
                 .unwrap_err()
                 .field
                 .as_deref(),
@@ -337,7 +336,7 @@ mod tests {
         );
         instructions.instructions = Some(std::sync::Arc::new(Content::text("be terse")));
         assert_eq!(
-            build(&instructions, &config(), false)
+            build(&model(), &instructions, &config(), false)
                 .unwrap_err()
                 .field
                 .as_deref(),
@@ -361,7 +360,7 @@ mod tests {
                 ..TranscriptionOptions::default()
             },
         );
-        let error = build(&request, &config(), false).unwrap_err();
+        let error = build(&model(), &request, &config(), false).unwrap_err();
         assert_eq!(
             error.field.as_deref(),
             Some("options.dashscope/transcription.additional_parameters.language")

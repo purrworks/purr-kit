@@ -169,8 +169,8 @@ fn account(response: &purr_kit::inference::GenerateResponse) {
 }
 
 async fn text_turn(provider: &Provider, model: &str) -> ExampleResult {
+    let model_ref = ModelRef::new(model)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![Message::user(
             "In one sentence, what can an application build with purr-kit?",
         )]
@@ -181,7 +181,7 @@ async fn text_turn(provider: &Provider, model: &str) -> ExampleResult {
         temperature: Some(0.2),
         ..GenerationOptions::default()
     });
-    let response = provider.generate(request).await?;
+    let response = provider.generate(&model_ref, request).await?;
     println!(
         "text: text={:?} finish={:?}",
         response.message.content.as_text(),
@@ -203,12 +203,14 @@ async fn tool_round_trip(provider: &Provider, model: &str) -> ExampleResult {
     }]);
     let prompt = Message::user("What is the weather in Hangzhou? Use the tool.");
     let response = provider
-        .generate(ModelRequest {
-            model: Some(ModelRef::new(model)?),
-            messages: vec![prompt.clone()].into(),
-            tools: Arc::clone(&tools),
-            ..ModelRequest::default()
-        })
+        .generate(
+            &ModelRef::new(model)?,
+            ModelRequest {
+                messages: vec![prompt.clone()].into(),
+                tools: Arc::clone(&tools),
+                ..ModelRequest::default()
+            },
+        )
         .await?;
     let calls = response.message.content.tool_calls();
     if calls.is_empty() {
@@ -234,21 +236,23 @@ async fn tool_round_trip(provider: &Provider, model: &str) -> ExampleResult {
         })
         .collect();
     let follow_up = provider
-        .generate(ModelRequest {
-            model: Some(ModelRef::new(model)?),
-            messages: vec![
-                prompt,
-                response.message,
-                Message {
-                    role: purr_kit::Role::Tool,
-                    content: Content::new(results),
-                    metadata: None,
-                },
-            ]
-            .into(),
-            tools,
-            ..ModelRequest::default()
-        })
+        .generate(
+            &ModelRef::new(model)?,
+            ModelRequest {
+                messages: vec![
+                    prompt,
+                    response.message,
+                    Message {
+                        role: purr_kit::Role::Tool,
+                        content: Content::new(results),
+                        metadata: None,
+                    },
+                ]
+                .into(),
+                tools,
+                ..ModelRequest::default()
+            },
+        )
         .await?;
     println!(
         "tool: final={:?} finish={:?}",
@@ -260,15 +264,15 @@ async fn tool_round_trip(provider: &Provider, model: &str) -> ExampleResult {
 }
 
 async fn streamed_turn(provider: &Provider, model: &str) -> ExampleResult {
+    let model_ref = ModelRef::new(model)?;
     let request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![Message::user(
             "Count from one to five, one number per line.",
         )]
         .into(),
         ..ModelRequest::default()
     };
-    let mut stream = provider.generate_stream(request).await?;
+    let mut stream = provider.generate_stream(&model_ref, request).await?;
     let mut text = String::new();
     let mut reasoning = String::new();
     while let Some(event) = stream.next().await {
@@ -307,8 +311,8 @@ async fn streamed_turn(provider: &Provider, model: &str) -> ExampleResult {
 }
 
 async fn native_choices(driver: &DashScope, model: &str) -> ExampleResult {
+    let model_ref = ModelRef::new(model)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![Message::user(
             "Give this turn two different one-line answers.",
         )]
@@ -319,7 +323,7 @@ async fn native_choices(driver: &DashScope, model: &str) -> ExampleResult {
         n: Some(2),
         ..GenerationOptions::default()
     });
-    let response = driver.generate_native(request).await?;
+    let response = driver.generate_native(&model_ref, request).await?;
     println!(
         "native: model={} choices={} input={} output={}",
         response.model,
@@ -342,8 +346,8 @@ async fn multimodal_turn(provider: &Provider, model: &str) -> ExampleResult {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(ONE_PIXEL_PNG)
         .map_err(Box::<dyn std::error::Error>::from)?;
+    let model_ref = ModelRef::new(model)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![Message {
             role: purr_kit::Role::User,
             content: Content::new([
@@ -363,7 +367,7 @@ async fn multimodal_turn(provider: &Provider, model: &str) -> ExampleResult {
         ..ModelRequest::default()
     };
     request.options.insert(GenerationOptions::default());
-    let response = provider.generate(request).await?;
+    let response = provider.generate(&model_ref, request).await?;
     println!(
         "multimodal: text={:?} finish={:?}",
         response.message.content.as_text(),
@@ -380,7 +384,6 @@ async fn embedding_turn(provider: &Provider, model: &str) -> ExampleResult {
     };
     options.text_type = Some(purr_kit::inference::driver::dashscope::TextType::Document);
     let request = EmbedRequest {
-        model: Some(ModelRef::new(model)?),
         input: vec![
             Content::text("a cat sits on a mat"),
             Content::text("a dog runs in a park"),
@@ -392,7 +395,7 @@ async fn embedding_turn(provider: &Provider, model: &str) -> ExampleResult {
             set
         },
     };
-    let answer = provider.embed(request).await?;
+    let answer = provider.embed(&ModelRef::new(model)?, request).await?;
     println!(
         "embedding: model={} vectors={} dims={:?} input_tokens={}",
         answer.model,
@@ -404,8 +407,8 @@ async fn embedding_turn(provider: &Provider, model: &str) -> ExampleResult {
 }
 
 async fn image_turn(provider: &Provider, model: &str) -> ExampleResult {
+    let model_ref = ModelRef::new(model)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![Message::user(
             "A small silver robot cat sitting on a windowsill, soft morning light.",
         )]
@@ -421,7 +424,7 @@ async fn image_turn(provider: &Provider, model: &str) -> ExampleResult {
         }),
         ..ImagesOptions::default()
     });
-    let answer = provider.generate(request).await?;
+    let answer = provider.generate(&model_ref, request).await?;
     let images = answer
         .message
         .content
@@ -444,8 +447,8 @@ async fn image_turn(provider: &Provider, model: &str) -> ExampleResult {
 
 async fn tts_turn(provider: &Provider, model: &str) -> ExampleResult {
     let voice = std::env::var("DASHSCOPE_TTS_VOICE").unwrap_or_else(|_| "Cherry".to_owned());
+    let model_ref = ModelRef::new(model)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![Message::user(
             "Purr-kit speaks through the application, not for it.",
         )]
@@ -454,7 +457,7 @@ async fn tts_turn(provider: &Provider, model: &str) -> ExampleResult {
         ..ModelRequest::default()
     };
     request.options.insert(SpeechOptions::qwen_tts(voice));
-    let answer = provider.generate(request).await?;
+    let answer = provider.generate(&model_ref, request).await?;
     let bytes = answer
         .message
         .content
@@ -489,8 +492,8 @@ async fn asr_turn(provider: &Provider, model: &str) -> ExampleResult {
             return Ok(());
         }
     };
+    let model_ref = ModelRef::new(model)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![Message {
             role: purr_kit::Role::User,
             content: Content::new([Part::Audio {
@@ -511,7 +514,7 @@ async fn asr_turn(provider: &Provider, model: &str) -> ExampleResult {
         enable_itn: Some(true),
         ..TranscriptionOptions::default()
     });
-    let answer = provider.generate(request).await?;
+    let answer = provider.generate(&model_ref, request).await?;
     println!(
         "asr: model={} transcript={:?}",
         answer.model,

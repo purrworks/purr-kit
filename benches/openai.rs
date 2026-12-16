@@ -135,11 +135,11 @@ fn main() {
     .unwrap();
     let provider = driver.provider();
     let vendor = driver.config().vendor();
+    let model = ModelRef::new("openai/gpt-5").unwrap();
 
     // ------------------------------------------------------------------ request building
     for (messages, bytes) in [(4, 256), (40, 256), (200, 256), (200, 4096)] {
         let mut request = ModelRequest {
-            model: Some(ModelRef::new("openai/gpt-5").unwrap()),
             messages: conversation(messages, bytes),
             ..ModelRequest::default()
         };
@@ -148,7 +148,8 @@ fn main() {
             &format!("build body, {messages} messages × {bytes}B"),
             time(200, || {
                 // Building is pure, so this is the whole mapping cost: no transport, no clock.
-                let body = purr_kit::inference::driver::openai::responses_body_for_bench(&request);
+                let body =
+                    purr_kit::inference::driver::openai::responses_body_for_bench(&model, &request);
                 black_box(body)
             }),
         );
@@ -156,7 +157,6 @@ fn main() {
 
     // A request with a tool call in it, because one message becomes three items there.
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("openai/gpt-5").unwrap()),
         messages: vec![Message::user("read it"), tool_turn()].into(),
         ..ModelRequest::default()
     };
@@ -164,7 +164,7 @@ fn main() {
     report(
         "build body, one tool call (expansion)",
         time(200, || {
-            purr_kit::inference::driver::openai::responses_body_for_bench(&request)
+            purr_kit::inference::driver::openai::responses_body_for_bench(&model, &request)
         }),
     );
 
@@ -184,7 +184,6 @@ fn main() {
         ..ResponsesOptions::default()
     };
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("openai/gpt-5").unwrap()),
         messages: conversation(4, 256),
         ..ModelRequest::default()
     };
@@ -192,7 +191,7 @@ fn main() {
     report(
         "build body with every include and top_logprobs",
         time(200, || {
-            purr_kit::inference::driver::openai::responses_body_for_bench(&request)
+            purr_kit::inference::driver::openai::responses_body_for_bench(&model, &request)
         }),
     );
 
@@ -298,8 +297,8 @@ fn main() {
         }]),
         metadata: None,
     };
+    let image_model = ModelRef::new("openai/gpt-image-1").unwrap();
     let mut request = ModelRequest {
-        model: Some(ModelRef::new("openai/gpt-image-1").unwrap()),
         messages: vec![message].into(),
         ..ModelRequest::default()
     };
@@ -309,7 +308,7 @@ fn main() {
     report(
         "edit form with a 4 MiB inline image",
         time(20, || {
-            purr_kit::inference::driver::openai::images_form_for_bench(&request)
+            purr_kit::inference::driver::openai::images_form_for_bench(&image_model, &request)
         }),
     );
 

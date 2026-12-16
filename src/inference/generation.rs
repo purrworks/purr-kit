@@ -9,16 +9,15 @@ use crate::message::{Content, Message, Part};
 
 /// One generation call.
 ///
-/// Four `Option`s with meanings that do not overlap, and no second type for "the resolved one".
-/// Everything here is the caller's decision; a driver fills in nothing.
+/// Three `Option`s with meanings that do not overlap, and no second type for "the resolved one".
+/// Everything here is the caller's decision; a driver fills in nothing. Which model answers is an
+/// argument of the call rather than a field here, so one conversation can be sent to several models.
 ///
 /// Not `Serialize`: `options` is a typed bag, and `Box<dyn Any>` has no wire form. A caller that must
 /// persist a request chooses its own representation rather than the crate modelling every request
 /// around a value it never reads.
 #[derive(Debug, Clone, Default)]
 pub struct ModelRequest {
-    /// Which model answers.
-    pub model: Option<ModelRef>,
     /// The whole conversation, byte for byte as the caller sent it.
     ///
     /// Shared rather than owned: a fallback chain sends one conversation to several models, and
@@ -183,7 +182,6 @@ mod tests {
     fn cloning_a_request_shares_the_conversation_instead_of_copying_it() {
         // A fallback chain sends one conversation to several models, so a clone has to be cheap.
         let request = ModelRequest {
-            model: Some(ModelRef::new("openai/gpt-5").unwrap()),
             messages: vec![Message::user("hi")].into(),
             max_output_tokens: Some(100),
             ..ModelRequest::default()

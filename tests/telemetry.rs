@@ -301,12 +301,12 @@ async fn a_credential_in_a_request_header_never_reaches_an_event() {
         api_version: None,
     };
     let driver = Driver::new(config).unwrap();
+    let model = purr_kit::ModelRef::new("openai/gpt-5").unwrap();
     let request = purr_kit::inference::ModelRequest {
-        model: Some(purr_kit::ModelRef::new("openai/gpt-5").unwrap()),
         messages: vec![purr_kit::Message::user("hi")].into(),
         ..purr_kit::inference::ModelRequest::default()
     };
-    let _ = driver.provider().generate(request).await;
+    let _ = driver.provider().generate(&model, request).await;
 
     let heads = server.join().unwrap();
     assert!(

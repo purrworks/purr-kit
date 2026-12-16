@@ -28,8 +28,8 @@ const IMAGE_PARAMETERS: &[&str] = &[
 ];
 
 /// Build one synchronous image request.
-pub(crate) fn build(request: &ModelRequest, config: &Config) -> Result<Prepared> {
-    let model = model_of(request, config)?;
+pub(crate) fn build(model: &ModelRef, request: &ModelRequest, config: &Config) -> Result<Prepared> {
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     let (prompt_and_images, has_image) = body_content(request)?;
     let options = request
         .options
@@ -104,7 +104,7 @@ pub(crate) fn build(request: &ModelRequest, config: &Config) -> Result<Prepared>
             "input": {"messages": [{"role": "user", "content": prompt_and_images}]},
             "parameters": Value::Object(parameters),
         }),
-        model,
+        model: model.clone(),
     })
 }
 
@@ -165,15 +165,6 @@ fn body_content(request: &ModelRequest) -> Result<(Vec<Value>, bool)> {
     Ok((content, has_image))
 }
 
-/// The model a request resolves to.
-fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    crate::inference::driver::model::resolve_model(
-        request.model.as_ref(),
-        config.vendor(),
-        config.default_model.as_ref(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     #![expect(
@@ -188,13 +179,16 @@ mod tests {
     use crate::inference::driver::Auth;
     use crate::message::{Content, MediaSource, ToolDefinition};
 
+    fn model() -> ModelRef {
+        ModelRef::new("dashscope/qwen-image").unwrap()
+    }
+
     fn config() -> Config {
         Config::new(Auth::Bearer("k".to_owned()), Default::default())
     }
 
     fn request(content: Content) -> ModelRequest {
         ModelRequest {
-            model: Some(ModelRef::new("dashscope/qwen-image").unwrap()),
             messages: std::sync::Arc::from([crate::message::Message {
                 role: Role::User,
                 content,
@@ -226,7 +220,7 @@ mod tests {
     fn text_to_image_has_one_prompt_and_the_typed_parameters() {
         let mut request = request(Content::text("a cat"));
         request.options.insert(options());
-        let prepared = build(&request, &config()).unwrap();
+        let prepared = build(&model(), &request, &config()).unwrap();
         assert_eq!(prepared.resource, Resource::Generation);
         assert_eq!(
             prepared.body["input"]["messages"][0]["content"][0]["text"],
@@ -257,7 +251,7 @@ mod tests {
             },
         ]));
         request.options.insert(ImagesOptions::default());
-        let prepared = build(&request, &config()).unwrap();
+        let prepared = build(&model(), &request, &config()).unwrap();
         let content = prepared.body["input"]["messages"][0]["content"]
             .as_array()
             .unwrap();
@@ -282,7 +276,7 @@ mod tests {
             prompt_extend_mode: Some(super::super::options::PromptExtendMode::Agent),
             ..ImagesOptions::default()
         });
-        let error = build(&request, &config()).unwrap_err();
+        let error = build(&model(), &request, &config()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert_eq!(
             error.field.as_deref(),
@@ -297,7 +291,7 @@ mod tests {
             n: Some(0),
             ..ImagesOptions::default()
         });
-        let error = build(&zero, &config()).unwrap_err();
+        let error = build(&model(), &zero, &config()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert!(error.field.as_deref().unwrap().ends_with("n"));
 
@@ -309,7 +303,7 @@ mod tests {
             }),
             ..ImagesOptions::default()
         });
-        let error = build(&bad_size, &config()).unwrap_err();
+        let error = build(&model(), &bad_size, &config()).unwrap_err();
         assert!(error.field.as_deref().unwrap().ends_with("size"));
     }
 
@@ -321,7 +315,10 @@ mod tests {
             crate::message::Message::user("a cat"),
         ]);
         assert_eq!(
-            build(&history, &config()).unwrap_err().field.as_deref(),
+            build(&model(), &history, &config())
+                .unwrap_err()
+                .field
+                .as_deref(),
             Some("messages")
         );
 
@@ -332,14 +329,17 @@ mod tests {
             input_schema: json!({"type": "object"}),
         }]);
         assert_eq!(
-            build(&tools, &config()).unwrap_err().field.as_deref(),
+            build(&model(), &tools, &config())
+                .unwrap_err()
+                .field
+                .as_deref(),
             Some("tools")
         );
 
         let mut instructions = request(Content::text("a cat"));
         instructions.instructions = Some(std::sync::Arc::new(Content::text("be brief")));
         assert_eq!(
-            build(&instructions, &config())
+            build(&model(), &instructions, &config())
                 .unwrap_err()
                 .field
                 .as_deref(),
@@ -360,7 +360,7 @@ mod tests {
             },
         ]));
         assert_eq!(
-            build(&unsupported, &config()).unwrap_err().kind,
+            build(&model(), &unsupported, &config()).unwrap_err().kind,
             ErrorKind::Unsupported
         );
     }
@@ -375,7 +375,7 @@ mod tests {
             )]),
             ..ImagesOptions::default()
         });
-        let error = build(&request, &config()).unwrap_err();
+        let error = build(&model(), &request, &config()).unwrap_err();
         assert_eq!(
             error.field.as_deref(),
             Some("options.dashscope/images.additional_parameters.size")
@@ -392,7 +392,7 @@ mod tests {
                 text: "two".to_owned(),
             },
         ]));
-        let error = build(&request, &config()).unwrap_err();
+        let error = build(&model(), &request, &config()).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("messages[0].content"));
     }
 }

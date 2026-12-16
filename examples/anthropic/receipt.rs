@@ -17,7 +17,10 @@ pub(crate) async fn run(provider: &Provider, model: &str) -> ExampleResult {
     println!("=== whole answer ===");
     dump(
         &provider
-            .generate(request("Say hello in three words.", cached(), model)?)
+            .generate(
+                &ModelRef::new(model)?,
+                request("Say hello in three words.", cached())?,
+            )
             .await?,
     );
 
@@ -26,17 +29,19 @@ pub(crate) async fn run(provider: &Provider, model: &str) -> ExampleResult {
     println!("\n=== the same request again (a cache read, if it fits) ===");
     dump(
         &provider
-            .generate(request("Say hello in three words.", cached(), model)?)
+            .generate(
+                &ModelRef::new(model)?,
+                request("Say hello in three words.", cached())?,
+            )
             .await?,
     );
 
     println!("\n=== streamed answer ===");
     let mut stream = provider
-        .generate_stream(request(
-            "Say hello in three words.",
-            MessagesOptions::default(),
-            model,
-        )?)
+        .generate_stream(
+            &ModelRef::new(model)?,
+            request("Say hello in three words.", MessagesOptions::default())?,
+        )
         .await?;
     while let Some(event) = stream.next().await {
         match event {
@@ -76,11 +81,10 @@ pub(crate) async fn run(provider: &Provider, model: &str) -> ExampleResult {
             effort: Some(Effort::Medium),
             ..MessagesOptions::default()
         },
-        model,
     )?;
     // A manual budget would count toward this ceiling; adaptive thinking fits inside it.
     thought.max_output_tokens = Some(4096);
-    dump(&provider.generate(thought).await?);
+    dump(&provider.generate(&ModelRef::new(model)?, thought).await?);
 
     println!("\n=== a tool call ===");
     let mut tool_call = request(
@@ -91,17 +95,15 @@ pub(crate) async fn run(provider: &Provider, model: &str) -> ExampleResult {
             tool_choice: Some(ToolChoice::Auto),
             ..MessagesOptions::default()
         },
-        model,
     )?;
     tool_call.tools = vec![read_file()?].into();
-    dump(&provider.generate(tool_call).await?);
+    dump(&provider.generate(&ModelRef::new(model)?, tool_call).await?);
     Ok(())
 }
 
 /// One call, with the options a section wants and nothing else set.
-fn request(text: &str, options: MessagesOptions, model: &str) -> ExampleResult<ModelRequest> {
+fn request(text: &str, options: MessagesOptions) -> ExampleResult<ModelRequest> {
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(model)?),
         messages: vec![Message::user(text)].into(),
         // Named rather than left to the driver's default, so this receipt shows a chosen ceiling
         // instead of the warning a defaulted one produces.

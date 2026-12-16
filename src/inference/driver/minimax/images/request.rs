@@ -58,11 +58,12 @@ pub(crate) struct PreparedImages {
 
 /// Build one H3 image request.
 pub(crate) fn build(
+    model: &ModelRef,
     request: &ModelRequest,
     config: &Config,
     streaming: bool,
 ) -> Result<PreparedImages> {
-    let model = model_of(request, config)?;
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     let (prompt, images) = conversation(request)?;
     let options = request
         .options
@@ -154,7 +155,7 @@ pub(crate) fn build(
                 Resource::ImageEdits
             },
             body,
-            model,
+            model: model.clone(),
         },
         prompt: comparison_prompt,
         output_format: options.output_format,
@@ -323,15 +324,6 @@ fn check_shape(
     Ok(())
 }
 
-/// The model a request resolves to.
-fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    crate::inference::driver::model::resolve_model(
-        request.model.as_ref(),
-        config.vendor(),
-        config.default_model.as_ref(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     #![expect(
@@ -344,13 +336,16 @@ mod tests {
     use crate::inference::driver::Auth;
     use crate::message::Content;
 
+    fn model() -> ModelRef {
+        ModelRef::new("minimax/MiniMax-H3-Image").unwrap()
+    }
+
     fn config() -> Config {
         Config::new(Auth::Bearer("k".to_owned()), Default::default())
     }
 
     fn request(content: Content) -> ModelRequest {
         let mut request = ModelRequest {
-            model: Some(ModelRef::new("minimax/MiniMax-H3-Image").unwrap()),
             messages: std::sync::Arc::from([crate::message::Message {
                 role: Role::User,
                 content,
@@ -380,7 +375,7 @@ mod tests {
     fn text_to_image_uses_the_generations_resource_and_the_typed_fields() {
         let mut request = request(Content::text("an orange cat"));
         request.options.insert(options());
-        let prepared = build(&request, &config(), false).unwrap();
+        let prepared = build(&model(), &request, &config(), false).unwrap();
         assert_eq!(prepared.prepared.resource, Resource::ImagesGenerations);
         assert_eq!(prepared.prompt, "an orange cat");
         let body = &prepared.prepared.body;
@@ -414,7 +409,7 @@ mod tests {
                 disable_prompt_enhanced: Some(disable),
                 ..ImagesOptions::default()
             });
-            let error = build(&request, &config(), false).unwrap_err();
+            let error = build(&model(), &request, &config(), false).unwrap_err();
             assert_eq!(error.kind, ErrorKind::Invalid);
             assert_eq!(
                 error.field.as_deref(),
@@ -443,7 +438,7 @@ mod tests {
             },
         ]));
         request.options.insert(ImagesOptions::default());
-        let prepared = build(&request, &config(), false).unwrap();
+        let prepared = build(&model(), &request, &config(), false).unwrap();
         assert_eq!(prepared.prepared.resource, Resource::ImageEdits);
         let images = prepared.prepared.body["images"].as_array().unwrap();
         assert_eq!(images.len(), 2);
@@ -454,7 +449,7 @@ mod tests {
     #[test]
     fn a_streaming_build_sets_the_driver_owned_stream_flag_and_url_format() {
         let request = request(Content::text("a cat"));
-        let prepared = build(&request, &config(), true).unwrap();
+        let prepared = build(&model(), &request, &config(), true).unwrap();
         assert_eq!(prepared.prepared.body["stream"], true);
         assert_eq!(prepared.prepared.body["response_format"], "url");
     }
@@ -462,11 +457,11 @@ mod tests {
     #[test]
     fn a_prompt_and_a_reference_list_are_checked() {
         let blank = request(Content::text("   "));
-        let error = build(&blank, &config(), false).unwrap_err();
+        let error = build(&model(), &blank, &config(), false).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
 
         let long = request(Content::text("x".repeat(PROMPT_LIMIT + 1)));
-        let error = build(&long, &config(), false).unwrap_err();
+        let error = build(&model(), &long, &config(), false).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("messages[0].content[0]"));
 
         let two_prompts = request(Content::new([
@@ -477,7 +472,7 @@ mod tests {
                 text: "two".to_owned(),
             },
         ]));
-        let error = build(&two_prompts, &config(), false).unwrap_err();
+        let error = build(&model(), &two_prompts, &config(), false).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("messages[0].content[1]"));
 
         let too_many = request(Content::new(
@@ -491,7 +486,7 @@ mod tests {
                 },
             })),
         ));
-        let error = build(&too_many, &config(), false).unwrap_err();
+        let error = build(&model(), &too_many, &config(), false).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("messages[0].content"));
     }
 
@@ -503,7 +498,7 @@ mod tests {
             crate::message::Message::user("a cat"),
         ]);
         assert_eq!(
-            build(&history, &config(), false)
+            build(&model(), &history, &config(), false)
                 .unwrap_err()
                 .field
                 .as_deref(),
@@ -517,7 +512,7 @@ mod tests {
             input_schema: json!({"type": "object"}),
         }]);
         assert_eq!(
-            build(&tools, &config(), false)
+            build(&model(), &tools, &config(), false)
                 .unwrap_err()
                 .field
                 .as_deref(),
@@ -527,7 +522,7 @@ mod tests {
         let mut instructions = request(Content::text("a cat"));
         instructions.instructions = Some(std::sync::Arc::new(Content::text("be brief")));
         assert_eq!(
-            build(&instructions, &config(), false)
+            build(&model(), &instructions, &config(), false)
                 .unwrap_err()
                 .field
                 .as_deref(),
@@ -548,7 +543,7 @@ mod tests {
             },
         ]));
         assert_eq!(
-            build(&audio, &config(), false).unwrap_err().kind,
+            build(&model(), &audio, &config(), false).unwrap_err().kind,
             ErrorKind::Unsupported
         );
     }
@@ -561,7 +556,7 @@ mod tests {
                 n: Some(n),
                 ..ImagesOptions::default()
             });
-            let error = build(&request, &config(), false).unwrap_err();
+            let error = build(&model(), &request, &config(), false).unwrap_err();
             assert_eq!(error.kind, ErrorKind::Invalid, "{n}");
             assert!(error.field.as_deref().unwrap().ends_with("n"));
         }
@@ -585,7 +580,7 @@ mod tests {
                 size: Some(size),
                 ..ImagesOptions::default()
             });
-            let error = build(&request, &config(), false).unwrap_err();
+            let error = build(&model(), &request, &config(), false).unwrap_err();
             assert!(error.field.as_deref().unwrap().ends_with("size"));
         }
 
@@ -598,7 +593,7 @@ mod tests {
             aspect_ratio: Some(AspectRatio::Auto),
             ..ImagesOptions::default()
         });
-        let error = build(&explicit_with_ratio, &config(), false).unwrap_err();
+        let error = build(&model(), &explicit_with_ratio, &config(), false).unwrap_err();
         assert!(error.field.as_deref().unwrap().ends_with("size"));
 
         let mut explicit_with_area = request(Content::text("a cat"));
@@ -610,7 +605,7 @@ mod tests {
             area: Some(super::super::options::ImageArea::TwoK),
             ..ImagesOptions::default()
         });
-        let error = build(&explicit_with_area, &config(), false).unwrap_err();
+        let error = build(&model(), &explicit_with_area, &config(), false).unwrap_err();
         assert!(error.field.as_deref().unwrap().ends_with("size"));
 
         for ratio in [
@@ -624,7 +619,7 @@ mod tests {
                 aspect_ratio: Some(ratio),
                 ..ImagesOptions::default()
             });
-            let error = build(&request, &config(), false).unwrap_err();
+            let error = build(&model(), &request, &config(), false).unwrap_err();
             assert!(error.field.as_deref().unwrap().ends_with("aspect_ratio"));
         }
     }
@@ -643,7 +638,7 @@ mod tests {
                 disable_prompt_enhanced: Some(true),
                 ..ImagesOptions::default()
             });
-            let error = build(&request, &config(), false).unwrap_err();
+            let error = build(&model(), &request, &config(), false).unwrap_err();
             assert!(
                 error
                     .field
@@ -661,7 +656,7 @@ mod tests {
             disable_prompt_enhanced: Some(true),
             ..ImagesOptions::default()
         });
-        assert!(build(&concrete, &config(), false).is_ok());
+        assert!(build(&model(), &concrete, &config(), false).is_ok());
     }
 
     #[test]
@@ -671,7 +666,7 @@ mod tests {
             response_format: Some(ImageResponseFormat::B64Json),
             ..ImagesOptions::default()
         });
-        let error = build(&request, &config(), true).unwrap_err();
+        let error = build(&model(), &request, &config(), true).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert!(error.field.as_deref().unwrap().ends_with("response_format"));
     }
@@ -686,7 +681,7 @@ mod tests {
             )]),
             ..ImagesOptions::default()
         });
-        let error = build(&collision, &config(), false).unwrap_err();
+        let error = build(&model(), &collision, &config(), false).unwrap_err();
         assert_eq!(
             error.field.as_deref(),
             Some("options.minimax/images.additional_parameters.size")
@@ -700,7 +695,7 @@ mod tests {
             )]),
             ..ImagesOptions::default()
         });
-        let prepared = build(&extension, &config(), false).unwrap();
+        let prepared = build(&model(), &extension, &config(), false).unwrap();
         assert_eq!(prepared.prepared.body["output_compression"], 80);
     }
 
@@ -720,7 +715,7 @@ mod tests {
         ]));
         // The base64 form is larger than the raw bytes, which is what the vendor's 64 MiB limit is
         // measured against.
-        let error = build(&request, &config(), false).unwrap_err();
+        let error = build(&model(), &request, &config(), false).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
     }
 }

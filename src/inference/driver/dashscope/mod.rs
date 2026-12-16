@@ -93,7 +93,9 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::transport::{
     Client, answered, header, insert, now, request_id, request_span, retry_after_millis, transport,
 };
-use crate::inference::{GenerateResponse, Generator, ModelRequest, Provider, Stream, accept};
+use crate::inference::{
+    GenerateResponse, Generator, ModelRef, ModelRequest, Provider, Stream, accept,
+};
 use crate::tracing::{Marked, event};
 
 pub use crate::inference::driver::Auth;
@@ -156,7 +158,11 @@ impl DashScope {
     ///
     /// The conversation is not well formed, the call names a route it cannot serve, the options are
     /// unknown, the provider refused, or the answer cannot be read.
-    pub async fn generate_native(&self, request: ModelRequest) -> Result<NativeGenerationResponse> {
+    pub async fn generate_native(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<NativeGenerationResponse> {
         crate::message::validate_well_formed(&request.messages)?;
         accept(&request.options, route::ACCEPTS)?;
         let route = route::route(&request)?;
@@ -169,10 +175,10 @@ impl DashScope {
         event!(
             info,
             route = crate::tracing::debug(route),
-            model = crate::tracing::debug(request.model.as_ref()),
+            model = crate::tracing::debug(model),
             "driver.route"
         );
-        let prepared = generation::build(&request, &self.config, false)?;
+        let prepared = generation::build(model, &request, &self.config, false)?;
         let posted = self.post(prepared).await?;
         generation::response::parse(
             &posted.body,
@@ -183,8 +189,8 @@ impl DashScope {
     }
 
     /// One conversation call, whole.
-    async fn answer(&self, request: ModelRequest) -> Result<GenerateResponse> {
-        let prepared = generation::build(&request, &self.config, false)?;
+    async fn answer(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
+        let prepared = generation::build(model, &request, &self.config, false)?;
         let posted = self.post(prepared).await?;
         generation::response::parse(
             &posted.body,
@@ -196,8 +202,8 @@ impl DashScope {
     }
 
     /// One conversation call, incrementally.
-    async fn stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
-        let prepared = generation::build(&request, &self.config, true)?;
+    async fn stream(&self, model: &ModelRef, request: ModelRequest) -> Result<Box<dyn Stream>> {
+        let prepared = generation::build(model, &request, &self.config, true)?;
         let model = prepared.model.clone();
         let (response, request_id) = self.open_stream(prepared).await?;
         let assembler = generation::Assembler::new(self.config.vendor(), model, request_id);
@@ -356,43 +362,47 @@ impl Generator for DashScope {
         route::ACCEPTS
     }
 
-    async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
+    async fn generate(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
         let route = route::route(&request)?;
         event!(
             info,
             route = crate::tracing::debug(route),
-            model = crate::tracing::debug(request.model.as_ref()),
+            model = crate::tracing::debug(model),
             "driver.route"
         );
         match route {
             route::Route::Conversation => {
                 route::single_choice(&request)?;
-                self.answer(request).await
+                self.answer(model, request).await
             }
-            route::Route::Images => images::generate(self, request).await,
-            route::Route::Speech => audio::generate(self, request).await,
-            route::Route::Transcription => transcription::generate(self, request).await,
+            route::Route::Images => images::generate(self, model, request).await,
+            route::Route::Speech => audio::generate(self, model, request).await,
+            route::Route::Transcription => transcription::generate(self, model, request).await,
         }
     }
 
-    async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
+    async fn generate_stream(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
         let route = route::route(&request)?;
         event!(
             info,
             route = crate::tracing::debug(route),
-            model = crate::tracing::debug(request.model.as_ref()),
+            model = crate::tracing::debug(model),
             "driver.route"
         );
         match route {
             route::Route::Conversation => {
                 route::single_choice(&request)?;
-                self.stream(request).await
+                self.stream(model, request).await
             }
             route::Route::Images => Err(Error::unsupported(
                 "this driver does not stream images: ask for the whole answer",
             )),
-            route::Route::Speech => audio::stream(self, request).await,
-            route::Route::Transcription => transcription::stream(self, request).await,
+            route::Route::Speech => audio::stream(self, model, request).await,
+            route::Route::Transcription => transcription::stream(self, model, request).await,
         }
     }
 }
@@ -406,9 +416,10 @@ impl DashScope {
     /// refused, or the answer does not answer every document exactly once.
     pub async fn embed_native(
         &self,
+        model: &ModelRef,
         request: crate::inference::EmbedRequest,
     ) -> Result<NativeEmbeddingResponse> {
         accept(&request.options, embeddings::EMBED_ACCEPTS)?;
-        embeddings::embed_native(self, request).await
+        embeddings::embed_native(self, model, request).await
     }
 }

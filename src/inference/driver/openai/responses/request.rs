@@ -32,12 +32,12 @@ pub(crate) struct Prepared {
 /// The body a bench needs, without the transport.
 #[doc(hidden)]
 #[must_use]
-pub fn responses_body_for_bench(request: &ModelRequest) -> Value {
+pub fn responses_body_for_bench(model: &ModelRef, request: &ModelRequest) -> Value {
     let config = crate::inference::driver::openai::config::Config::new(
         crate::inference::driver::Auth::Bearer("bench".to_owned()),
         Default::default(),
     );
-    build(request, &config, false)
+    build(model, request, &config, false)
         .map(|prepared| prepared.body)
         .unwrap_or(Value::Null)
 }
@@ -46,8 +46,13 @@ pub fn responses_body_for_bench(request: &ModelRequest) -> Value {
 ///
 /// `streaming` sets `stream: true`; the absent spelling is the wire's default and is what a whole
 /// answer sends, so a caller who is not streaming does not ask for a stream it will not read.
-pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) -> Result<Prepared> {
-    let model = crate::inference::driver::openai::model_of(request, config)?;
+pub(crate) fn build(
+    model: &ModelRef,
+    request: &ModelRequest,
+    config: &Config,
+    streaming: bool,
+) -> Result<Prepared> {
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     let options = request.options.get::<ResponsesOptions>();
     let (items, warnings) = input::items(&request.messages)?;
 
@@ -124,7 +129,7 @@ pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) ->
 
     Ok(Prepared {
         body: Value::Object(body),
-        model,
+        model: model.clone(),
         warnings,
     })
 }
@@ -415,9 +420,12 @@ mod tests {
         )
     }
 
+    fn model() -> ModelRef {
+        ModelRef::new("openai/gpt-5").unwrap()
+    }
+
     fn request(messages: Vec<Message>) -> ModelRequest {
         ModelRequest {
-            model: Some(ModelRef::new("openai/gpt-5").unwrap()),
             messages: Arc::from(messages),
             ..ModelRequest::default()
         }
@@ -430,7 +438,7 @@ mod tests {
     }
 
     fn body(request: &ModelRequest) -> Value {
-        build(request, &config(), false).unwrap().body
+        build(&model(), request, &config(), false).unwrap().body
     }
 
     #[test]
@@ -546,6 +554,7 @@ mod tests {
         // Sending half of an item is a 400; dropping it silently would lose something the caller
         // stored on purpose, so it is dropped out loud.
         let prepared = build(
+            &model(),
             &request(vec![
                 Message::user("hi"),
                 Message {
@@ -715,31 +724,34 @@ mod tests {
 
     #[test]
     fn a_model_naming_another_vendor_is_refused_by_field() {
-        let mut request = request(vec![Message::user("hi")]);
-        request.model = Some(ModelRef::new("anthropic/claude").unwrap());
-        let error = build(&request, &config(), false).unwrap_err();
+        let wrong = ModelRef::new("anthropic/claude").unwrap();
+        let error = build(
+            &wrong,
+            &request(vec![Message::user("hi")]),
+            &config(),
+            false,
+        )
+        .unwrap_err();
         assert_eq!(error.kind, crate::ErrorKind::Invalid);
         assert_eq!(error.field.as_deref(), Some("model"));
     }
 
     #[test]
-    fn a_request_naming_no_model_falls_back_to_the_configured_one_and_then_fails() {
-        let mut fallback = config();
-        fallback.default_model = Some(crate::inference::ModelId::new("gpt-5-mini").unwrap());
-        let mut unnamed = request(vec![Message::user("hi")]);
-        unnamed.model = None;
-        let prepared = build(&unnamed, &fallback, false).unwrap();
+    fn the_model_argument_is_the_one_the_body_names() {
+        let model = ModelRef::new("openai/gpt-5-mini").unwrap();
+        let prepared = build(
+            &model,
+            &request(vec![Message::user("hi")]),
+            &config(),
+            false,
+        )
+        .unwrap();
         assert_eq!(prepared.body["model"], "gpt-5-mini");
         assert_eq!(
             prepared.model.as_str(),
             "openai/gpt-5-mini",
-            "the driver builds the reference the answer falls back on"
+            "the driver records the reference the answer falls back on"
         );
-
-        let mut request = request(vec![Message::user("hi")]);
-        request.model = None;
-        let error = build(&request, &config(), false).unwrap_err();
-        assert_eq!(error.field.as_deref(), Some("model"));
     }
 
     #[test]
@@ -747,6 +759,7 @@ mod tests {
         // Not supported yet rather than silently flattened: a model told it received text when it was
         // sent a picture is worse than a caller who has to wait for the next version.
         let error = build(
+            &model(),
             &request(vec![Message {
                 role: crate::message::Role::User,
                 content: Content::new([Part::Image {
@@ -789,7 +802,13 @@ mod tests {
         // builder does not quietly look at a bag it was not given a type for.
         let body = body(&request(vec![Message::user("hi")]));
         assert!(body["options"].is_null());
-        let prepared = build(&request(vec![Message::user("hi")]), &config(), false).unwrap();
+        let prepared = build(
+            &model(),
+            &request(vec![Message::user("hi")]),
+            &config(),
+            false,
+        )
+        .unwrap();
         assert!(prepared.warnings.is_empty());
     }
 

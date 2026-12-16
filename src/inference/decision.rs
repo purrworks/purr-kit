@@ -138,8 +138,6 @@ pub enum Verdict {
 /// One batch of questions put to a decision model.
 #[derive(Debug, Clone, Default)]
 pub struct DecisionRequest {
-    /// Which model decides.
-    pub model: Option<ModelRef>,
     /// What the questions are about.
     pub input: Content,
     /// The questions, answered in order.

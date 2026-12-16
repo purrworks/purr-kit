@@ -111,8 +111,8 @@ impl Anthropic {
     }
 
     /// One `POST /v1/messages`, whole.
-    async fn answer(&self, request: ModelRequest) -> Result<GenerateResponse> {
-        let prepared = messages::request::build(&request, &self.config, false)?;
+    async fn answer(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
+        let prepared = messages::request::build(model, &request, &self.config, false)?;
         let url = self.config.endpoint.url(Resource::Messages);
 
         let response = self
@@ -161,8 +161,8 @@ impl Anthropic {
     ///
     /// The body is the one a whole call sends, with `stream: true` in it, so the two ask for the same
     /// thing and differ only in how the answer comes back.
-    async fn stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
-        let prepared = messages::request::build(&request, &self.config, true)?;
+    async fn stream(&self, model: &ModelRef, request: ModelRequest) -> Result<Box<dyn Stream>> {
+        let prepared = messages::request::build(model, &request, &self.config, true)?;
         let url = self.config.endpoint.url(Resource::Messages);
 
         let response = self
@@ -231,26 +231,21 @@ impl Generator for Anthropic {
         ACCEPTS
     }
 
-    async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
-        self.answer(request).await
+    async fn generate(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
+        self.answer(model, request).await
     }
 
-    async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
-        self.stream(request).await
+    async fn generate_stream(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        self.stream(model, request).await
     }
 }
 
 /// The routes this driver's generator serves.
 const ACCEPTS: &[&str] = &[MessagesOptions::ID];
-
-/// The model a call resolves to, through the fallback and vendor check every driver shares.
-pub(crate) fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    crate::inference::driver::model::resolve_model(
-        request.model.as_ref(),
-        config.vendor(),
-        config.default_model.as_ref(),
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -261,6 +256,10 @@ mod tests {
 
     use super::*;
     use crate::inference::{DecisionRequest, EmbedRequest};
+
+    fn model() -> ModelRef {
+        ModelRef::new("anthropic/claude-sonnet-4-5").unwrap()
+    }
 
     fn provider() -> Provider {
         let config = Config::new(
@@ -278,12 +277,15 @@ mod tests {
         // One operation, so the door says what the vendor is rather than a stub pretending to try:
         // a caller routes on the kind, and `Internal` or `Unavailable` would be a lie about this host.
         let provider = provider();
-        let error = provider.embed(EmbedRequest::default()).await.unwrap_err();
+        let error = provider
+            .embed(&model(), EmbedRequest::default())
+            .await
+            .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported);
         assert!(error.message.contains("embedding"), "{error:?}");
 
         let error = provider
-            .decide(DecisionRequest::default())
+            .decide(&model(), DecisionRequest::default())
             .await
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported);

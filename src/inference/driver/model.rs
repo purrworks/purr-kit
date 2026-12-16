@@ -6,34 +6,18 @@
 use crate::error::{Error, Result};
 use crate::inference::{ModelId, ModelRef};
 
-/// The model a call resolves to, refusing a name this driver cannot route.
+/// Refuse a call naming a vendor this driver does not answer to.
 ///
-/// A request that names no model uses the configured default. The vendor half of a `ModelRef` is
-/// what says this driver was meant at all, so a request naming another vendor is refused at `model`.
-pub(crate) fn resolve_model(
-    model: Option<&ModelRef>,
-    vendor: &str,
-    default_model: Option<&ModelId>,
-) -> Result<ModelRef> {
-    let model = match model {
-        Some(model) => model.clone(),
-        None => {
-            let id = default_model.ok_or_else(|| {
-                Error::invalid("the request names no model, and this driver has no default")
-                    .at("model")
-            })?;
-            answering_model(vendor, id.as_str())?
-        }
-    };
+/// The vendor half of a `ModelRef` is what says this driver was meant at all, so a call naming
+/// another vendor is refused at `model` rather than left to the 404 the server would give.
+pub(crate) fn check_model(model: &ModelRef, vendor: &str) -> Result<()> {
     if model.vendor() != vendor {
-        // The route is wrong, and the answer is a local coordinate rather than the 404 the server
-        // would eventually give for a model it has never heard of.
         return Err(Error::invalid(format!(
-            "this driver answers to {vendor:?}, and the request names {model}"
+            "this driver answers to {vendor:?}, and the call names {model}"
         ))
         .at("model"));
     }
-    Ok(model)
+    Ok(())
 }
 
 /// The reference a provider's own model name becomes, without losing a slash inside it.
@@ -69,9 +53,15 @@ mod tests {
     #[test]
     fn a_model_from_another_vendor_is_refused_at_the_model() {
         let requested = ModelRef::new("anthropic/claude-sonnet-4-5").unwrap();
-        let error = resolve_model(Some(&requested), "openai", None).unwrap_err();
+        let error = check_model(&requested, "openai").unwrap_err();
         assert_eq!(error.kind, crate::ErrorKind::Invalid);
         assert_eq!(error.field.as_deref(), Some("model"));
         assert!(error.message.contains("\"openai\""), "{error:?}");
+    }
+
+    #[test]
+    fn a_model_from_this_vendor_is_admitted_unchanged() {
+        let requested = ModelRef::new("openai/gpt-5").unwrap();
+        check_model(&requested, "openai").unwrap();
     }
 }

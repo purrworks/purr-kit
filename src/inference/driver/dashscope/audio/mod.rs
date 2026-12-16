@@ -12,16 +12,17 @@ pub use options::{AudioFormat, AudioTtsOptions, HotFix, QwenTtsOptions, SpeechOp
 pub(crate) use stream::Assembler;
 
 use crate::error::Result;
-use crate::inference::{GenerateResponse, ModelRequest, Stream};
+use crate::inference::{GenerateResponse, ModelRef, ModelRequest, Stream};
 
 use super::DashScope;
 
 /// One whole speech call.
 pub(crate) async fn generate(
     driver: &DashScope,
+    model: &ModelRef,
     request: ModelRequest,
 ) -> Result<GenerateResponse> {
-    let prepared = request::build(&request, driver.config())?;
+    let prepared = request::build(model, &request, driver.config())?;
     let posted = driver.post(prepared.prepared).await?;
     response::parse(
         &posted.body,
@@ -33,8 +34,12 @@ pub(crate) async fn generate(
 }
 
 /// One streamed speech call.
-pub(crate) async fn stream(driver: &DashScope, request: ModelRequest) -> Result<Box<dyn Stream>> {
-    let prepared = request::build(&request, driver.config())?;
+pub(crate) async fn stream(
+    driver: &DashScope,
+    model: &ModelRef,
+    request: ModelRequest,
+) -> Result<Box<dyn Stream>> {
+    let prepared = request::build(model, &request, driver.config())?;
     let model = prepared.prepared.model.clone();
     let (response, request_id) = driver.open_stream(prepared.prepared).await?;
     let assembler = Assembler::new(

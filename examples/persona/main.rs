@@ -214,11 +214,13 @@ impl Tool for AskModel {
         // model would do the same because the call was made to get an answer, not to dispatch.
         let response = models
             .provider
-            .generate(ModelRequest {
-                model: Some(ModelRef::new(MODEL)?),
-                messages: vec![Message::user(question)].into(),
-                ..ModelRequest::default()
-            })
+            .generate(
+                &ModelRef::new(MODEL)?,
+                ModelRequest {
+                    messages: vec![Message::user(question)].into(),
+                    ..ModelRequest::default()
+                },
+            )
             .await?;
         Ok(Content::text(response.message.content.as_text()))
     }
@@ -317,7 +319,7 @@ struct Scripted;
 
 #[async_trait]
 impl Generator for Scripted {
-    async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
+    async fn generate(&self, _model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
         let called: Vec<String> = request
             .messages
             .iter()
@@ -360,7 +362,11 @@ impl Generator for Scripted {
         })
     }
 
-    async fn generate_stream(&self, _request: ModelRequest) -> Result<Box<dyn Stream>> {
+    async fn generate_stream(
+        &self,
+        _model: &ModelRef,
+        _request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
         Err(Error::unsupported("the scripted provider answers whole calls only").at("stream"))
     }
 }
@@ -454,14 +460,13 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
         // Step 1: build the request from the conversation, the catalogue, and the tools serving now.
         let request = ModelRequest {
-            model: Some(ModelRef::new(MODEL)?),
             messages: messages.clone().into(),
             tools: registry.definitions().into(),
             ..ModelRequest::default()
         };
 
         // Step 2: call the provider once.
-        let response = provider.generate(request).await?;
+        let response = provider.generate(&ModelRef::new(MODEL)?, request).await?;
         let calls: Vec<ToolCall> = response
             .message
             .content

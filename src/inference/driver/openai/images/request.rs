@@ -94,11 +94,12 @@ fn edit_inputs(messages: &[Message]) -> Result<(Vec<MediaSource>, String)> {
 
 /// Build the body for a generation.
 pub(crate) fn generations(
+    model: &ModelRef,
     request: &ModelRequest,
     config: &Config,
     options: &ImagesOptions,
 ) -> Result<PreparedImages> {
-    let model = crate::inference::driver::openai::model_of(request, config)?;
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     let prompt = prompt_of(&request.messages)?;
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(model.name()));
@@ -139,13 +140,16 @@ pub(crate) fn generations(
     Ok(PreparedImages {
         body: Some(Value::Object(body)),
         form: None,
-        model,
+        model: model.clone(),
     })
 }
 
 /// The edit form a bench builds, so the payload cost is measurable.
 #[doc(hidden)]
-pub fn images_form_for_bench(request: &ModelRequest) -> Option<reqwest::multipart::Form> {
+pub fn images_form_for_bench(
+    model: &ModelRef,
+    request: &ModelRequest,
+) -> Option<reqwest::multipart::Form> {
     let config = crate::inference::driver::openai::config::Config::new(
         crate::inference::driver::Auth::Bearer("bench".to_owned()),
         Default::default(),
@@ -155,16 +159,17 @@ pub fn images_form_for_bench(request: &ModelRequest) -> Option<reqwest::multipar
         .get::<crate::inference::driver::openai::ImageEditOptions>()
         .cloned()
         .unwrap_or_default();
-    edits(request, &config, &options).ok()?.form
+    edits(model, request, &config, &options).ok()?.form
 }
 
 /// Build the multipart body for an edit.
 pub(crate) fn edits(
+    model: &ModelRef,
     request: &ModelRequest,
     config: &Config,
     options: &ImageEditOptions,
 ) -> Result<PreparedImages> {
-    let model = crate::inference::driver::openai::model_of(request, config)?;
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     let (images, prompt) = edit_inputs(&request.messages)?;
     let mut form = reqwest::multipart::Form::new()
         .text("model", model.name().to_owned())
@@ -230,7 +235,7 @@ pub(crate) fn edits(
     Ok(PreparedImages {
         body: None,
         form: Some(form),
-        model,
+        model: model.clone(),
     })
 }
 

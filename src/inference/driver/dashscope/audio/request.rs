@@ -53,8 +53,12 @@ pub(crate) struct PreparedSpeech {
 }
 
 /// Build one speech request.
-pub(crate) fn build(request: &ModelRequest, config: &Config) -> Result<PreparedSpeech> {
-    let model = model_of(request, config)?;
+pub(crate) fn build(
+    model: &ModelRef,
+    request: &ModelRequest,
+    config: &Config,
+) -> Result<PreparedSpeech> {
+    crate::inference::driver::model::check_model(model, config.vendor())?;
     let text = text_of(request)?;
     let options = request
         .options
@@ -66,8 +70,8 @@ pub(crate) fn build(request: &ModelRequest, config: &Config) -> Result<PreparedS
             .at(format!("options.{}.voice", SpeechOptions::ID)));
     }
     match options {
-        SpeechOptions::QwenTts(options) => qwen(model, text, options),
-        SpeechOptions::AudioTts(options) => audio(model, text, options),
+        SpeechOptions::QwenTts(options) => qwen(model.clone(), text, options),
+        SpeechOptions::AudioTts(options) => audio(model.clone(), text, options),
     }
 }
 
@@ -261,15 +265,6 @@ fn text_of(request: &ModelRequest) -> Result<String> {
     }
 }
 
-/// The model a request resolves to.
-fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    crate::inference::driver::model::resolve_model(
-        request.model.as_ref(),
-        config.vendor(),
-        config.default_model.as_ref(),
-    )
-}
-
 /// A finite `f32` as the shortest JSON number it can be written as.
 fn float(value: f32) -> Value {
     match value.to_string().parse::<serde_json::Number>() {
@@ -292,13 +287,16 @@ mod tests {
     use crate::inference::driver::Auth;
     use crate::message::Content;
 
+    fn model() -> ModelRef {
+        ModelRef::new("dashscope/qwen-tts").unwrap()
+    }
+
     fn config() -> Config {
         Config::new(Auth::Bearer("k".to_owned()), Default::default())
     }
 
     fn request(text: &str, options: SpeechOptions) -> ModelRequest {
         let mut request = ModelRequest {
-            model: Some(ModelRef::new("dashscope/qwen-tts").unwrap()),
             messages: std::sync::Arc::from([crate::message::Message::user(text)]),
             ..ModelRequest::default()
         };
@@ -311,6 +309,7 @@ mod tests {
         let mut options = QwenTtsOptions::new("Cherry");
         options.language_type = Some("Chinese".to_owned());
         let prepared = build(
+            &model(),
             &request("say this", SpeechOptions::QwenTts(options)),
             &config(),
         )
@@ -351,6 +350,7 @@ mod tests {
             ..AudioTtsOptions::new("Ethan")
         };
         let prepared = build(
+            &model(),
             &request("<speak>say this</speak>", SpeechOptions::AudioTts(options)),
             &config(),
         )
@@ -381,6 +381,7 @@ mod tests {
     fn qwen_tts_refuses_text_over_its_character_limit() {
         let text = "a".repeat(601);
         let error = build(
+            &model(),
             &request(&text, SpeechOptions::qwen_tts("Cherry")),
             &config(),
         )
@@ -391,7 +392,12 @@ mod tests {
 
     #[test]
     fn an_empty_voice_and_a_non_text_turn_are_refused() {
-        let error = build(&request("speak", SpeechOptions::qwen_tts("")), &config()).unwrap_err();
+        let error = build(
+            &model(),
+            &request("speak", SpeechOptions::qwen_tts("")),
+            &config(),
+        )
+        .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert!(error.field.as_deref().unwrap().ends_with("voice"));
 
@@ -408,7 +414,7 @@ mod tests {
             }]),
             metadata: None,
         }]);
-        let error = build(&request, &config()).unwrap_err();
+        let error = build(&model(), &request, &config()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported);
     }
 
@@ -420,7 +426,10 @@ mod tests {
             crate::message::Message::user("speak"),
         ]);
         assert_eq!(
-            build(&history, &config()).unwrap_err().field.as_deref(),
+            build(&model(), &history, &config())
+                .unwrap_err()
+                .field
+                .as_deref(),
             Some("messages")
         );
 
@@ -431,14 +440,17 @@ mod tests {
             input_schema: json!({"type": "object"}),
         }]);
         assert_eq!(
-            build(&tools, &config()).unwrap_err().field.as_deref(),
+            build(&model(), &tools, &config())
+                .unwrap_err()
+                .field
+                .as_deref(),
             Some("tools")
         );
 
         let mut instructions = request("speak", SpeechOptions::qwen_tts("Cherry"));
         instructions.instructions = Some(std::sync::Arc::new(Content::text("be terse")));
         assert_eq!(
-            build(&instructions, &config())
+            build(&model(), &instructions, &config())
                 .unwrap_err()
                 .field
                 .as_deref(),
@@ -451,6 +463,7 @@ mod tests {
         let mut options = AudioTtsOptions::new("Ethan");
         options.sample_rate = Some(11_000);
         let error = build(
+            &model(),
             &request("speak", SpeechOptions::AudioTts(options)),
             &config(),
         )
@@ -461,6 +474,7 @@ mod tests {
         options.format = Some(AudioFormat::Opus);
         options.sample_rate = Some(22_050);
         let error = build(
+            &model(),
             &request("speak", SpeechOptions::AudioTts(options)),
             &config(),
         )
@@ -472,6 +486,7 @@ mod tests {
         options.sample_rate = Some(48_000);
         options.bit_rate = Some(5);
         let error = build(
+            &model(),
             &request("speak", SpeechOptions::AudioTts(options)),
             &config(),
         )
@@ -481,6 +496,7 @@ mod tests {
         let mut options = AudioTtsOptions::new("Ethan");
         options.volume = Some(101);
         let error = build(
+            &model(),
             &request("speak", SpeechOptions::AudioTts(options)),
             &config(),
         )
@@ -490,6 +506,7 @@ mod tests {
         let mut options = AudioTtsOptions::new("Ethan");
         options.rate = Some(0.4);
         let error = build(
+            &model(),
             &request("speak", SpeechOptions::AudioTts(options)),
             &config(),
         )
@@ -499,6 +516,7 @@ mod tests {
         let mut options = AudioTtsOptions::new("Ethan");
         options.pitch = Some(2.1);
         let error = build(
+            &model(),
             &request("speak", SpeechOptions::AudioTts(options)),
             &config(),
         )
@@ -513,6 +531,7 @@ mod tests {
             options.format = Some(AudioFormat::Opus);
             options.sample_rate = Some(rate);
             let prepared = build(
+                &model(),
                 &request("speak", SpeechOptions::AudioTts(options)),
                 &config(),
             )
@@ -524,6 +543,7 @@ mod tests {
             options.format = Some(AudioFormat::Opus);
             options.sample_rate = Some(rate);
             let error = build(
+                &model(),
                 &request("speak", SpeechOptions::AudioTts(options)),
                 &config(),
             )
@@ -545,6 +565,7 @@ mod tests {
             options.format = format;
             options.bit_rate = Some(128);
             let error = build(
+                &model(),
                 &request("speak", SpeechOptions::AudioTts(options)),
                 &config(),
             )
@@ -564,6 +585,7 @@ mod tests {
             .additional_parameters
             .insert("format".to_owned(), json!("mp3"));
         let error = build(
+            &model(),
             &request("speak", SpeechOptions::AudioTts(options)),
             &config(),
         )

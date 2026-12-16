@@ -330,7 +330,6 @@ mod tests {
                 api_version: None,
             },
             auth: Auth::Bearer("k".to_owned()),
-            default_model: None,
             ..Config::default()
         };
         assert!(config.validate().is_ok());

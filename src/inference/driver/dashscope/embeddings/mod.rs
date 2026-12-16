@@ -18,14 +18,18 @@ use async_trait::async_trait;
 
 use super::DashScope;
 use crate::error::{Error, ErrorKind, Result};
-use crate::inference::{EmbedRequest, EmbedResponse, Embedder, ProviderOptions};
+use crate::inference::{EmbedRequest, EmbedResponse, Embedder, ModelRef, ProviderOptions};
 
 /// The embedding options this driver's embedder serves.
 pub(crate) const EMBED_ACCEPTS: &[&str] =
     &[TextEmbeddingOptions::ID, MultiModalEmbeddingOptions::ID];
 
 /// One canonical embedding call, dense only.
-pub(crate) async fn embed(driver: &DashScope, request: EmbedRequest) -> Result<EmbedResponse> {
+pub(crate) async fn embed(
+    driver: &DashScope,
+    model: &ModelRef,
+    request: EmbedRequest,
+) -> Result<EmbedResponse> {
     let route = request::route(&request)?;
     if route == Route::Text
         && matches!(
@@ -39,7 +43,7 @@ pub(crate) async fn embed(driver: &DashScope, request: EmbedRequest) -> Result<E
         )
         .at(format!("options.{}.output_type", TextEmbeddingOptions::ID)));
     }
-    let prepared = build(&request, driver.config(), route)?;
+    let prepared = build(model, &request, driver.config(), route)?;
     let posted = driver.post(prepared.prepared).await?;
     let native = response::parse(
         &posted.body,
@@ -72,10 +76,11 @@ pub(crate) async fn embed(driver: &DashScope, request: EmbedRequest) -> Result<E
 /// One native embedding call, keeping sparse entries and modality labels.
 pub(crate) async fn embed_native(
     driver: &DashScope,
+    model: &ModelRef,
     request: EmbedRequest,
 ) -> Result<NativeEmbeddingResponse> {
     let route = request::route(&request)?;
-    let prepared = build(&request, driver.config(), route)?;
+    let prepared = build(model, &request, driver.config(), route)?;
     let posted = driver.post(prepared.prepared).await?;
     response::parse(
         &posted.body,
@@ -94,7 +99,7 @@ impl Embedder for DashScope {
         EMBED_ACCEPTS
     }
 
-    async fn embed(&self, request: EmbedRequest) -> Result<EmbedResponse> {
-        embed(self, request).await
+    async fn embed(&self, model: &ModelRef, request: EmbedRequest) -> Result<EmbedResponse> {
+        embed(self, model, request).await
     }
 }

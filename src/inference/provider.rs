@@ -22,8 +22,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::{
-    DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, GenerateResponse, ModelRequest,
-    StreamEvent, accept,
+    DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, GenerateResponse, ModelRef,
+    ModelRequest, StreamEvent, accept,
 };
 use crate::error::{Error, ErrorKind, Result};
 
@@ -63,14 +63,18 @@ pub trait Generator: Send + Sync {
     /// # Errors
     ///
     /// The provider failed, or could not serve the request.
-    async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse>;
+    async fn generate(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse>;
 
     /// One call, answered incrementally.
     ///
     /// # Errors
     ///
     /// The provider refused to start, or does not stream.
-    async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>>;
+    async fn generate_stream(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>>;
 }
 
 /// Turning documents into vectors.
@@ -89,7 +93,7 @@ pub trait Embedder: Send + Sync {
     /// # Errors
     ///
     /// The provider failed, or answered a different number of documents than it was given.
-    async fn embed(&self, request: EmbedRequest) -> Result<EmbedResponse>;
+    async fn embed(&self, model: &ModelRef, request: EmbedRequest) -> Result<EmbedResponse>;
 }
 
 /// Answering a batch of typed questions.
@@ -108,7 +112,7 @@ pub trait Decider: Send + Sync {
     /// # Errors
     ///
     /// The provider failed, or answered a different number of questions than it was asked.
-    async fn decide(&self, request: DecisionRequest) -> Result<DecisionResponse>;
+    async fn decide(&self, model: &ModelRef, request: DecisionRequest) -> Result<DecisionResponse>;
 }
 
 /// One vendor: the operations it serves.
@@ -170,11 +174,15 @@ impl Provider {
     /// [`crate::inference::Output::is_generation`]), carries an
     /// option the driver does not declare, the provider failed, or the answer contradicts its own
     /// totals.
-    pub async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
+    pub async fn generate(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
         crate::message::validate_well_formed(&request.messages)?;
         generation_output(&request)?;
         accept(&request.options, self.generator.accepts())?;
-        let response = self.generator.generate(request).await?;
+        let response = self.generator.generate(model, request).await?;
         response.validate()?;
         Ok(response)
     }
@@ -185,11 +193,15 @@ impl Provider {
     ///
     /// The conversation is not well formed, the request names an operation rather than a shape, carries
     /// an unknown option, or the provider refused to start.
-    pub async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
+    pub async fn generate_stream(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
         crate::message::validate_well_formed(&request.messages)?;
         generation_output(&request)?;
         accept(&request.options, self.generator.accepts())?;
-        let stream = self.generator.generate_stream(request).await?;
+        let stream = self.generator.generate_stream(model, request).await?;
         Ok(Box::new(CheckedStream { inner: stream }))
     }
 
@@ -199,14 +211,14 @@ impl Provider {
     ///
     /// This vendor serves no embeddings, the request carries an unknown option, the provider failed,
     /// or it answered a different number of documents than it was given.
-    pub async fn embed(&self, request: EmbedRequest) -> Result<EmbedResponse> {
+    pub async fn embed(&self, model: &ModelRef, request: EmbedRequest) -> Result<EmbedResponse> {
         let embedder = self.embedder.as_ref().ok_or_else(|| {
             Error::new(ErrorKind::Unsupported, "this vendor serves no embeddings")
         })?;
         accept(&request.options, embedder.accepts())?;
         let expected = request.input.len();
         let width = request.dimensions;
-        let response = embedder.embed(request).await?;
+        let response = embedder.embed(model, request).await?;
         response.validate(expected)?;
         if let Some(width) = width {
             let wrong = response
@@ -230,7 +242,11 @@ impl Provider {
     ///
     /// This vendor serves no judgments, the request carries an unknown option, the provider failed,
     /// or it answered a different number of questions than it was asked.
-    pub async fn decide(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+    pub async fn decide(
+        &self,
+        model: &ModelRef,
+        request: DecisionRequest,
+    ) -> Result<DecisionResponse> {
         let decider = self
             .decider
             .as_ref()
@@ -239,7 +255,7 @@ impl Provider {
         // The questions are kept so the answers can be checked against them: a driver that answers a
         // choice question with an undeclared label, or with the wrong shape, has not answered it.
         let questions = request.questions.clone();
-        let response = decider.decide(request).await?;
+        let response = decider.decide(model, request).await?;
         response.validate(&questions)?;
         Ok(response)
     }
@@ -360,7 +376,11 @@ mod tests {
             &["test/text"]
         }
 
-        async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
+        async fn generate(
+            &self,
+            _model: &ModelRef,
+            request: ModelRequest,
+        ) -> Result<GenerateResponse> {
             // The test that options reach a driver asserts through this: a driver that silently lost
             // them would fail here rather than pass a test that only checked for `Ok`.
             if let Some(temperature) = request.options.get::<Temperature>() {
@@ -369,7 +389,11 @@ mod tests {
             Ok(answer())
         }
 
-        async fn generate_stream(&self, _request: ModelRequest) -> Result<Box<dyn Stream>> {
+        async fn generate_stream(
+            &self,
+            _model: &ModelRef,
+            _request: ModelRequest,
+        ) -> Result<Box<dyn Stream>> {
             Err(Error::internal("no stream"))
         }
     }
@@ -378,14 +402,22 @@ mod tests {
 
     #[async_trait]
     impl Generator for Contradictory {
-        async fn generate(&self, _request: ModelRequest) -> Result<GenerateResponse> {
+        async fn generate(
+            &self,
+            _model: &ModelRef,
+            _request: ModelRequest,
+        ) -> Result<GenerateResponse> {
             let mut response = answer();
             response.outcome.usage.input_tokens = 1;
             response.outcome.usage.input.cache_read_tokens = Some(99);
             Ok(response)
         }
 
-        async fn generate_stream(&self, _request: ModelRequest) -> Result<Box<dyn Stream>> {
+        async fn generate_stream(
+            &self,
+            _model: &ModelRef,
+            _request: ModelRequest,
+        ) -> Result<Box<dyn Stream>> {
             Err(Error::internal("no stream"))
         }
     }
@@ -393,7 +425,7 @@ mod tests {
     struct WideEmbedder;
     #[async_trait]
     impl Embedder for WideEmbedder {
-        async fn embed(&self, _request: EmbedRequest) -> Result<EmbedResponse> {
+        async fn embed(&self, _model: &ModelRef, _request: EmbedRequest) -> Result<EmbedResponse> {
             // Two vectors for one document: the count check exists for exactly this.
             Ok(EmbedResponse {
                 model: ModelRef::new("test/embed").unwrap(),
@@ -403,9 +435,12 @@ mod tests {
         }
     }
 
+    fn model() -> ModelRef {
+        ModelRef::new("test/text-model").unwrap()
+    }
+
     fn request() -> ModelRequest {
         ModelRequest {
-            model: Some(ModelRef::new("test/text-model").unwrap()),
             messages: vec![Message::user("hi")].into(),
             ..ModelRequest::default()
         }
@@ -416,12 +451,20 @@ mod tests {
 
     #[async_trait]
     impl Generator for Counting {
-        async fn generate(&self, _request: ModelRequest) -> Result<GenerateResponse> {
+        async fn generate(
+            &self,
+            _model: &ModelRef,
+            _request: ModelRequest,
+        ) -> Result<GenerateResponse> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(answer())
         }
 
-        async fn generate_stream(&self, _request: ModelRequest) -> Result<Box<dyn Stream>> {
+        async fn generate_stream(
+            &self,
+            _model: &ModelRef,
+            _request: ModelRequest,
+        ) -> Result<Box<dyn Stream>> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(Error::internal("no stream"))
         }
@@ -454,7 +497,7 @@ mod tests {
         let mut request = request();
         request.messages = unanswered_call();
 
-        let error = provider.generate(request).await.unwrap_err();
+        let error = provider.generate(&model(), request).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert_eq!(error.field, None, "the path is in the message, not a field");
         assert!(error.message.contains("call_1"), "{error:?}");
@@ -472,7 +515,7 @@ mod tests {
         let mut request = request();
         request.messages = unanswered_call();
 
-        assert!(provider.generate_stream(request).await.is_err());
+        assert!(provider.generate_stream(&model(), request).await.is_err());
         assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -482,7 +525,7 @@ mod tests {
         let mut request = request();
         request.options.insert(Size(512));
 
-        let error = provider.generate(request).await.unwrap_err();
+        let error = provider.generate(&model(), request).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert_eq!(error.field.as_deref(), Some("options.test/image"));
     }
@@ -492,13 +535,13 @@ mod tests {
         let provider = Provider::new(Arc::new(Quiet));
         let mut request = request();
         request.options.insert(Temperature(0.2));
-        provider.generate(request).await.unwrap();
+        provider.generate(&model(), request).await.unwrap();
     }
 
     #[tokio::test]
     async fn an_answer_that_contradicts_its_own_totals_is_refused() {
         let provider = Provider::new(Arc::new(Contradictory));
-        let error = provider.generate(request()).await.unwrap_err();
+        let error = provider.generate(&model(), request()).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert!(error.message.contains("cache"), "{error:?}");
     }
@@ -506,14 +549,20 @@ mod tests {
     #[tokio::test]
     async fn a_vendor_without_an_embedder_says_so_instead_of_pretending() {
         let provider = Provider::new(Arc::new(Quiet));
-        let error = provider.embed(EmbedRequest::default()).await.unwrap_err();
+        let error = provider
+            .embed(&model(), EmbedRequest::default())
+            .await
+            .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported);
     }
 
     #[tokio::test]
     async fn an_embedding_answer_with_the_wrong_number_of_vectors_is_refused() {
         let provider = Provider::new(Arc::new(Quiet)).with_embedder(Arc::new(WideEmbedder));
-        let error = provider.embed(EmbedRequest::default()).await.unwrap_err();
+        let error = provider
+            .embed(&model(), EmbedRequest::default())
+            .await
+            .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Internal);
         assert_eq!(error.field.as_deref(), Some("vectors"));
     }
@@ -557,11 +606,19 @@ mod tests {
 
     #[async_trait]
     impl Generator for Streaming {
-        async fn generate(&self, _request: ModelRequest) -> Result<GenerateResponse> {
+        async fn generate(
+            &self,
+            _model: &ModelRef,
+            _request: ModelRequest,
+        ) -> Result<GenerateResponse> {
             Err(Error::internal("use the stream"))
         }
 
-        async fn generate_stream(&self, _request: ModelRequest) -> Result<Box<dyn Stream>> {
+        async fn generate_stream(
+            &self,
+            _model: &ModelRef,
+            _request: ModelRequest,
+        ) -> Result<Box<dyn Stream>> {
             Ok(Box::new(Scripted {
                 events: self.events.clone(),
                 answer: self.answer.clone(),
@@ -586,7 +643,7 @@ mod tests {
             answer: Some(Ok(answer())),
         }));
 
-        let mut stream = provider.generate_stream(request()).await.unwrap();
+        let mut stream = provider.generate_stream(&model(), request()).await.unwrap();
         let first = stream.next().await.unwrap().unwrap();
         assert!(matches!(first, StreamEvent::Text { .. }));
         assert!(stream.next().await.is_none());
@@ -602,7 +659,7 @@ mod tests {
             answer: Some(Ok(contradictory())),
         }));
 
-        let stream = provider.generate_stream(request()).await.unwrap();
+        let stream = provider.generate_stream(&model(), request()).await.unwrap();
         let error = stream.result().unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert!(error.message.contains("cache"), "{error:?}");
@@ -616,7 +673,7 @@ mod tests {
         }));
         let mut request = request();
         request.options.insert(Size(1));
-        assert!(provider.generate_stream(request).await.is_err());
+        assert!(provider.generate_stream(&model(), request).await.is_err());
     }
 
     struct Judge {
@@ -629,7 +686,11 @@ mod tests {
             &["test/text"]
         }
 
-        async fn decide(&self, _request: DecisionRequest) -> Result<DecisionResponse> {
+        async fn decide(
+            &self,
+            _model: &ModelRef,
+            _request: DecisionRequest,
+        ) -> Result<DecisionResponse> {
             Ok(DecisionResponse {
                 model: ModelRef::new("test/text-model").unwrap(),
                 verdicts: self.verdicts.clone(),
@@ -640,7 +701,6 @@ mod tests {
 
     fn one_question() -> DecisionRequest {
         DecisionRequest {
-            model: None,
             input: crate::message::Content::text("is this a question?"),
             questions: vec![Question {
                 name: "kind".to_owned(),
@@ -656,7 +716,7 @@ mod tests {
     #[tokio::test]
     async fn a_vendor_without_a_decider_says_so_instead_of_pretending() {
         let provider = Provider::new(Arc::new(Quiet));
-        let error = provider.decide(one_question()).await.unwrap_err();
+        let error = provider.decide(&model(), one_question()).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported);
     }
 
@@ -665,7 +725,7 @@ mod tests {
         let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
             verdicts: Vec::new(),
         }));
-        let error = provider.decide(one_question()).await.unwrap_err();
+        let error = provider.decide(&model(), one_question()).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unusable);
         assert_eq!(error.field.as_deref(), Some("verdicts"));
     }
@@ -679,7 +739,7 @@ mod tests {
                 candidates: Vec::new(),
             }],
         }));
-        let response = provider.decide(one_question()).await.unwrap();
+        let response = provider.decide(&model(), one_question()).await.unwrap();
         assert_eq!(response.verdicts.len(), 1);
     }
 
@@ -692,7 +752,7 @@ mod tests {
         }));
         let mut request = one_question();
         request.options.insert(Size(9));
-        let error = provider.decide(request).await.unwrap_err();
+        let error = provider.decide(&model(), request).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
     }
 
@@ -701,7 +761,11 @@ mod tests {
         // `Provider::generator` exists for a driver's own tests, so it must not perform the checks
         // `Provider::generate` does. This test states the trade: bypassing the door bypasses both.
         let provider = Provider::new(Arc::new(Contradictory));
-        let response = provider.generator().generate(request()).await.unwrap();
+        let response = provider
+            .generator()
+            .generate(&model(), request())
+            .await
+            .unwrap();
         assert_eq!(
             response.outcome.usage.input.cache_read_tokens,
             Some(99),
@@ -711,7 +775,11 @@ mod tests {
         let mut request = request();
         request.options.insert(Size(512));
         assert!(
-            provider.generator().generate(request).await.is_ok(),
+            provider
+                .generator()
+                .generate(&model(), request)
+                .await
+                .is_ok(),
             "and it does not check options either"
         );
     }
@@ -726,7 +794,7 @@ mod tests {
                 candidates: Vec::new(),
             }],
         }));
-        let error = provider.decide(one_question()).await.unwrap_err();
+        let error = provider.decide(&model(), one_question()).await.unwrap_err();
         assert_eq!(error.kind, crate::ErrorKind::Unusable);
         assert_eq!(error.field.as_deref(), Some("verdicts[0]"));
     }
@@ -740,7 +808,7 @@ mod tests {
                 candidates: Vec::new(),
             }],
         }));
-        let error = provider.decide(one_question()).await.unwrap_err();
+        let error = provider.decide(&model(), one_question()).await.unwrap_err();
         assert_eq!(error.kind, crate::ErrorKind::Unusable);
         assert!(error.message.contains("maybe"), "{error:?}");
     }
@@ -752,7 +820,7 @@ mod tests {
                 reason: Some("not enough evidence".to_owned()),
             }],
         }));
-        provider.decide(one_question()).await.unwrap();
+        provider.decide(&model(), one_question()).await.unwrap();
     }
 
     #[tokio::test]
@@ -761,7 +829,11 @@ mod tests {
 
         #[async_trait]
         impl Embedder for Narrow {
-            async fn embed(&self, _request: EmbedRequest) -> Result<EmbedResponse> {
+            async fn embed(
+                &self,
+                _model: &ModelRef,
+                _request: EmbedRequest,
+            ) -> Result<EmbedResponse> {
                 Ok(EmbedResponse {
                     model: ModelRef::new("test/embed").unwrap(),
                     vectors: vec![vec![0.0; 4]],
@@ -776,7 +848,7 @@ mod tests {
             dimensions: Some(8),
             ..EmbedRequest::default()
         };
-        let error = provider.embed(request).await.unwrap_err();
+        let error = provider.embed(&model(), request).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unusable);
         assert_eq!(error.field.as_deref(), Some("vectors"));
     }
@@ -797,7 +869,7 @@ mod tests {
             answer: Some(Ok(answer())),
         }));
 
-        let mut stream = provider.generate_stream(request()).await.unwrap();
+        let mut stream = provider.generate_stream(&model(), request()).await.unwrap();
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
     }
@@ -815,7 +887,7 @@ mod tests {
         {
             let mut request = request();
             request.output = Some(*operation);
-            let error = provider.generate(request).await.unwrap_err();
+            let error = provider.generate(&model(), request).await.unwrap_err();
             assert_eq!(error.kind, ErrorKind::Invalid, "{operation:?}");
             assert_eq!(error.field.as_deref(), Some("output"), "{operation:?}");
             refused += 1;
@@ -830,7 +902,7 @@ mod tests {
         for shape in Output::all().iter().filter(|output| output.is_generation()) {
             let mut request = request();
             request.output = Some(*shape);
-            provider.generate(request).await.unwrap();
+            provider.generate(&model(), request).await.unwrap();
             admitted += 1;
         }
         assert_eq!(admitted, 4, "the shapes are Text, Image, Audio and Video");

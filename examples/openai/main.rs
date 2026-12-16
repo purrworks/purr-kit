@@ -106,14 +106,16 @@ async fn attempt(label: &str, model: &str, call: impl std::future::Future<Output
 
 async fn text_turn(provider: &Provider) -> ExampleResult {
     let response = provider
-        .generate(ModelRequest {
-            model: Some(ModelRef::new(TEXT_MODEL)?),
-            messages: vec![Message::user(
-                "In one sentence, what can an application build with purr-kit?",
-            )]
-            .into(),
-            ..ModelRequest::default()
-        })
+        .generate(
+            &ModelRef::new(TEXT_MODEL)?,
+            ModelRequest {
+                messages: vec![Message::user(
+                    "In one sentence, what can an application build with purr-kit?",
+                )]
+                .into(),
+                ..ModelRequest::default()
+            },
+        )
         .await?;
     println!(
         "text: model={} text={:?} input_tokens={} output_tokens={}",
@@ -143,12 +145,14 @@ async fn tool_round_trip(provider: &Provider) -> ExampleResult {
         "Call read_file exactly once for hello.txt, then wait for its contents. Do not answer from memory.",
     )];
     let first = provider
-        .generate(ModelRequest {
-            model: Some(ModelRef::new(TEXT_MODEL)?),
-            messages: conversation.clone().into(),
-            tools: vec![read_file.clone()].into(),
-            ..ModelRequest::default()
-        })
+        .generate(
+            &ModelRef::new(TEXT_MODEL)?,
+            ModelRequest {
+                messages: conversation.clone().into(),
+                tools: vec![read_file.clone()].into(),
+                ..ModelRequest::default()
+            },
+        )
         .await?;
     let call = first
         .message
@@ -183,12 +187,14 @@ async fn tool_round_trip(provider: &Provider) -> ExampleResult {
         metadata: None,
     });
     let final_answer = provider
-        .generate(ModelRequest {
-            model: Some(ModelRef::new(TEXT_MODEL)?),
-            messages: conversation.into(),
-            tools: vec![read_file].into(),
-            ..ModelRequest::default()
-        })
+        .generate(
+            &ModelRef::new(TEXT_MODEL)?,
+            ModelRequest {
+                messages: conversation.into(),
+                tools: vec![read_file].into(),
+                ..ModelRequest::default()
+            },
+        )
         .await?;
     println!(
         "tool-result: model={} final_text={:?}",
@@ -200,14 +206,16 @@ async fn tool_round_trip(provider: &Provider) -> ExampleResult {
 
 async fn streamed_turn(provider: &Provider) -> ExampleResult {
     let mut stream = provider
-        .generate_stream(ModelRequest {
-            model: Some(ModelRef::new(TEXT_MODEL)?),
-            messages: vec![Message::user(
-                "Count from one to five, with one word per number.",
-            )]
-            .into(),
-            ..ModelRequest::default()
-        })
+        .generate_stream(
+            &ModelRef::new(TEXT_MODEL)?,
+            ModelRequest {
+                messages: vec![Message::user(
+                    "Count from one to five, with one word per number.",
+                )]
+                .into(),
+                ..ModelRequest::default()
+            },
+        )
         .await?;
     print!("stream-fragments: model={TEXT_MODEL} text=");
     std::io::stdout().flush()?;
@@ -241,8 +249,8 @@ async fn streamed_turn(provider: &Provider) -> ExampleResult {
 }
 
 async fn image(provider: &Provider) -> ExampleResult {
+    let model = ModelRef::new(IMAGE_MODEL)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(IMAGE_MODEL)?),
         messages: vec![Message::user(
             "A small orange cat sitting beside a mechanical keyboard, flat illustration.",
         )]
@@ -255,7 +263,7 @@ async fn image(provider: &Provider) -> ExampleResult {
         output_format: Some(ImageOutputFormat::Png),
         ..ImagesOptions::default()
     });
-    let response = provider.generate(request).await?;
+    let response = provider.generate(&model, request).await?;
     let image_parts = response
         .message
         .content
@@ -290,8 +298,8 @@ async fn image(provider: &Provider) -> ExampleResult {
 async fn speech(provider: &Provider) -> ExampleResult {
     let mut options = AudioSpeechOptions::new(Voice::Alloy);
     options.response_format = Some(AudioResponseFormat::Mp3);
+    let model = ModelRef::new(SPEECH_MODEL)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(SPEECH_MODEL)?),
         messages: vec![Message::user(
             "A small toolkit can still give an agent very sharp claws.",
         )]
@@ -300,7 +308,7 @@ async fn speech(provider: &Provider) -> ExampleResult {
         ..ModelRequest::default()
     };
     request.options.insert(options);
-    let response = provider.generate(request).await?;
+    let response = provider.generate(&model, request).await?;
     let source = response
         .message
         .content
@@ -346,13 +354,13 @@ async fn transcription(provider: &Provider) -> ExampleResult {
         }]),
         metadata: None,
     };
+    let model = ModelRef::new(TRANSCRIPTION_MODEL)?;
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(TRANSCRIPTION_MODEL)?),
         messages: vec![recording].into(),
         ..ModelRequest::default()
     };
     request.options.insert(AudioTranscriptionOptions::default());
-    let response = provider.generate(request).await?;
+    let response = provider.generate(&model, request).await?;
     println!(
         "transcription: model={} transcript={:?}",
         response.model,
@@ -395,15 +403,17 @@ fn sine_wav() -> Vec<u8> {
 
 async fn embeddings(provider: &Provider) -> ExampleResult {
     let response = provider
-        .embed(EmbedRequest {
-            model: Some(ModelRef::new(EMBEDDING_MODEL)?),
-            input: vec![
-                Content::text("A catalogue of reusable agent instructions."),
-                Content::text("A sandbox confines what a tool may touch."),
-            ],
-            dimensions: Some(64),
-            ..EmbedRequest::default()
-        })
+        .embed(
+            &ModelRef::new(EMBEDDING_MODEL)?,
+            EmbedRequest {
+                input: vec![
+                    Content::text("A catalogue of reusable agent instructions."),
+                    Content::text("A sandbox confines what a tool may touch."),
+                ],
+                dimensions: Some(64),
+                ..EmbedRequest::default()
+            },
+        )
         .await?;
     let widths = response
         .vectors
@@ -427,18 +437,20 @@ async fn embeddings(provider: &Provider) -> ExampleResult {
 
 async fn decision(provider: &Provider) -> ExampleResult {
     let response = provider
-        .decide(DecisionRequest {
-            model: Some(ModelRef::new(DECISION_MODEL)?),
-            input: Content::text("The battery lasted all day, and the screen is excellent."),
-            questions: vec![Question {
-                name: "sentiment".to_owned(),
-                kind: QuestionKind::Choice,
-                text: "Which sentiment does this review express?".to_owned(),
-                choices: vec!["positive".to_owned(), "negative".to_owned()],
-                levels: Vec::new(),
-            }],
-            ..DecisionRequest::default()
-        })
+        .decide(
+            &ModelRef::new(DECISION_MODEL)?,
+            DecisionRequest {
+                input: Content::text("The battery lasted all day, and the screen is excellent."),
+                questions: vec![Question {
+                    name: "sentiment".to_owned(),
+                    kind: QuestionKind::Choice,
+                    text: "Which sentiment does this review express?".to_owned(),
+                    choices: vec!["positive".to_owned(), "negative".to_owned()],
+                    levels: Vec::new(),
+                }],
+                ..DecisionRequest::default()
+            },
+        )
         .await?;
     let verdict = response.verdicts.first().ok_or_else(|| {
         Error::new(
