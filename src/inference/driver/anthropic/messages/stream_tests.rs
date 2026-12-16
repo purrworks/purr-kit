@@ -620,3 +620,99 @@ fn a_later_message_delta_with_no_reason_does_not_erase_the_one_already_recorded(
         "the later frame's meter still replaces the earlier one"
     );
 }
+
+#[test]
+fn a_malformed_frame_is_remembered_as_the_streams_failure() {
+    let mut assembler = assembler();
+    let error = assembler.apply("{not json").unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("event"));
+    assert!(assembler.settled());
+    assert_eq!(
+        assembler.into_answer().unwrap_err(),
+        error,
+        "the frame's own refusal is remembered rather than reporting truncation"
+    );
+}
+
+#[test]
+fn a_block_frame_without_an_index_is_remembered() {
+    let mut assembler = assembler();
+    let error = assembler
+        .apply(
+            &json!({
+                "type": "content_block_start",
+                "content_block": {"type": "text", "text": ""}
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("event"));
+    assert_eq!(assembler.into_answer().unwrap_err(), error);
+}
+
+#[test]
+fn a_fragment_for_an_unopened_block_is_remembered() {
+    let mut assembler = assembler();
+    feed(&mut assembler, [message_start()]);
+    let error = assembler
+        .apply(&text_delta(0, "orphan").to_string())
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+    assert_eq!(assembler.into_answer().unwrap_err(), error);
+}
+
+#[test]
+fn a_fragment_of_the_wrong_kind_is_remembered() {
+    let mut assembler = assembler();
+    feed(&mut assembler, [message_start(), text_start(0)]);
+    let error = assembler
+        .apply(&json_delta(0, "{}").to_string())
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+    assert_eq!(assembler.into_answer().unwrap_err(), error);
+}
+
+#[test]
+fn a_tool_call_whose_arguments_are_not_json_is_remembered() {
+    let mut assembler = assembler();
+    feed(
+        &mut assembler,
+        [message_start(), tool_start(0), json_delta(0, "{oops")],
+    );
+    let error = assembler.apply(&block_stop(0).to_string()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+    assert!(error.message.contains("not JSON"), "{error:?}");
+    assert_eq!(assembler.into_answer().unwrap_err(), error);
+}
+
+#[test]
+fn a_usage_frame_that_cannot_be_read_is_remembered() {
+    let mut assembler = assembler();
+    feed(&mut assembler, [message_start()]);
+    let error = assembler
+        .apply(&message_delta("end_turn", json!({})).to_string())
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("usage"));
+    assert_eq!(assembler.into_answer().unwrap_err(), error);
+}
+
+#[test]
+fn the_first_failure_survives_a_later_frame() {
+    let mut assembler = assembler();
+    let first = assembler.apply("{not json").unwrap_err();
+    let later = assembler
+        .apply(&json!({"type": "content_block_delta"}).to_string())
+        .unwrap_err();
+    assert_ne!(first, later);
+    assert_eq!(
+        assembler.into_answer().unwrap_err(),
+        first,
+        "the first failure is the one that explains the rest"
+    );
+}

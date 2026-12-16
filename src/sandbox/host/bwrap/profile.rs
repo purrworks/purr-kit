@@ -6,8 +6,7 @@ use super::super::supervisor::Spawn;
 use super::proxy::{PROXY_DIR, ProxyEndpoint};
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{
-    BackendCapabilities, Confine, Enforcement, Files, NetMode, NetPolicy, SessionFeatures,
-    SessionSpec,
+    BackendCapabilities, Confine, Enforcement, Files, NetMode, SessionFeatures, SessionSpec,
 };
 
 /// The paths a command needs before it can run in an otherwise empty root.
@@ -110,7 +109,7 @@ impl Spawn for Profile {
         if spec.argv.is_empty() {
             return Err(Error::invalid("a session needs a command").at("argv"));
         }
-        validate_net(&confine.net)?;
+        confine.net.validate()?;
         // `open` starts a proxy for the two modes that need one. A profile without it would be a
         // boundary this host forgot to build, so it is refused rather than run with no egress
         // boundary at all.
@@ -171,11 +170,10 @@ impl Spawn for Profile {
 
         match proxy {
             Some(proxy) => {
-                let url = format!("http://127.0.0.1:{}", proxy.port);
                 for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
                     argv.push("--setenv".to_owned());
                     argv.push(name.to_owned());
-                    argv.push(url.clone());
+                    argv.push(proxy.url.clone());
                 }
                 argv.push("--setenv".to_owned());
                 argv.push("NO_PROXY".to_owned());
@@ -256,43 +254,6 @@ fn covered(roots: &[String], path: &Path) -> bool {
             || path == root.as_str()
             || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/'))
     })
-}
-
-/// The network combinations this host can keep, and the ones it refuses before a process exists.
-pub(super) fn validate_net(net: &NetPolicy) -> Result<()> {
-    let listed = !net.allow_hosts.is_empty() || !net.rules.is_empty();
-    match net.mode {
-        NetMode::Default => {
-            if listed || net.proxy.is_some() {
-                return Err(Error::unsupported(
-                    "bwrap cannot enforce network rules without a network mode",
-                )
-                .at("net"));
-            }
-        }
-        NetMode::DenyAll => {
-            if listed || net.proxy.is_some() {
-                return Err(Error::invalid(
-                    "a denied network cannot also carry allow-list rules or a proxy",
-                )
-                .at("net"));
-            }
-        }
-        NetMode::AllowList => {
-            if net.proxy.is_some() {
-                return Err(
-                    Error::invalid("an allow-list network cannot also name a proxy")
-                        .at("net.proxy"),
-                );
-            }
-        }
-        NetMode::Proxy => {
-            if net.proxy.is_none() {
-                return Err(Error::invalid("proxy mode needs net.proxy").at("net.proxy"));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The namespaces every bwrap session gets.

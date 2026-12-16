@@ -372,7 +372,10 @@ impl Registry {
         // it a binding anyway would let it answer as though the capability were merely empty. The list
         // says which kind of gap each one is: a capability nothing was provided under, a capability this
         // caller did not declare, and a name provided by another type are not the same fact.
-        let unmet = capabilities.unsatisfied(tool.needs());
+        //
+        // `needs()` is read once so the check and the narrowing speak about the same declaration.
+        let needs = tool.needs();
+        let unmet = capabilities.unsatisfied(needs);
         if !unmet.is_empty() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -388,7 +391,7 @@ impl Registry {
             .at("tool"));
         }
 
-        let allow = Allow::of(tool.needs());
+        let allow = Allow::of(needs);
         let narrowed = capabilities.narrowed(&allow);
         tool.execute(Binding::new(narrowed), arguments).await
     }

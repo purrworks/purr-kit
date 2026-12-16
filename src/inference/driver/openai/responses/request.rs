@@ -9,9 +9,8 @@ use serde_json::{Map, Value, json};
 
 use super::input;
 use super::options::{
-    HostedTool, Include, PromptCacheMode, PromptCacheTtl, ReasoningEffort, ReasoningMode,
-    ReasoningSummary, ResponseFormat, ResponsesOptions, SearchContextSize, ServiceTier, ToolChoice,
-    Truncation, Verbosity,
+    Include, PromptCacheMode, PromptCacheTtl, ReasoningEffort, ReasoningMode, ReasoningSummary,
+    ResponseFormat, ResponsesOptions, ServiceTier, ToolChoice, Truncation, Verbosity,
 };
 use crate::error::{Error, Result};
 use crate::inference::driver::openai::config::Config;
@@ -80,7 +79,7 @@ pub(crate) fn build(
         body.insert("max_output_tokens".to_owned(), json!(max));
     }
 
-    let mut tools: Vec<Value> = request
+    let tools: Vec<Value> = request
         .tools
         .iter()
         .map(function_tool)
@@ -90,6 +89,7 @@ pub(crate) fn build(
     let store = options.and_then(|o| o.store).unwrap_or(false);
 
     if let Some(options) = options {
+        refuse_hosted_tool_options(options)?;
         apply(&mut body, options)?;
         if options.top_logprobs.is_some() && !include.contains(&Include::MessageOutputTextLogprobs)
         {
@@ -97,7 +97,6 @@ pub(crate) fn build(
             // nothing; the include is what makes it mean something.
             include.push(Include::MessageOutputTextLogprobs);
         }
-        tools.extend(options.hosted_tools.iter().map(hosted_tool));
     }
 
     if !store && !include.contains(&Include::ReasoningEncryptedContent) {
@@ -145,42 +144,32 @@ fn function_tool(definition: &ToolDefinition) -> Result<Value> {
     Ok(Value::Object(tool))
 }
 
-/// One tool the provider runs, in the shape this surface uses.
-fn hosted_tool(tool: &HostedTool) -> Value {
-    match tool {
-        HostedTool::WebSearch {
-            allowed_domains,
-            context_size,
-        } => {
-            let mut object = Map::new();
-            object.insert("type".to_owned(), json!("web_search"));
-            if !allowed_domains.is_empty() {
-                object.insert(
-                    "filters".to_owned(),
-                    json!({"allowed_domains": allowed_domains}),
-                );
-            }
-            if let Some(size) = context_size {
-                object.insert(
-                    "search_context_size".to_owned(),
-                    json!(context_size_word(*size)),
-                );
-            }
-            Value::Object(object)
-        }
-        HostedTool::FileSearch {
-            vector_store_ids,
-            max_num_results,
-        } => {
-            let mut object = Map::new();
-            object.insert("type".to_owned(), json!("file_search"));
-            object.insert("vector_store_ids".to_owned(), json!(vector_store_ids));
-            if let Some(results) = max_num_results {
-                object.insert("max_num_results".to_owned(), json!(results));
-            }
-            Value::Object(object)
-        }
+/// Refuse hosted tool requests and their includes before anything is sent.
+///
+/// This driver's answer mapping refuses the `web_search_call` and `file_search_call` items those
+/// tools produce, so a call that asked for one would spend the caller's money and then fail to read
+/// its own answer. The refusal happens while the body is built, before any network call.
+fn refuse_hosted_tool_options(options: &ResponsesOptions) -> Result<()> {
+    if !options.hosted_tools.is_empty() {
+        return Err(Error::unsupported(
+            "this driver does not read hosted tool call output, so hosted_tools cannot be requested",
+        )
+        .at("hosted_tools"));
     }
+    if options.include.iter().any(|include| {
+        matches!(
+            include,
+            Include::FileSearchCallResults
+                | Include::WebSearchCallResults
+                | Include::WebSearchCallActionSources
+        )
+    }) {
+        return Err(Error::unsupported(
+            "this driver does not read hosted tool call output, so a hosted call include cannot be requested",
+        )
+        .at("include"));
+    }
+    Ok(())
 }
 
 /// Everything a caller set, in the words this surface uses.
@@ -384,15 +373,6 @@ const fn wire_include(include: Include) -> &'static str {
     }
 }
 
-/// Where a hosted search reads from, in wire words.
-const fn context_size_word(size: SearchContextSize) -> &'static str {
-    match size {
-        SearchContextSize::Low => "low",
-        SearchContextSize::Medium => "medium",
-        SearchContextSize::High => "high",
-    }
-}
-
 /// Whether a part can be carried as prose.
 fn is_text(part: &crate::message::Part) -> bool {
     matches!(
@@ -411,6 +391,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::inference::driver::openai::responses::options::{HostedTool, SearchContextSize};
     use crate::message::{Content, Message, Part, ToolArguments, ToolCall, ToolName};
 
     fn config() -> Config {
@@ -706,20 +687,56 @@ mod tests {
     }
 
     #[test]
-    fn a_hosted_tool_is_a_tool_and_not_a_function() {
-        let body = body(&with(ResponsesOptions {
-            hosted_tools: vec![HostedTool::WebSearch {
-                allowed_domains: vec!["example.com".to_owned()],
-                context_size: Some(SearchContextSize::Low),
-            }],
-            ..ResponsesOptions::default()
-        }));
-        assert_eq!(body["tools"][0]["type"], "web_search");
-        assert_eq!(
-            body["tools"][0]["filters"]["allowed_domains"][0],
-            "example.com"
-        );
-        assert_eq!(body["tools"][0]["search_context_size"], "low");
+    fn a_hosted_tool_is_refused_before_any_request_is_sent() {
+        for streaming in [false, true] {
+            for tool in [
+                HostedTool::WebSearch {
+                    allowed_domains: vec!["example.com".to_owned()],
+                    context_size: Some(SearchContextSize::Low),
+                },
+                HostedTool::FileSearch {
+                    vector_store_ids: vec!["vs_1".to_owned()],
+                    max_num_results: Some(3),
+                },
+            ] {
+                let error = build(
+                    &model(),
+                    &with(ResponsesOptions {
+                        hosted_tools: vec![tool],
+                        ..ResponsesOptions::default()
+                    }),
+                    &config(),
+                    streaming,
+                )
+                .unwrap_err();
+                assert_eq!(error.kind, crate::ErrorKind::Unsupported, "{error:?}");
+                assert_eq!(error.field.as_deref(), Some("hosted_tools"), "{error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hosted_call_include_is_refused_before_any_request_is_sent() {
+        for streaming in [false, true] {
+            for include in [
+                Include::FileSearchCallResults,
+                Include::WebSearchCallResults,
+                Include::WebSearchCallActionSources,
+            ] {
+                let error = build(
+                    &model(),
+                    &with(ResponsesOptions {
+                        include: vec![include],
+                        ..ResponsesOptions::default()
+                    }),
+                    &config(),
+                    streaming,
+                )
+                .unwrap_err();
+                assert_eq!(error.kind, crate::ErrorKind::Unsupported, "{error:?}");
+                assert_eq!(error.field.as_deref(), Some("include"), "{error:?}");
+            }
+        }
     }
 
     #[test]

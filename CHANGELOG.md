@@ -14,6 +14,9 @@ caller has to act on is named with the shape it changed.
   removed, so a call names its model explicitly; a model naming another vendor is still refused by
   the driver at `model`. The `#[doc(hidden)]` bench body builders `responses_body_for_bench`,
   `images_form_for_bench` and `messages_body_for_bench` take `model: &ModelRef` too.
+- **Breaking:** `CapView` and `Binding` are `Clone` rather than `Copy`. Narrowing a `CapView` now
+  intersects its allowed names into an owned set, so a tool cannot widen the binding the registry
+  narrowed for it by re-narrowing it.
 
 ### Added
 
@@ -116,13 +119,15 @@ caller has to act on is named with the shape it changed.
 - Output keeps `next_seq`, `eof`, `dropped_before` and `tail_lost`; a write is one request, and
   `wait` polls with a short backoff. A page over 64 KiB is refused at encode rather than split by the
   transport. A connect error or stall is `Unavailable`, a timeout `Timeout`, a 4xx keeps its failure
-  kind, a 5xx without one is `Internal`, and an unknown kind is `Unusable` at `kind`. A boundary does
-  not outlive its connection, and `SessionManager::list` answers empty because the protocol has no
-  session-list route.
+  kind, a 5xx without one is `Internal`, and an unknown kind is `Unusable` at `kind`. A boundary
+  lives in the endpoint's process memory: it outlives the connection that opened it, so a reconnecting
+  client can reuse its id, but not an endpoint restart. `SessionManager::list` answers empty because
+  the protocol has no session-list route.
 
 - `sandbox::serve::Identity` and `Endpoint::serve_as` make ownership explicit: a boundary belongs to
   the identity that opened it, a session to that boundary's owner, and another identity gets `403`
-  rather than a hidden resource. `serve` is `serve_as` with `Identity::Anonymous`. A start that races
+  on a route naming them rather than a hidden resource; opening a boundary under an id already open
+  gets `409` for every identity. `serve` is `serve_as` with `Identity::Anonymous`. A start that races
   a close is checked against the manager that was authorized, not merely the id. Authentication and
   TLS belong to the gateway or accept loop; `Credential` is for a same-machine client.
 

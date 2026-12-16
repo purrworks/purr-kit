@@ -23,7 +23,9 @@
 //! The network posture has three enforceable modes. `DenyAll` is a new network namespace with no
 //! route out. `AllowList` and `Proxy` use the same namespace, but reach a host-side proxy through a
 //! Unix socket bind-mounted into the sandbox; `socat` bridges the sandbox's loopback TCP to that
-//! socket, and the proxy applies `NetPolicy::rules` and `NetPolicy::allow_hosts` before dialing.
+//! socket, and the proxy applies `NetPolicy::rules` and `NetPolicy::allow_hosts` before dialing. Each
+//! boundary draws its own token and embeds it in the proxy URL handed to the sandbox; a request that
+//! does not carry that token is refused, so another same-user sandbox cannot speak for the boundary.
 //! `Proxy` then relays through the `http://` upstream in `NetPolicy::proxy`; an `https://` or
 //! `socks5://` upstream is refused as `Unsupported` rather than misread as HTTP. `AllowList` and
 //! `Proxy` require `socat` and a shell inside the boundary, probed at `open`; a host without them
@@ -57,7 +59,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use profile::{Profile, default_base, probe, probe_tools, validate_net};
+use profile::{Profile, default_base, probe, probe_tools};
 
 use super::supervisor::managed::Managed;
 use super::supervisor::{Spawn, Supervisor};
@@ -137,7 +139,7 @@ impl Backend for Bwrap {
             )
             .at("runtime"));
         }
-        validate_net(&confine.net)?;
+        confine.net.validate()?;
         // The mount list is the boundary, so it is built here as well as in `argv`: a read list
         // that does not cover a runtime path is refused where the boundary is created, not on
         // the first command. The same call also refuses a write set outside its read set.

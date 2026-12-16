@@ -202,10 +202,26 @@ impl Usage {
     pub fn validate(&self) -> Result<()> {
         // Not `sum_options`: an unknown half must not hide a known bucket. Summing two meters keeps
         // an unknown, but checking a bound only needs the parts that were reported.
-        let cache_sum = known_sum(self.input.cache_read_tokens, self.input.cache_write_tokens);
+        let cache_sum = known_sum(
+            self.input.cache_read_tokens,
+            self.input.cache_write_tokens,
+            self.input.uncached_tokens,
+        );
         if cache_sum > self.input_tokens {
             return Err(Error::invalid(format!(
-                "cache buckets ({cache_sum}) exceed the prompt total ({})",
+                "cache and uncached input tokens ({cache_sum}) exceed the prompt total ({})",
+                self.input_tokens
+            )));
+        }
+        let writes_sum = self
+            .details
+            .cache_writes
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        if writes_sum > self.input_tokens {
+            return Err(Error::invalid(format!(
+                "cache write breakdown ({writes_sum}) exceeds the prompt total ({})",
                 self.input_tokens
             )));
         }
@@ -245,8 +261,10 @@ impl Usage {
 /// [`sum_options`] keeps an unknown half unknown because adding an unknown as zero is a quieter
 /// lie. That rule is right for a total and wrong for a bound: a cache bucket that *was* reported and
 /// exceeds the prompt total is a contradiction whether or not its sibling was reported.
-fn known_sum(left: Option<u64>, right: Option<u64>) -> u64 {
-    left.unwrap_or(0).saturating_add(right.unwrap_or(0))
+fn known_sum(left: Option<u64>, middle: Option<u64>, right: Option<u64>) -> u64 {
+    left.unwrap_or(0)
+        .saturating_add(middle.unwrap_or(0))
+        .saturating_add(right.unwrap_or(0))
 }
 
 fn sum_options(left: Option<u64>, right: Option<u64>) -> Option<u64> {

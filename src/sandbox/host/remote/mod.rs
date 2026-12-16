@@ -13,8 +13,10 @@
 //! endpoint's own claims rather than a guess made locally.
 //!
 //! What it promises is the seam and no more: sessions, their output by cursor, their writes, their
-//! exit. It does not promise that two clients see each other's sessions, that a boundary outlives the
-//! connection that opened it, or that a token is verified by anything other than the endpoint.
+//! exit. A boundary lives in the endpoint process's memory, so it outlives the connection that opened
+//! it — a reconnecting client can use the existing boundary id — but not a restart of the endpoint.
+//! It does not promise that two clients see each other's sessions, or that a token is verified by
+//! anything other than the endpoint.
 
 mod manager;
 mod session;
@@ -36,11 +38,12 @@ use crate::sandbox::{BackendCapabilities, Confine, SessionManager};
 use manager::Manager;
 use wire::Wire;
 
-/// How long one request to an endpoint may take.
+/// How long an ordinary request to an endpoint may take.
 ///
-/// A route answers with a value rather than a stream, so the slowest honest answer is a page to read
-/// or a state to ask; anything past this is a connection that is not there, and a caller should hear
-/// that instead of holding a handle that never answers.
+/// Every route except an output read answers with one value, so anything past this is a connection
+/// that is not there rather than a slow answer. An output read is the exception: it is a long poll
+/// waiting for output or the session's end, like a local `Session::read`, so it carries no request
+/// deadline here and the session's own lifetime — or the caller's deadline — bounds it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A host reached over a connection.
@@ -185,11 +188,11 @@ impl Remote {
         let builder = reqwest::Client::builder();
         // A redirect is not part of the protocol: an answer naming another location would carry the
         // boundary request, and the page it returns, to a host the target never named. The timeout is
-        // the other half — every route answers with one value rather than a stream, so a request that
-        // has not answered by then is a connection that is not there.
+        // applied per request rather than on the client, because an output read is a long poll that
+        // waits for output or the session's end and a client-level deadline would cut a quiet session
+        // off with `Timeout`.
         let client = builder
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|error| {
                 Error::new(
@@ -198,7 +201,7 @@ impl Remote {
                 )
                 .at("target")
             })?;
-        Self::with_client(target, credential, client).await
+        Self::connect_with_client(target, credential, client, Some(REQUEST_TIMEOUT)).await
     }
 
     /// Connect with a client the caller built.
@@ -207,13 +210,24 @@ impl Remote {
     /// boundary request to a host the target never named, which is why [`Remote::connect`] asks its
     /// client not to. A Unix-socket target still needs a client built with
     /// `reqwest::ClientBuilder::unix_socket`, because which socket a client dials is a property of the
-    /// client and not of the URL.
+    /// client and not of the URL. A client-level timeout applies to output reads too, so a long-lived
+    /// quiet session needs a client without one.
     pub async fn with_client(
         target: RemoteTarget,
         credential: Credential,
         client: reqwest::Client,
     ) -> Result<Self> {
-        let wire = Wire::new(client, target.base()?, credential);
+        Self::connect_with_client(target, credential, client, None).await
+    }
+
+    /// Finish connecting with the request deadline this constructor decided on.
+    async fn connect_with_client(
+        target: RemoteTarget,
+        credential: Credential,
+        client: reqwest::Client,
+        timeout: Option<Duration>,
+    ) -> Result<Self> {
+        let wire = Wire::new(client, target.base()?, credential, timeout);
         let report = wire.capabilities().await?;
         if report.protocol != PROTOCOL_VERSION {
             return Err(Error::new(

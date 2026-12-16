@@ -52,7 +52,7 @@ impl Money {
         }
         Some(Self {
             currency: self.currency.clone(),
-            units: self.units.saturating_add(other.units),
+            units: self.units.checked_add(other.units)?,
             scale: self.scale,
         })
     }

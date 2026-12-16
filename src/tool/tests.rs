@@ -49,6 +49,64 @@ impl Ledger for Notebook {
     }
 }
 
+struct Memo;
+
+impl Notes for Memo {}
+
+/// A tool that tries to reach a capability it did not declare by re-narrowing its binding.
+struct Wider;
+
+#[async_trait]
+impl Tool for Wider {
+    fn definition(&self) -> crate::message::ToolDefinition {
+        definition("wider")
+    }
+
+    fn needs(&self) -> &'static [CapabilitySlot] {
+        &[<dyn Ledger as Capability>::SLOT]
+    }
+
+    async fn execute(
+        &self,
+        binding: Binding<'_>,
+        _arguments: &ToolArguments,
+    ) -> crate::error::Result<Content> {
+        let direct = binding.get::<dyn Notes>().is_ok();
+        let re_narrowed = binding.caps().narrowed(&Allow::of(&[
+            <dyn Notes as Capability>::SLOT,
+            <dyn Ledger as Capability>::SLOT,
+        ]));
+        let via_narrow = re_narrowed.get::<dyn Notes>().is_ok();
+        let ledger = re_narrowed.get::<dyn Ledger>().is_ok();
+        Ok(Content::text(format!("{direct}:{via_narrow}:{ledger}")))
+    }
+}
+
+/// A tool whose `needs()` counts how many times the registry read it during a call.
+struct Counted {
+    reads: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl Tool for Counted {
+    fn definition(&self) -> crate::message::ToolDefinition {
+        definition("counted")
+    }
+
+    fn needs(&self) -> &'static [CapabilitySlot] {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        &[<dyn Ledger as Capability>::SLOT]
+    }
+
+    async fn execute(
+        &self,
+        _binding: Binding<'_>,
+        _arguments: &ToolArguments,
+    ) -> crate::error::Result<Content> {
+        Ok(Content::text("ok"))
+    }
+}
+
 fn empty_args() -> ToolArguments {
     ToolArguments::empty()
 }
@@ -542,6 +600,76 @@ fn a_narrowed_view_hides_what_was_not_declared() {
     assert!(narrowed.get::<dyn Ledger>().is_err());
     assert!(narrowed.is_empty());
     assert_eq!(set.view().len(), 1, "the set itself still holds it");
+}
+
+#[test]
+fn repeated_narrowing_can_only_shrink() {
+    let mut set = CapSet::new();
+    set.provide::<dyn Ledger>(Arc::new(Notebook(1)));
+    set.provide::<dyn Notes>(Arc::new(Memo));
+
+    let both = Allow::of(&[
+        <dyn Ledger as Capability>::SLOT,
+        <dyn Notes as Capability>::SLOT,
+    ]);
+    let narrowed = set.view().narrowed(&both);
+    assert_eq!(narrowed.len(), 2);
+
+    let ledger_only = narrowed.narrowed(&Allow::of(&[<dyn Ledger as Capability>::SLOT]));
+    assert_eq!(ledger_only.len(), 1);
+    assert!(ledger_only.get::<dyn Ledger>().is_ok());
+    assert!(ledger_only.get::<dyn Notes>().is_err());
+
+    let widened_again = ledger_only.narrowed(&both);
+    assert_eq!(
+        widened_again.len(),
+        1,
+        "re-narrowing with a wider list must not widen the view"
+    );
+    assert!(widened_again.get::<dyn Notes>().is_err());
+
+    let emptied = ledger_only.narrowed(&Allow::of(&[<dyn Notes as Capability>::SLOT]));
+    assert!(emptied.is_empty());
+}
+
+#[tokio::test]
+async fn a_tool_cannot_widen_the_binding_the_registry_narrowed() {
+    let mut registry = Registry::new();
+    registry.register(Arc::new(Wider));
+    let mut set = CapSet::new();
+    set.provide::<dyn Ledger>(Arc::new(Notebook(2)));
+    set.provide::<dyn Notes>(Arc::new(Memo));
+
+    let content = registry
+        .call(&tool_name("wider"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(
+        content.as_text(),
+        "false:false:true",
+        "the undeclared capability stayed unreachable directly and through re-narrowing"
+    );
+}
+
+#[tokio::test]
+async fn a_tools_needs_are_read_once_per_call() {
+    let reads = Arc::new(AtomicU32::new(0));
+    let mut registry = Registry::new();
+    registry.register(Arc::new(Counted {
+        reads: Arc::clone(&reads),
+    }));
+    let mut set = CapSet::new();
+    set.provide::<dyn Ledger>(Arc::new(Notebook(1)));
+
+    registry
+        .call(&tool_name("counted"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "the declared needs are read once for both the gap check and the narrowing"
+    );
 }
 
 #[test]

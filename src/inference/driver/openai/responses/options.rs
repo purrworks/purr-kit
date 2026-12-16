@@ -76,6 +76,9 @@ pub struct ResponsesOptions {
     /// A server-side prompt template to render instead of `instructions`.
     pub prompt: Option<PromptTemplate>,
     /// Tools the provider runs itself.
+    ///
+    /// This driver's answer mapping does not read hosted-call items, so a non-empty list is refused
+    /// while the request body is built, before any network call.
     pub hosted_tools: Vec<HostedTool>,
 }
 
@@ -218,7 +221,8 @@ pub enum PromptCacheMode {
 ///
 /// The list is the wire's, all eight of them, even though four only mean something alongside a hosted
 /// tool: a name that is accepted and silently dropped is worse than one that is documented as empty
-/// for the tools this driver does not declare.
+/// for the tools this driver does not declare. The three hosted-call includes are refused while the
+/// request body is built, because this driver does not read hosted-call items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Include {
     /// The file-search tool's results.
@@ -240,6 +244,9 @@ pub enum Include {
 }
 
 /// A tool the provider runs, rather than one this crate runs.
+///
+/// The responses driver cannot read the call items these tools produce, so requesting one is
+/// refused before a request is sent rather than spending a call whose answer cannot be read.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostedTool {
     /// The provider's own web search.

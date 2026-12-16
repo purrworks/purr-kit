@@ -170,12 +170,17 @@ impl Log {
         // Whatever this page hands over is read, so it can no longer be grown.
         self.published = self.published.max(next_seq);
         let drained = offset.saturating_add(chunks.len()) >= self.chunks.len();
+        // The tail `abandoned` names is after every chunk this log still holds, so only a page that
+        // drained them can carry it: naming it earlier would cut off chunks the caller has not read
+        // yet. Once drained, the position is `next_seq`, at or after the page's cursor and with no
+        // chunk at or after it.
+        let tail_lost = (abandoned && drained).then_some(next_seq);
         SessionOutput {
             next_seq,
             // An abandoned tail ends the output as far as a caller is concerned: the pipes are still
             // open, and nothing that arrives on them will be kept.
             eof: drained && (self.open == 0 || abandoned),
-            tail_lost: abandoned.then_some(after_seq),
+            tail_lost,
             chunks,
             dropped_before,
         }
@@ -383,5 +388,119 @@ mod tests {
             !page.eof,
             "both streams are still open, so this is not the end"
         );
+    }
+
+    /// The contract every page an abandoned log answers must satisfy.
+    fn assert_tail_contract(page: &SessionOutput) {
+        if let Some(tail) = page.tail_lost {
+            assert!(
+                tail >= page.next_seq,
+                "a tail must be at or after the page's next cursor: {page:?}"
+            );
+            assert!(
+                page.chunks.iter().all(|chunk| chunk.seq < tail),
+                "a page carrying a tail must carry no chunk at or after it: {page:?}"
+            );
+            assert!(page.eof, "a tail ends the output: {page:?}");
+        }
+    }
+
+    #[test]
+    fn an_abandoned_log_hands_over_held_chunks_before_naming_the_tail() {
+        // The failure this guards: `tail_lost` used to be the page's cursor even when the page still
+        // carried chunks, so a caller that reads it as "no more output" could drop them.
+        let mut log = Log::new(1 << 20);
+        log.push(SessionStream::Stdout, b"aaa");
+        log.push(SessionStream::Stderr, b"bbb");
+        log.push(SessionStream::Stdout, b"ccc");
+
+        let behind = log.page(0, usize::MAX, true);
+        assert_eq!(behind.chunks.len(), 3, "{behind:?}");
+        assert_eq!(behind.next_seq, 3, "{behind:?}");
+        assert_eq!(
+            behind.tail_lost,
+            Some(3),
+            "the tail starts after the last chunk, not at the asked cursor: {behind:?}"
+        );
+        assert!(behind.eof, "{behind:?}");
+        assert_tail_contract(&behind);
+
+        // A reader that had already passed one chunk still gets the rest, and the tail still names
+        // the end after them.
+        let mid = log.page(2, usize::MAX, true);
+        assert_eq!(
+            mid.chunks.iter().map(|chunk| chunk.seq).collect::<Vec<_>>(),
+            vec![2],
+            "{mid:?}"
+        );
+        assert_eq!(mid.next_seq, 3, "{mid:?}");
+        assert_eq!(mid.tail_lost, Some(3), "{mid:?}");
+        assert!(mid.eof, "{mid:?}");
+        assert_tail_contract(&mid);
+    }
+
+    #[test]
+    fn a_cursor_behind_a_dropped_prefix_still_gets_the_held_chunks_before_the_tail() {
+        // The prefix is gone, so the page names it through `dropped_before`; the held chunks and the
+        // tail's position must still be consistent after the log was abandoned.
+        let mut log = Log::new(8);
+        log.push(SessionStream::Stdout, b"aaaa");
+        log.push(SessionStream::Stderr, b"bbbb");
+        log.push(SessionStream::Stdout, b"cccc");
+
+        let page = log.page(0, usize::MAX, true);
+        assert_eq!(page.dropped_before, Some(1), "{page:?}");
+        assert_eq!(page.next_seq, 3, "{page:?}");
+        assert_eq!(
+            page.chunks
+                .iter()
+                .map(|chunk| chunk.seq)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "{page:?}"
+        );
+        assert_eq!(page.tail_lost, Some(3), "{page:?}");
+        assert!(page.eof, "{page:?}");
+        assert_tail_contract(&page);
+    }
+
+    #[test]
+    fn a_small_page_on_an_abandoned_log_names_the_tail_only_once_drained() {
+        let mut log = Log::new(1 << 20);
+        log.push(SessionStream::Stdout, b"aaaa");
+        log.push(SessionStream::Stderr, b"bbbb");
+        log.push(SessionStream::Stdout, b"cccc");
+
+        let first = log.page(0, 4, true);
+        assert_eq!(first.next_seq, 1, "{first:?}");
+        assert_eq!(first.chunks.len(), 1, "{first:?}");
+        assert_eq!(
+            first.tail_lost, None,
+            "a page before the last must not name the tail: {first:?}"
+        );
+        assert!(!first.eof, "{first:?}");
+        assert_tail_contract(&first);
+
+        let second = log.page(1, 4, true);
+        assert_eq!(second.next_seq, 2, "{second:?}");
+        assert_eq!(second.chunks.len(), 1, "{second:?}");
+        assert_eq!(second.tail_lost, None, "{second:?}");
+        assert!(!second.eof, "{second:?}");
+        assert_tail_contract(&second);
+
+        let last = log.page(2, 4, true);
+        assert_eq!(last.next_seq, 3, "{last:?}");
+        assert_eq!(last.chunks.len(), 1, "{last:?}");
+        assert_eq!(last.tail_lost, Some(3), "{last:?}");
+        assert!(last.eof, "{last:?}");
+        assert_tail_contract(&last);
+
+        // Once a page has named the tail, every later page names the same tail and carries nothing.
+        let after = log.page(3, 4, true);
+        assert!(after.chunks.is_empty(), "{after:?}");
+        assert_eq!(after.next_seq, 3, "{after:?}");
+        assert_eq!(after.tail_lost, Some(3), "{after:?}");
+        assert!(after.eof, "{after:?}");
+        assert_tail_contract(&after);
     }
 }

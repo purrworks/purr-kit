@@ -21,6 +21,8 @@ fn profile() -> Profile {
     }
 }
 
+const PROXY_URL: &str = "http://0123456789abcdef0123456789abcdef@127.0.0.1:18080";
+
 fn proxied() -> Profile {
     Profile {
         binary: PathBuf::from("bwrap"),
@@ -29,6 +31,7 @@ fn proxied() -> Profile {
             host_dir: PathBuf::from("/tmp/purr-kit-proxy"),
             socket: format!("{PROXY_DIR}/egress.sock"),
             port: 18_080,
+            url: PROXY_URL.to_owned(),
             socat: PathBuf::from("/usr/bin/socat"),
             shell: PathBuf::from("/bin/sh"),
         }),
@@ -297,9 +300,9 @@ fn an_allow_list_builds_the_loopback_bridge() {
         has_bind(&argv, "--ro-bind", "/tmp/purr-kit-proxy", PROXY_DIR),
         "{argv:?}"
     );
-    assert!(has_env(&argv, "HTTP_PROXY", "http://127.0.0.1:18080"));
-    assert!(has_env(&argv, "HTTPS_PROXY", "http://127.0.0.1:18080"));
-    assert!(has_env(&argv, "ALL_PROXY", "http://127.0.0.1:18080"));
+    assert!(has_env(&argv, "HTTP_PROXY", PROXY_URL));
+    assert!(has_env(&argv, "HTTPS_PROXY", PROXY_URL));
+    assert!(has_env(&argv, "ALL_PROXY", PROXY_URL));
     assert!(has_env(&argv, "NO_PROXY", "127.0.0.1,localhost"));
 
     let script = argv
@@ -356,7 +359,7 @@ fn a_proxy_mode_builds_the_loopback_bridge() {
         "/tmp/purr-kit-proxy",
         PROXY_DIR
     ));
-    assert!(has_env(&argv, "HTTP_PROXY", "http://127.0.0.1:18080"));
+    assert!(has_env(&argv, "HTTP_PROXY", PROXY_URL));
 }
 
 #[test]

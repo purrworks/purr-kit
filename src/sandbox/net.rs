@@ -1,4 +1,5 @@
 use super::files::subset_or_all;
+use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 /// The network posture.
@@ -105,6 +106,52 @@ pub struct NetPolicy {
 }
 
 impl NetPolicy {
+    /// Check the policy's rules against its mode.
+    ///
+    /// A rule, allow-list entry or proxy that the mode cannot enforce is refused here rather than
+    /// silently ignored: a `Default` posture that carries rules asks for the absence of a policy and
+    /// a policy at once, `DenyAll` cannot also carry rules, `AllowList` has no upstream proxy, and
+    /// `Proxy` needs one.
+    ///
+    /// # Errors
+    ///
+    /// The mode and the rules, allow-list or proxy contradict each other.
+    pub fn validate(&self) -> Result<()> {
+        let listed = !self.allow_hosts.is_empty() || !self.rules.is_empty();
+        match self.mode {
+            NetMode::Default => {
+                if listed || self.proxy.is_some() {
+                    return Err(Error::unsupported(
+                        "network rules, an allow list or a proxy need a network mode",
+                    )
+                    .at("net"));
+                }
+            }
+            NetMode::DenyAll => {
+                if listed || self.proxy.is_some() {
+                    return Err(Error::invalid(
+                        "a denied network cannot also carry allow-list rules or a proxy",
+                    )
+                    .at("net"));
+                }
+            }
+            NetMode::AllowList => {
+                if self.proxy.is_some() {
+                    return Err(
+                        Error::invalid("an allow-list network cannot also name a proxy")
+                            .at("net.proxy"),
+                    );
+                }
+            }
+            NetMode::Proxy => {
+                if self.proxy.is_none() {
+                    return Err(Error::invalid("proxy mode needs net.proxy").at("net.proxy"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `next` grants no more egress than `self` does.
     #[must_use]
     pub fn narrows_to(&self, next: &Self) -> bool {

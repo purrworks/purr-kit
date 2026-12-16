@@ -76,7 +76,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use profile::{Egress, Profile, default_base, default_binary, probe, validate_net};
+use profile::{Egress, Profile, default_base, default_binary, probe};
 
 use super::supervisor::managed::Managed;
 use super::supervisor::{Spawn, Supervisor};
@@ -156,7 +156,7 @@ impl Backend for Seatbelt {
             )
             .at("runtime"));
         }
-        validate_net(&confine.net)?;
+        confine.net.validate()?;
         // The profile is the boundary, so the read list is checked here as well as in `argv`: a
         // boundary that omits a runtime path is refused where the operator creates it, not on the
         // first command.

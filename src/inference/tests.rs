@@ -146,6 +146,60 @@ fn add_meter_keeps_one_unknown_bucket_unknown() {
 }
 
 #[test]
+fn uncached_tokens_are_part_of_the_bounded_input_bucket_sum() {
+    let usage = Usage {
+        input_tokens: 10,
+        input: InputTokenUsage {
+            cache_read_tokens: Some(3),
+            cache_write_tokens: Some(2),
+            uncached_tokens: Some(6),
+        },
+        ..Usage::default()
+    };
+    let error = usage.validate().unwrap_err();
+    assert_eq!(error.kind, crate::error::ErrorKind::Invalid);
+    assert!(error.message.contains("cache and uncached"), "{error}");
+
+    let fitting = Usage {
+        input_tokens: 10,
+        input: InputTokenUsage {
+            cache_read_tokens: Some(3),
+            cache_write_tokens: Some(2),
+            uncached_tokens: Some(5),
+        },
+        ..Usage::default()
+    };
+    fitting.validate().unwrap();
+}
+
+#[test]
+fn a_cache_write_breakdown_may_not_exceed_the_prompt_total() {
+    let usage = Usage {
+        input_tokens: 10,
+        details: Details {
+            cache_writes: [(CacheTtl::FiveMinutes, 6), (CacheTtl::OneHour, 5)]
+                .into_iter()
+                .collect(),
+            ..Details::default()
+        },
+        ..Usage::default()
+    };
+    let error = usage.validate().unwrap_err();
+    assert_eq!(error.kind, crate::error::ErrorKind::Invalid);
+    assert!(error.message.contains("cache write breakdown"), "{error}");
+
+    let fitting = Usage {
+        input_tokens: 10,
+        details: Details {
+            cache_writes: [(CacheTtl::FiveMinutes, 10)].into_iter().collect(),
+            ..Details::default()
+        },
+        ..Usage::default()
+    };
+    fitting.validate().unwrap();
+}
+
+#[test]
 fn cache_buckets_may_not_exceed_the_prompt_total() {
     let usage = Usage {
         input_tokens: 5,
@@ -252,6 +306,24 @@ fn reasoning_inside_the_output_total_cannot_exceed_it() {
     assert!(
         additional.validate().is_ok(),
         "reasoning accounted separately may exceed the output total"
+    );
+}
+
+#[test]
+fn checked_add_refuses_to_overflow_rather_than_saturating() {
+    assert!(
+        Money::micro_usd(i64::MAX)
+            .checked_add(&Money::micro_usd(1))
+            .is_none()
+    );
+    assert!(
+        Money::micro_usd(i64::MIN)
+            .checked_add(&Money::micro_usd(-1))
+            .is_none()
+    );
+    assert_eq!(
+        Money::micro_usd(i64::MAX - 1).checked_add(&Money::micro_usd(1)),
+        Some(Money::micro_usd(i64::MAX))
     );
 }
 

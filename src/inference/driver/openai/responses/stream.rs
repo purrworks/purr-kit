@@ -104,6 +104,14 @@ impl Assembler {
     /// The payload is not an event, or its sequence number went backwards, or it reports a failure.
     #[doc(hidden)]
     pub fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>> {
+        match self.feed(data) {
+            Ok(event) => Ok(event),
+            Err(error) => Err(self.remember(error)),
+        }
+    }
+
+    /// One frame's work, before the failure is remembered.
+    fn feed(&mut self, data: &str) -> Result<Option<StreamEvent>> {
         // A frame is parsed once and borrowed throughout: the event's strings are read in place,
         // and the only clones are the fragments a caller actually takes away. The rest of the cost is
         // two integer lookups and one hash insert per new part, which is why this is linear in frames
@@ -117,10 +125,10 @@ impl Assembler {
         })?;
         if let Some(sequence) = event["sequence_number"].as_u64() {
             if self.sequence.is_some_and(|last| sequence <= last) {
-                return Err(self.remember(Error::new(
+                return Err(Error::new(
                     ErrorKind::Unusable,
                     format!("a stream event arrived out of order ({sequence})"),
-                )));
+                ));
             }
             self.sequence = Some(sequence);
         }
@@ -192,7 +200,7 @@ impl Assembler {
             }
             "response.completed" | "response.incomplete" => self.settle(&event["response"]),
             "response.failed" => self.settle(&event["response"]),
-            "error" => Err(self.remember(error_frame(&event))),
+            "error" => Err(error_frame(&event)),
             // Everything else is an event about a tool this driver does not declare, or one purr has
             // no vocabulary for. Safe to skip precisely because the terminal event carries the whole
             // object; see the module note.
@@ -215,7 +223,7 @@ impl Assembler {
                 self.answer = Some(Ok(answer));
                 Ok(Some(StreamEvent::End { finish }))
             }
-            Err(error) => Err(self.remember(error)),
+            Err(error) => Err(error),
         }
     }
 
@@ -290,5 +298,461 @@ impl StreamAssembler for Assembler {
 
     fn result(self: Box<Self>) -> Result<GenerateResponse> {
         (*self).into_answer()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test asserts, so a panic is how it reports the failure"
+    )]
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::inference::FinishReason;
+
+    fn requested() -> ModelRef {
+        ModelRef::new("openai/gpt-5").unwrap()
+    }
+
+    fn assembler() -> Assembler {
+        Assembler::new("openai", requested(), Some("req_1".to_owned()), Vec::new())
+    }
+
+    fn feed(assembler: &mut Assembler, frame: Value) -> Option<StreamEvent> {
+        assembler.apply(&frame.to_string()).unwrap()
+    }
+
+    fn response_body(status: &str, incomplete: Option<&str>, text: &str) -> Value {
+        let mut body = json!({
+            "id": "resp_1",
+            "object": "response",
+            "status": status,
+            "model": "gpt-5",
+            "output": [{
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": text}]
+            }],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        if let Some(reason) = incomplete {
+            body["incomplete_details"] = json!({"reason": reason});
+        }
+        body
+    }
+
+    #[test]
+    fn a_created_frame_opens_the_stream_with_both_identifiers() {
+        let mut assembler = assembler();
+        let event = feed(
+            &mut assembler,
+            json!({
+                "type": "response.created",
+                "response": {"id": "resp_1"}
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                event,
+                StreamEvent::Start {
+                    request_id: Some(ref request_id),
+                    response_id: Some(ref response_id),
+                } if request_id == "req_1" && response_id == "resp_1"
+            ),
+            "{event:?}"
+        );
+        assert!(!assembler.settled());
+    }
+
+    #[test]
+    fn text_and_refusal_deltas_follow_the_content_index_mapping() {
+        let mut assembler = assembler();
+        assert!(
+            feed(
+                &mut assembler,
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {"type": "message", "id": "msg_1"}
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            feed(
+                &mut assembler,
+                json!({
+                    "type": "response.content_part.added",
+                    "output_index": 0,
+                    "content_index": 0
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            feed(
+                &mut assembler,
+                json!({
+                    "type": "response.content_part.added",
+                    "output_index": 0,
+                    "content_index": 1
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            feed(
+                &mut assembler,
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 1,
+                    "item": {"type": "message", "id": "msg_2"}
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            feed(
+                &mut assembler,
+                json!({
+                    "type": "response.content_part.added",
+                    "output_index": 1,
+                    "content_index": 0
+                })
+            )
+            .is_none()
+        );
+
+        let first = feed(
+            &mut assembler,
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hello"
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(first, StreamEvent::Text { index: 0, ref text } if text == "hello"),
+            "{first:?}"
+        );
+
+        let refusal = feed(
+            &mut assembler,
+            json!({
+                "type": "response.refusal.delta",
+                "output_index": 0,
+                "content_index": 1,
+                "delta": "no"
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(refusal, StreamEvent::Text { index: 1, ref text } if text == "no"),
+            "{refusal:?}"
+        );
+
+        let second = feed(
+            &mut assembler,
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 1,
+                "content_index": 0,
+                "delta": "world"
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(second, StreamEvent::Text { index: 2, ref text } if text == "world"),
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn function_call_deltas_carry_the_name_and_then_the_arguments() {
+        let mut assembler = assembler();
+        let opening = feed(
+            &mut assembler,
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "read",
+                    "arguments": ""
+                }
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                opening,
+                StreamEvent::ToolCall {
+                    index: 0,
+                    id: Some(ref id),
+                    name: Some(ref name),
+                    ref args,
+                } if id == "call_1" && name == "read" && args.is_empty()
+            ),
+            "{opening:?}"
+        );
+
+        let first = feed(
+            &mut assembler,
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "delta": "{\"path\""
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                first,
+                StreamEvent::ToolCall {
+                    index: 0,
+                    id: None,
+                    name: None,
+                    ref args,
+                } if args == "{\"path\""
+            ),
+            "{first:?}"
+        );
+
+        let second = feed(
+            &mut assembler,
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "delta": ":\"/a\"}"
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                second,
+                StreamEvent::ToolCall {
+                    index: 0,
+                    id: None,
+                    name: None,
+                    ref args,
+                } if args == ":\"/a\"}"
+            ),
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn reasoning_deltas_share_one_part_and_keep_the_item_id() {
+        let mut assembler = assembler();
+        assert!(
+            feed(
+                &mut assembler,
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {"type": "reasoning", "id": "rs_1"}
+                })
+            )
+            .is_none()
+        );
+        let first = feed(
+            &mut assembler,
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "item_id": "rs_1",
+                "delta": "think"
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                first,
+                StreamEvent::Reasoning {
+                    index: 0,
+                    ref text,
+                    signature: None,
+                    id: Some(ref id),
+                    source: Some(ref source),
+                } if text == "think" && id == "rs_1" && source == "openai"
+            ),
+            "{first:?}"
+        );
+
+        let second = feed(
+            &mut assembler,
+            json!({
+                "type": "response.reasoning_text.delta",
+                "output_index": 0,
+                "item_id": "rs_1",
+                "delta": "ing"
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                second,
+                StreamEvent::Reasoning { index: 0, ref text, .. } if text == "ing"
+            ),
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn a_sequence_number_that_does_not_advance_is_refused_and_remembered() {
+        let mut assembler = assembler();
+        feed(
+            &mut assembler,
+            json!({"type": "response.created", "sequence_number": 2, "response": {}}),
+        );
+        let error = assembler
+            .apply(&json!({"type": "response.created", "sequence_number": 2}).to_string())
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert!(error.message.contains("out of order"), "{error:?}");
+        let error = assembler
+            .apply(&json!({"type": "response.created", "sequence_number": 1}).to_string())
+            .unwrap_err();
+        assert!(error.message.contains("out of order"), "{error:?}");
+        assert!(assembler.settled());
+        let remembered = assembler.into_answer().unwrap_err();
+        assert_eq!(remembered.kind, ErrorKind::Unusable);
+        assert!(
+            remembered.message.contains("out of order"),
+            "{remembered:?}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_frame_is_unusable_and_remembered() {
+        let mut assembler = assembler();
+        let error = assembler.apply("{not json").unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("event"));
+        assert!(assembler.settled());
+        let remembered = assembler.into_answer().unwrap_err();
+        assert_eq!(remembered, error, "the original failure is remembered");
+    }
+
+    #[test]
+    fn an_error_frame_is_reported_instead_of_truncation() {
+        let mut assembler = assembler();
+        let error = assembler
+            .apply(
+                &json!({
+                    "type": "error",
+                    "code": "invalid_api_key",
+                    "message": "bad key",
+                    "param": "api_key"
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Denied);
+        assert_eq!(error.field.as_deref(), Some("api_key"));
+        assert!(assembler.settled());
+        let remembered = assembler.into_answer().unwrap_err();
+        assert_eq!(remembered.kind, ErrorKind::Denied);
+        assert_eq!(remembered.field.as_deref(), Some("api_key"));
+    }
+
+    #[test]
+    fn a_failed_response_is_reported_instead_of_truncation() {
+        let mut assembler = assembler();
+        let error = assembler
+            .apply(
+                &json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {"code": "server_error", "message": "boom"}
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unavailable);
+        assert!(error.message.contains("boom"), "{error:?}");
+        assert!(assembler.settled());
+        let remembered = assembler.into_answer().unwrap_err();
+        assert_eq!(remembered.kind, ErrorKind::Unavailable);
+        assert!(remembered.message.contains("boom"), "{remembered:?}");
+    }
+
+    #[test]
+    fn an_incomplete_response_settles_with_its_finish_reason() {
+        for (reason, expected) in [
+            ("max_output_tokens", FinishReason::Length),
+            ("content_filter", FinishReason::ContentFilter),
+        ] {
+            let mut assembler = assembler();
+            let event = feed(
+                &mut assembler,
+                json!({
+                    "type": "response.incomplete",
+                    "response": response_body("incomplete", Some(reason), "half")
+                }),
+            )
+            .unwrap();
+            assert!(
+                matches!(event, StreamEvent::End { finish } if finish == expected),
+                "{event:?}"
+            );
+            let answer = assembler.into_answer().unwrap();
+            assert_eq!(answer.finish, expected);
+            assert_eq!(answer.message.content.as_text(), "half");
+        }
+    }
+
+    #[test]
+    fn a_stream_without_a_terminal_frame_is_truncated() {
+        let mut assembler = assembler();
+        feed(
+            &mut assembler,
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "half"
+            }),
+        );
+        let error = assembler.into_answer().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Truncated);
+        assert_eq!(error.field.as_deref(), Some("stream"));
+    }
+
+    #[test]
+    fn an_answer_takes_precedence_over_an_earlier_error_when_both_arrive() {
+        let mut assembler = assembler();
+        assert!(
+            assembler
+                .apply(&json!({"type": "error", "message": "early"}).to_string())
+                .is_err()
+        );
+        let event = feed(
+            &mut assembler,
+            json!({
+                "type": "response.completed",
+                "response": response_body("completed", None, "done")
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            event,
+            StreamEvent::End {
+                finish: FinishReason::Stop
+            }
+        ));
+        let answer = assembler.into_answer().unwrap();
+        assert_eq!(answer.message.content.as_text(), "done");
     }
 }

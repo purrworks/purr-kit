@@ -32,7 +32,8 @@ pub struct Confine {
 impl Confine {
     /// Validate every dimension at once.
     pub fn validate(&self) -> Result<()> {
-        self.files.normalized().map(|_| ())
+        self.files.normalized().map(|_| ())?;
+        self.net.validate()
     }
 
     /// Whether `next` confines at least as tightly as `self`.

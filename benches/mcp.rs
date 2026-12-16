@@ -182,7 +182,7 @@ fn main() {
             &label,
             time(100, || {
                 let content = runtime
-                    .block_on(tool.execute(binding, &ToolArguments::empty()))
+                    .block_on(tool.execute(binding.clone(), &ToolArguments::empty()))
                     .expect("a call");
                 assert!(!content.is_empty(), "the answer has content");
                 content

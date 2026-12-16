@@ -19,15 +19,16 @@ impl Content {
         Self(vec![Part::Text { text: value.into() }])
     }
 
-    /// Concatenated text parts. Media and tool parts contribute nothing: the
-    /// answer's prose is what this is for.
+    /// Concatenated prose parts.
+    ///
+    /// Reasoning, media, data and tool parts contribute nothing: this is the
+    /// answer's prose, and a model's hidden reasoning is not prose.
     #[must_use]
     pub fn as_text(&self) -> String {
         let mut out = String::new();
         for part in &self.0 {
-            match part {
-                Part::Text { text } | Part::Reasoning { text, .. } => out.push_str(text),
-                _ => {}
+            if let Part::Text { text } = part {
+                out.push_str(text);
             }
         }
         out

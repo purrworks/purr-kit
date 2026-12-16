@@ -16,7 +16,7 @@ use super::super::proto::{
 use super::state::{Boundary, Served, watch_exit};
 use super::{Identity, State};
 use crate::error::{Error, ErrorKind, Result};
-use crate::sandbox::{Backend, Confine, Session, SessionExit};
+use crate::sandbox::{Backend, Confine, Session, SessionExit, SessionManager};
 
 /// The most of a request body this endpoint holds before it refuses the request.
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -220,6 +220,15 @@ async fn open_boundary<B: Backend + 'static>(
     {
         return failure(&error);
     }
+    // An id that is already open is refused before the backend is asked, so a conflict does not open
+    // a manager only to close it. The check is repeated under the lock after opening because another
+    // request can claim the same id while this one is awaiting the backend.
+    if let Some(id) = &id {
+        let boundaries = state.boundaries.lock().await;
+        if boundaries.contains_key(id) {
+            return failure(&boundary_already_open(id));
+        }
+    }
     let manager = match state.sandbox.open(&confine).await {
         Ok(manager) => manager,
         Err(error) => return failure(&error),
@@ -229,13 +238,7 @@ async fn open_boundary<B: Backend + 'static>(
         Some(id) if boundaries.contains_key(&id) => {
             drop(boundaries);
             let _ = manager.close().await;
-            return failure(
-                &Error::new(
-                    ErrorKind::Conflict,
-                    format!("boundary {id:?} is already open"),
-                )
-                .at("id"),
-            );
+            return failure(&boundary_already_open(&id));
         }
         Some(id) => id,
         None => loop {
@@ -261,6 +264,8 @@ async fn close_boundary<B: Backend + 'static>(
     state: Arc<State<B>>,
     identity: &Identity,
 ) -> Response<Full<Bytes>> {
+    // Both maps are held, boundaries then sessions as every route takes them, so a reopen of the same
+    // id cannot register a new session between removing the boundary and clearing its old sessions.
     let boundary = {
         let mut boundaries = state.boundaries.lock().await;
         let Entry::Occupied(entry) = boundaries.entry(id.to_owned()) else {
@@ -269,13 +274,11 @@ async fn close_boundary<B: Backend + 'static>(
         if let Err(error) = check_owner(entry.get(), identity, id) {
             return failure(&error);
         }
-        entry.remove()
+        let boundary = entry.remove();
+        let mut sessions = state.sessions.lock().await;
+        sessions.retain(|_, served| served.boundary != id);
+        boundary
     };
-    state
-        .sessions
-        .lock()
-        .await
-        .retain(|_, served| served.boundary != id);
     match boundary.manager.close().await {
         Ok(()) => empty(StatusCode::NO_CONTENT),
         Err(error) => failure(&error),
@@ -378,6 +381,8 @@ async fn start_session<B: Backend + 'static>(
         id.clone(),
         Served {
             boundary,
+            owner: identity.clone(),
+            manager: Arc::clone(&manager),
             session: Arc::clone(&session),
             pid,
             exit: Arc::clone(&exit),
@@ -398,7 +403,7 @@ async fn session_input<B: Backend + 'static>(
     let Some(found) = find(&state, id).await else {
         return not_found_session(id);
     };
-    if let Err(error) = owns(&state, identity, &found.boundary).await {
+    if let Err(error) = owns(&state, &found, identity).await {
         return failure(&error);
     }
     let bytes = match read_body(request).await {
@@ -419,7 +424,7 @@ async fn session_input_close<B: Backend + 'static>(
     let Some(found) = find(&state, id).await else {
         return not_found_session(id);
     };
-    if let Err(error) = owns(&state, identity, &found.boundary).await {
+    if let Err(error) = owns(&state, &found, identity).await {
         return failure(&error);
     }
     match found.session.close_input().await {
@@ -437,7 +442,7 @@ async fn session_output<B: Backend + 'static>(
     let Some(found) = find(&state, id).await else {
         return not_found_session(id);
     };
-    if let Err(error) = owns(&state, identity, &found.boundary).await {
+    if let Err(error) = owns(&state, &found, identity).await {
         return failure(&error);
     }
     let after = match number(query, "after") {
@@ -465,7 +470,7 @@ async fn session_terminate<B: Backend + 'static>(
     let Some(found) = find(&state, id).await else {
         return not_found_session(id);
     };
-    if let Err(error) = owns(&state, identity, &found.boundary).await {
+    if let Err(error) = owns(&state, &found, identity).await {
         return failure(&error);
     }
     match found.session.terminate().await {
@@ -482,7 +487,7 @@ async fn session_state<B: Backend + 'static>(
     let Some(found) = find(&state, id).await else {
         return not_found_session(id);
     };
-    if let Err(error) = owns(&state, identity, &found.boundary).await {
+    if let Err(error) = owns(&state, &found, identity).await {
         return failure(&error);
     }
     json(
@@ -504,7 +509,7 @@ async fn close_session<B: Backend + 'static>(
     let Some(found) = find(&state, id).await else {
         return not_found_session(id);
     };
-    if let Err(error) = owns(&state, identity, &found.boundary).await {
+    if let Err(error) = owns(&state, &found, identity).await {
         return failure(&error);
     }
     let session = found.session;
@@ -537,10 +542,12 @@ async fn close_session<B: Backend + 'static>(
     }
 }
 
-/// A session the endpoint recorded, with the boundary whose owner may reach it.
+/// A session the endpoint recorded, with the owner stamped when it was registered.
 struct Found {
     session: Arc<dyn Session>,
     boundary: String,
+    owner: Identity,
+    manager: Arc<dyn SessionManager>,
     pid: Option<u32>,
     exit: Option<SessionExit>,
 }
@@ -551,6 +558,8 @@ async fn find<B: Backend + 'static>(state: &State<B>, id: &str) -> Option<Found>
     Some(Found {
         session: Arc::clone(&served.session),
         boundary: served.boundary.clone(),
+        owner: served.owner.clone(),
+        manager: Arc::clone(&served.manager),
         pid: served.pid,
         exit: served.exit(),
     })
@@ -568,24 +577,42 @@ fn check_owner(boundary: &Boundary, identity: &Identity, id: &str) -> Result<()>
     Err(Error::denied(format!("boundary {id:?} was opened by another identity")).at("id"))
 }
 
-/// Whether `identity` may act on a session through the boundary it belongs to.
+/// Whether `identity` may act on a session, according to the authority stamped at registration.
 ///
-/// A session has no owner of its own: `Served` keeps its boundary id, and the boundary keeps the
-/// identity that opened it, so a session belongs to whoever owns the boundary it lives in now.
+/// The boundary id is reusable, so ownership read through it after `find` is a race: a close
+/// followed by another identity opening the same id would authorize the new owner for the old
+/// session. The stamped owner and manager are the authority the session was registered under: the
+/// owner check refuses another identity, and the manager pointer refuses a boundary reopened under
+/// the same id even by the same identity.
 async fn owns<B: Backend + 'static>(
     state: &State<B>,
+    found: &Found,
     identity: &Identity,
-    boundary_id: &str,
 ) -> Result<()> {
+    if found.owner != *identity {
+        return Err(Error::denied(format!(
+            "session belongs to boundary {:?}, which another identity opened",
+            found.boundary
+        ))
+        .at("id"));
+    }
     let boundaries = state.boundaries.lock().await;
-    let Some(boundary) = boundaries.get(boundary_id) else {
-        return Err(not_found_boundary(boundary_id));
-    };
-    check_owner(boundary, identity, boundary_id)
+    match boundaries.get(&found.boundary) {
+        Some(boundary) if Arc::ptr_eq(&boundary.manager, &found.manager) => Ok(()),
+        _ => Err(not_found_boundary(&found.boundary)),
+    }
 }
 
 fn not_found_boundary(id: &str) -> Error {
     not_found_boundary_at(id, "id")
+}
+
+fn boundary_already_open(id: &str) -> Error {
+    Error::new(
+        ErrorKind::Conflict,
+        format!("boundary {id:?} is already open"),
+    )
+    .at("id")
 }
 
 fn not_found_boundary_at(id: &str, field: &str) -> Error {
