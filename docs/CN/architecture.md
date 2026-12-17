@@ -98,7 +98,7 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
 error        一种错误形状，带一个指向请求具体位置的坐标
 message      Message · Content · Part · ToolCall · ToolResult · ToolArguments
              ToolName · ToolDefinition
-inference    ModelRef · Capabilities · Limits · Output
+inference    ModelRef · Capabilities · Limits · Output · Operation
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
              Question · Candidate · Verdict · DecisionRequest · DecisionResponse
@@ -154,6 +154,10 @@ tool/mcp/    transport  服务器在哪，以及这个来源与它保持的那�
              content    一次调用的结果，逐块映射，或者拒绝
              error      协议层的失败，翻成本 crate 的词汇
 ```
+
+`Capabilities` 把模态与任务分开：`inputs` 与 `outputs` 是调用携带的模态，`operations`（`Operation`）
+才是模型服务的调用种类。一个音频输入的对话模型与一个转写模型可以声明相同的 `inputs` 与 `outputs`，
+只在 `Operation` 上不同；两者之间不做任何推断。
 
 `Auth`、`config`、`frames`、`model` 与 `transport` 都在供应商那一行之上：header 的名字属于凭据，不属于收下它的
 host，而配置形状、流循环、模型引用规则、URL 拼接和 HTTP 规则不随供应商改变。`config` 用供应商自己的

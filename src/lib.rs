@@ -46,8 +46,9 @@ mod tracing;
 pub use error::{Error, ErrorKind, Result};
 pub use inference::{
     Billing, CacheTtl, Candidate, Capabilities, Details, Field, FinishReason, InputTokenUsage,
-    Lifecycle, Limits, ModelDescriptor, ModelId, ModelRef, Money, Options, Outcome, Output,
-    OutputTokenUsage, ProviderOptions, ReasoningAccounting, Receipt, Usage, Warning, WorkKind,
+    Lifecycle, Limits, ModelDescriptor, ModelId, ModelRef, Money, Operation, Options, Outcome,
+    Output, OutputTokenUsage, ProviderOptions, ReasoningAccounting, Receipt, Usage, Warning,
+    WorkKind,
 };
 pub use message::{
     Content, MediaSource, Message, Metadata, Part, PartKind, Role, ToolArguments, ToolCall,

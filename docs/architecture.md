@@ -106,7 +106,7 @@ Two rules keep the feature set from drifting:
 error        one error shape, with a coordinate in the request
 message      Message · Content · Part · ToolCall · ToolResult · ToolArguments
              ToolName · ToolDefinition
-inference    ModelRef · Capabilities · Limits · Output
+inference    ModelRef · Capabilities · Limits · Output · Operation
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
              Question · Candidate · Verdict · DecisionRequest · DecisionResponse
@@ -135,6 +135,11 @@ skill        Skill · SkillName · SkillMeta · SkillIndex · Sources · Warning
                       Live · Refresh     the same, rebuilt and swapped while it is being read
 search       Query · Document · Bm25     a question, a thing to rank, and the ranker
 ```
+
+`Capabilities` keeps modalities and tasks apart: `inputs` and `outputs` name the modalities a call
+carries, while `operations` (`Operation`) names the call kinds a model serves. An audio-input chat
+model and a transcription model can declare the same `inputs` and `outputs` and differ only in
+`Operation`; nothing is inferred from one to the other.
 
 Implementations sit in the capability they serve, and each one names only the routes it actually
 answers. `Auth`, `config`, `frames`, `model` and `transport` sit above the vendor
