@@ -45,8 +45,10 @@
 是被推迟，而不是被否定——而决定自己动手的应用可以自己写这个能力，现在它做得到。
 
 执行工具是应用的事，而 `Registry` 就是应用拿来执行它的东西：单个调用用 `call`，模型一次返回的
-多个调用用 `call_batch`。批次是串行、按给定顺序作答的，因为模型的 tool 消息与它的调用一一对应；
-跑不起来的调用变成带 `is_error` 的结果，而不是让整批失败——整批失败会掩盖那些确实跑通了的调用。
+多个调用用 `call_batch`；调用方还想收到工具运行时上报的 part 时，用 `call_with_progress` /
+`call_batch_with_progress`（见下文“流式进度”）。批次是串行、按给定顺序作答的，因为模型的 tool
+消息与它的调用一一对应；跑不起来的调用变成带 `is_error` 的结果，而不是让整批失败——整批失败会
+掩盖那些确实跑通了的调用。
 
 工具也从别处来，而 `Source` 就是那个 seam：它回答“此刻我提供什么”，`Registry::refresh` 按添加顺序
 逐个去问，然后把它建好的整份快照换上去。这个 crate 带两个：`Static`，一个固定列表；以及 `Mcp`，
@@ -154,8 +156,9 @@ URI 变按 `MediaSource::Url` 走的 `File`——而结果里的 `structuredCont
 枚举要付给编译器的价钱，也是将来新增的块类型落在一个有答案的地方。
 
 一个来源列举的工具不声明任何能力，这个来源也不例外：能力是通向本进程的把手，而一个从别的进程回答的
-工具拿不到它。这个客户端同样不回答 prompts、resources、sampling、roots 和 elicitation——回答那些就是
-替应用回答了。
+工具拿不到它。这个来源目前也不上报进度：协议里的 progress 通知还没有接入 `ToolProgressSink`，所以
+传给 `call_with_progress` 的 sink 不会收到它列出的工具发出的进度。这个客户端同样不回答 prompts、
+resources、sampling、roots 和 elicitation——回答那些就是替应用回答了。
 
 因此 `rmcp` 永远不在核心里：它是一个协议客户端，所以藏在 `dep:` 和一个 feature 后面，并且关掉默认
 feature，因为那组默认里有 `server`。不想要 MCP 客户端的构建不会背上任何 MCP 客户端，规则和驱动一样。

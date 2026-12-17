@@ -41,6 +41,16 @@ use super::progress::ToolProgressSink;
 use super::refresh::{Listing, Refresh, SourceFailure, SourceStatus};
 use super::source::Source;
 
+/// The optional progress observer one call carries: its sink, and the call's id when a batch
+/// dispatched it.
+///
+/// Keeping the two together makes the invariant structural: a call id cannot exist without a sink.
+#[derive(Clone, Copy)]
+struct Observer<'a> {
+    call_id: Option<&'a str>,
+    sink: &'a dyn ToolProgressSink,
+}
+
 /// Advisory, execution-relevant metadata.
 ///
 /// Every field is a claim, and the default is the conservative claim: a tool that declares nothing
@@ -382,8 +392,7 @@ impl Registry {
         capabilities: &CapView<'_>,
         arguments: &ToolArguments,
     ) -> Result<Content> {
-        self.dispatch(name, None, capabilities, arguments, None)
-            .await
+        self.dispatch(name, capabilities, arguments, None).await
     }
 
     /// Run one call by name, reporting the progress the tool emits to a sink.
@@ -404,8 +413,16 @@ impl Registry {
         arguments: &ToolArguments,
         progress: &dyn ToolProgressSink,
     ) -> Result<Content> {
-        self.dispatch(name, None, capabilities, arguments, Some(progress))
-            .await
+        self.dispatch(
+            name,
+            capabilities,
+            arguments,
+            Some(Observer {
+                call_id: None,
+                sink: progress,
+            }),
+        )
+        .await
     }
 
     /// The shared path of every call: resolve, check the declared needs, narrow, and run.
@@ -415,10 +432,9 @@ impl Registry {
     async fn dispatch(
         &self,
         name: &ToolName,
-        call_id: Option<&str>,
         capabilities: &CapView<'_>,
         arguments: &ToolArguments,
-        progress: Option<&dyn ToolProgressSink>,
+        observer: Option<Observer<'_>>,
     ) -> Result<Content> {
         // The one thing a `ToolResult` cannot say: how long the tool ran. A call that answered in two
         // seconds and one that answered in two minutes both arrive as content the model reads.
@@ -455,8 +471,10 @@ impl Registry {
 
         let allow = Allow::of(needs);
         let narrowed = capabilities.narrowed(&allow);
-        let binding = match progress {
-            Some(sink) => Binding::with_progress(narrowed, name, call_id, sink),
+        let binding = match observer {
+            Some(observer) => {
+                Binding::with_progress(narrowed, name, observer.call_id, observer.sink)
+            }
             None => Binding::new(narrowed),
         };
         tool.execute(binding, arguments).await
@@ -474,9 +492,12 @@ impl Registry {
     ) -> Vec<ToolResult> {
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
-            let call_id = progress.map(|_| call.id.as_str());
+            let observer = progress.map(|sink| Observer {
+                call_id: Some(call.id.as_str()),
+                sink,
+            });
             let result = match self
-                .dispatch(&call.name, call_id, capabilities, &call.arguments, progress)
+                .dispatch(&call.name, capabilities, &call.arguments, observer)
                 .await
             {
                 Ok(content) => ToolResult::ok(&call.id, content),

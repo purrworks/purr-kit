@@ -100,7 +100,7 @@ mod tests {
 
     use super::*;
     use crate::message::{Part, ToolName};
-    use crate::tool::{CapSet, Capability, ToolProgressSink};
+    use crate::tool::{CapSet, Capability, Registry, ToolProgressSink};
 
     /// An inner tool that answers with a fixed text and records how it was called.
     ///
@@ -303,6 +303,49 @@ mod tests {
             sink.parts.lock().unwrap().clone(),
             vec![reported],
             "the wrapper hands over the binding, so the inner tool's progress reaches the call's sink"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_tool_reports_progress_through_the_registry_sink() {
+        struct Recording {
+            seen: std::sync::Mutex<Vec<(ToolName, Option<String>, Part)>>,
+        }
+
+        impl ToolProgressSink for Recording {
+            fn report(&self, tool: &ToolName, call_id: Option<&str>, part: Part) {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((tool.clone(), call_id.map(str::to_owned), part));
+            }
+        }
+
+        let reported = Part::Text {
+            text: "working".to_owned(),
+        };
+        let inner = Arc::new(Inner {
+            progress: Some(reported.clone()),
+            ..Inner::new()
+        });
+        let name = inner.definition().name;
+        let mut registry = Registry::new();
+        registry.register(Arc::new(wrapped(&inner)) as Arc<dyn Tool>);
+        let set = CapSet::new();
+        let sink = Recording {
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let content = registry
+            .call_with_progress(&name, &set.view(), &ToolArguments::empty(), &sink)
+            .await
+            .unwrap();
+
+        assert_eq!(content, Content::text("inner"));
+        assert_eq!(
+            sink.seen.lock().unwrap().clone(),
+            vec![(name, None, reported)],
+            "the registry's sink receives the wrapped tool's progress under the dispatched name"
         );
     }
 }

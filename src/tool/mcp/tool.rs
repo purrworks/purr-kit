@@ -58,6 +58,9 @@ impl Tool for Remote {
 
     /// No capability, for the reason a listing may declare none: a capability is a handle into this
     /// process, and this tool answers from another one.
+    ///
+    /// MCP progress notifications are not connected to the binding's sink yet, so this tool reports no
+    /// progress even when the call carries one.
     async fn execute(&self, _binding: Binding<'_>, arguments: &ToolArguments) -> Result<Content> {
         let arguments = arguments.decode::<JsonObject>()?;
         let request = CallToolRequestParams::new(self.definition.name.as_str().to_owned())
