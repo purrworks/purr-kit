@@ -59,12 +59,13 @@ fmt-docs: $(PRETTIER)
 
 # No features first: a lint that only fires without the implementations, or only with them, is a lint
 # about the feature set rather than about the code. The runs with one feature are the ones no other
-# covers: `--no-default-features` and `--all-features` both leave each host and `mcp` either off or in
-# company, and a feature that no run compiles alone is a feature nobody knows is broken. `sandbox-remote`
-# and `sandbox-serve` get a run each for the same reason: they are the two halves of one wire, and every
-# other run compiles them together or not at all. The last run is telemetry: a macro layer that forwards
-# to `tracing` when it is on and to nothing when it is not has two shapes, and the other runs visit only
-# one of them.
+# covers: `--no-default-features` and `--all-features` both leave each host, `mcp` and `router-lua`
+# either off or in company, and a feature that no run compiles alone is a feature nobody knows is
+# broken. `sandbox-remote` and `sandbox-serve` get a run each for the same reason: they are the two
+# halves of one wire, and every other run compiles them together or not at all. The last two are
+# telemetry and the Lua policy: a macro layer that forwards to `tracing` when it is on and to nothing
+# when it is not has two shapes, and the Lua policy is the one feature that compiles a VM the core
+# does not carry.
 lint:
 	cargo clippy --all-targets --no-default-features -- -D warnings
 	cargo clippy --all-targets --all-features -- -D warnings
@@ -75,11 +76,13 @@ lint:
 	cargo clippy --all-targets --no-default-features --features sandbox-serve -- -D warnings
 	cargo clippy --all-targets --no-default-features --features mcp -- -D warnings
 	cargo clippy --all-targets --no-default-features --features tracing -- -D warnings
+	cargo clippy --all-targets --no-default-features --features router-lua -- -D warnings
 
 # Twice, on purpose: the first run is what proves the core stands alone, and it is the run that a
 # gate over the full feature set would not make. A core module that reached for a feature-gated
 # dependency compiles with every feature on and fails here. The runs after those are each host
-# alone, then each half of the wire on its own, then the MCP source alone, for the reason `lint` gives.
+# alone, then each half of the wire on its own, then the MCP source, the macro layer and the Lua
+# policy alone, for the reason `lint` gives.
 test:
 	cargo test --no-default-features
 	cargo test --all-features
@@ -90,11 +93,13 @@ test:
 	cargo test --no-default-features --features sandbox-serve
 	cargo test --no-default-features --features mcp
 	cargo test --no-default-features --features tracing
+	cargo test --no-default-features --features router-lua
 
 # Twice, for the same reason as the tests: a broken intra-doc link or a missing document is a property
 # of one feature set, and the core's set is the one that has to stand alone. A link to a gated module
 # resolves only in the set that has it, which is what the runs with one feature are for — including the
-# two halves of the wire, each documented without the other.
+# two halves of the wire, each documented without the other, and the Lua policy documented with the
+# VM the core build does not compile.
 # Not part of `ci`: a benchmark measures the machine it runs on, and a gate that failed on a
 # busy runner would be a gate nobody trusted. Run it when a change touches a measured path.
 bench:
@@ -124,6 +129,7 @@ doc:
 	cargo doc --no-deps --no-default-features --features sandbox-serve
 	cargo doc --no-deps --no-default-features --features mcp
 	cargo doc --no-deps --no-default-features --features tracing
+	cargo doc --no-deps --no-default-features --features router-lua
 
 # Licenses, advisories and duplicate crates. The configuration is `deny.toml`, which
 # states what this crate will ship rather than what it happens to resolve today.

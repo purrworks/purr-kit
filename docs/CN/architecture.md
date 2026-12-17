@@ -38,6 +38,7 @@ sandbox-seatbelt = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:to
 sandbox-remote = ["dep:base64", "dep:reqwest", "dep:rustls", "dep:tokio"]
 sandbox-serve = ["dep:base64", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
+router-lua = ["dep:mlua"]
 openai = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 # 第二个驱动指名的是同一批 crate：它们是任何走 HTTP 的驱动都需要的，不属于某一家供应商。
 anthropic = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
@@ -58,14 +59,15 @@ tracing = ["dep:tracing"]
 实现在它服务的能力**内部**，每个能力一个子目录——因为读者就是去那里找，也因为一个驱动和一个
 沙箱宿主彼此无话可说：
 
-| 目录                | 绑定什么                      | 例子                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `inference/driver/` | 供应商，经过网络              | 某个模型供应商的 HTTP 客户端                                                                                                                                                                                                                                                                                                                                                                                 |
-| `sandbox/host/`     | 平台，经过操作系统            | `supervisor`：每个宿主共享的那一半（`managed`：寿命与边界的出站传输相同的管理器）；`proxy`：宿主侧出站代理的策略、解析与中继；`local`：不做任何限制的宿主；`bwrap`：由 bubblewrap 画挂载与网络命名空间的宿主（`proxy`：代理的 Unix 传输，`socat` 桥接的那个 socket）；`seatbelt`：由 macOS Seatbelt 画策略的宿主（`loopback`：代理的环回传输，只有边界自己抽的令牌才打得开）；`remote`：连接另一头的一个边界 |
-| `sandbox/proto/`    | 沙箱线协议的词汇              | 端点与客户端共同序列化的形状，不含任何传输                                                                                                                                                                                                                                                                                                                                                                   |
-| `sandbox/serve/`    | 一条被接受的连接，走 HTTP/1.1 | `Endpoint`：一个 `Sandbox` 回答的路由，每条连接作为一种 `Identity` 作答                                                                                                                                                                                                                                                                                                                                      |
-| `skill/index/`      | 指令存放的地方                | 一个装着 `SKILL.md` 的目录                                                                                                                                                                                                                                                                                                                                                                                   |
-| `tool/mcp/`         | 一套协议，经过管道或网络      | `Mcp`：一个服务器的工具，作为 `Source`                                                                                                                                                                                                                                                                                                                                                                       |
+| 目录                | 绑定什么                           | 例子                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `inference/driver/` | 供应商，经过网络                   | 某个模型供应商的 HTTP 客户端                                                                                                                                                                                                                                                                                                                                                                                 |
+| `inference/router/` | 开启 `router-lua` 时是一段脚本策略 | `LuaPolicy`：用 Lua 写的 `RoutingPolicy`，只带纯标准库                                                                                                                                                                                                                                                                                                                                                       |
+| `sandbox/host/`     | 平台，经过操作系统                 | `supervisor`：每个宿主共享的那一半（`managed`：寿命与边界的出站传输相同的管理器）；`proxy`：宿主侧出站代理的策略、解析与中继；`local`：不做任何限制的宿主；`bwrap`：由 bubblewrap 画挂载与网络命名空间的宿主（`proxy`：代理的 Unix 传输，`socat` 桥接的那个 socket）；`seatbelt`：由 macOS Seatbelt 画策略的宿主（`loopback`：代理的环回传输，只有边界自己抽的令牌才打得开）；`remote`：连接另一头的一个边界 |
+| `sandbox/proto/`    | 沙箱线协议的词汇                   | 端点与客户端共同序列化的形状，不含任何传输                                                                                                                                                                                                                                                                                                                                                                   |
+| `sandbox/serve/`    | 一条被接受的连接，走 HTTP/1.1      | `Endpoint`：一个 `Sandbox` 回答的路由，每条连接作为一种 `Identity` 作答                                                                                                                                                                                                                                                                                                                                      |
+| `skill/index/`      | 指令存放的地方                     | 一个装着 `SKILL.md` 的目录                                                                                                                                                                                                                                                                                                                                                                                   |
+| `tool/mcp/`         | 一套协议，经过管道或网络           | `Mcp`：一个服务器的工具，作为 `Source`                                                                                                                                                                                                                                                                                                                                                                       |
 
 `supervisor` 是宿主中与限制无关的那一半：它启动进程、按游标保留输出、回收退出并管理生命周期；
 一个宿主只提供自己能强制执行什么，以及它的限制怎样包在 argv 前面，此外什么都没有——`local`
@@ -84,13 +86,16 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
   回答 HTTP/1.1）、一个存放指令的地方、一套协议。核心模块伸手去够 `reqwest` 是缺陷，不是临时捷径。
   目录名说明了那里的代码**为什么**被允许这么做：它在绑定 crate 之外的东西。`serde`、`serde_json`、
   `async-trait` 不是这条规则的例外——它们是核心永远带着的三个 crate，规则管的是其余那些。这些目录
-  之外唯一指名 feature 门后 crate 的文件是 `src/tracing.rs`：它包住 `tracing` crate，让每条 `event!`
-  与 `span!` 在 feature 关闭时展开为空，所以这层宏放在 `lib.rs` 旁边，而不是某个能力内部。
-- **测试跑九遍**：不开任何 feature 一遍，全开一遍，然后 `sandbox-local`、`sandbox-bwrap`、
-  `sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp` 和 `tracing` 各单独一遍。只跑全集
-  的检查无法回答核心是否还能独立成立；第一遍才是回答上面那句声明的那一遍，后七遍回答的是另一个
-  问题——单独编译某个 feature 时它是否成立：每个宿主、这条线的两半各自、MCP 来源，以及一个有两种
-  形态的宏层。`lint` 与 `doc` 同样跑这九遍，因为警告和坏链接也是某个 feature 集合的性质。
+  之外指名 feature 门后 crate 的文件是 `src/tracing.rs` 与 `src/inference/router/lua.rs`：
+  `tracing.rs` 包住 `tracing` crate，让每条 `event!` 与 `span!` 在 feature 关闭时展开为空，所以这层宏放在
+  `lib.rs` 旁边，而不是某个能力内部；`lua.rs` 是 `router-lua` 后面的 Lua 策略，只在这个 feature
+  被指名时才编译，因为路由核心本身不需要 VM。
+- **测试跑十遍**：不开任何 feature 一遍，全开一遍，然后 `sandbox-local`、`sandbox-bwrap`、
+  `sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp`、`tracing` 和 `router-lua` 各单独一遍。
+  只跑全集的检查无法回答核心是否还能独立成立；第一遍才是回答上面那句声明的那一遍，后八遍回答的是
+  另一个问题——单独编译某个 feature 时它是否成立：每个宿主、这条线的两半各自、MCP 来源、一个有两种
+  形态的宏层，以及一个会编译进核心不带 VM 的 Lua 策略。`lint` 与 `doc` 同样跑这十遍，因为警告和坏
+  链接也是某个 feature 集合的性质。
 
 ## 模块
 
@@ -105,6 +110,10 @@ inference    ModelRef · Capabilities · Limits · Output · Operation
              ProviderOptions · Options
              Usage · Outcome · Money
              Generator · Embedder · Decider · Stream · Provider
+             router/  Router · RouteTarget · RouteCandidate · RouteDecision
+                      RoutingPolicy · RouteContext · RoutingClassification
+                      Classifier · ClassificationContext · RoutingRequest
+                      LuaPolicy  用 Lua 写的策略，藏在 router-lua 后面
 sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session
@@ -159,6 +168,15 @@ tool/mcp/    transport  服务器在哪，以及这个来源与它保持的那�
 才是模型服务的调用种类。一个音频输入的对话模型与一个转写模型可以声明相同的 `inputs` 与 `outputs`，
 只在 `Operation` 上不同；两者之间不做任何推断。
 
+`inference::router` 是每次调用各自选一次目标并派发的选择器，不是循环，也不是存储：它用
+`search::Bm25` 给已注册目标排序，按需先分类、再向 `RoutingPolicy` 要一个选择，校验选中的供应商与
+目标（向量调用要求 `Operation::Embed`，判定调用要求 `Operation::Decide`），然后通过那个供应商的
+公开方法派发一次。它不重试；回退由调用方自己决定。`Operation` 留在能力元数据里，不是每次调用都要
+写下的参数。分类器与策略都是应用实现的 seam：分类器能看到请求（`RoutingRequest`）和排好序的候选，
+策略只看到分类结果；`router-lua` 后面，`LuaPolicy` 在一个受限的 Lua 5.4
+VM 里运行脚本，只加载纯标准库，没有 `os`、`io`、`package`、`debug`、文件加载或网络，没有 Rust 回调
+或凭据，并严格校验脚本返回的 table。
+
 `Auth`、`config`、`frames`、`model` 与 `transport` 都在供应商那一行之上：header 的名字属于凭据，不属于收下它的
 host，而配置形状、流循环、模型引用规则、URL 拼接和 HTTP 规则不随供应商改变。`config` 用供应商自己的
 `extra` 类型做泛型，而不是并集所有供应商的字段，所以任何驱动都不会背上它的 host 用不到的旋钮。
@@ -170,18 +188,18 @@ host，而配置形状、流循环、模型引用规则、URL 拼接和 HTTP 规
 
 ```text
 error ← message ← inference ← tool
-             ↖        sandbox ←┘
-              ↖       skill  ←┘
-                 search ←┘
+             ↖     ↙  sandbox ←┘
+              ↖  search  skill ←┘
 ```
 
 除了应用自己的代码，没有东西依赖 `tool`，所以它下面的每一层都能脱离它使用。一个只嵌入
 文本的程序不需要注册表。
 
-`search` 在所有模块之下，并且不依赖任何东西：它只给文本排序，不知道这段文本描述的是什么。
-`skill` 把自己的名字和描述借进一个 `Document`，用它给目录册排序；`tool::Lexical` 用同样的方式
-借进工具的名字和描述——这就是排序器是一个独立模块、而不是 `skill/index/` 的私有细节的原因。
-它同时在两者之下，`tool` 才不必为了一个排序去依赖 `skill`。
+`search` 在 `inference`、`skill` 与 `tool` 之下，并且不依赖任何东西：它只给文本排序，不知道这段
+文本描述的是什么。`inference::router` 把路由目标的名字和描述借进一个 `Document` 给候选排序，
+`skill` 把目录册条目的名字和描述借进去，`tool::Lexical` 也用同样的方式借进工具的名字和描述——
+这就是排序器是一个独立模块、而不是 `skill/index/` 的私有细节的原因。它同时在三者之下，`tool`
+才不必为了一个排序去依赖 `skill`，路由也不必再带第二份排序器。
 
 工具索引排序的是名字和描述，**不**是工具接受的参数。参数名是工具目录里重复最多的词——`id`、
 `limit`、`query`、`name`——索引它们会撑大每个文档，却分不开任意两个工具，而一个工具的契约就是它的
@@ -279,6 +297,7 @@ error ← message ← inference ← tool
 | `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                                          | `hyper-util`         | `TokioIo`，hyper 的 IO trait 与 tokio 之间的适配器，正是它让同一份代理代码既能对 `bwrap` 桥接转发来的 `UnixStream` 说话，也能对 `seatbelt` 的环回端口或上游代理的 `TcpStream` 说话。只要了 `tokio` 这一块；hyper-util 另外带的客户端与服务端辅助是这个 crate 不用的。                                                                                                                                                                                                                                                                                                               |
 | `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                                          | `http-body-util`     | body 的适配器：`Limited` 在拨号之前就把请求体限制住，`Full` 是这个代理自己写的那页回答。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `openai`、`anthropic`、`dashscope`、`minimax`、`sandbox-local`、`sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp` | `tokio`              | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对远端客户端来说，`time` 是 `wait` 轮询时用的退避。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速，`net` 给让 `AllowList` 与 `Proxy` 真正成立的出站代理：`bwrap` 走 Unix socket，`seatbelt` 走环回端口。对 MCP 来源来说：`process` 启动服务器，`sync` 是它连接状态后面那把锁。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务十个 feature 的代价。 |
+| `router-lua`                                                                                                                                  | `mlua`               | `LuaPolicy` 后面的 Lua 5.4 VM。`vendored` 构建自带的 Lua，所以不需要系统 Lua；`lua54` 固定语言版本；`send` 让 VM 及其句柄满足 `Send + Sync`，这样 `Router` 可以跨线程共享。默认 feature 关掉，不会顺带引入 async 或 serde 桥接。                                                                                                                                                                                                                                                                                                                                                    |
 | `tracing`                                                                                                                                     | `tracing`            | 这个 crate 对自身工作发出的事件。默认特性关闭、只开 `std`：属性宏和 `log` 桥接是库不需要的东西，订阅者是应用的。`dep:` 让它不进入没有要求它的构建，核心因此仍是三个 crate。                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 `tests/core_dependencies.rs` 同时守住这两半：必需依赖就是上面那三个，而每个可选依赖都必须被某个

@@ -63,6 +63,9 @@ sandbox-serve = [
     "dep:tokio",
 ]
 skill-directory = ["dep:yaml_serde"]
+# A routing policy scripted in Lua. The core router ranks candidates and dispatches without it; binding
+# a Lua VM is an application's decision, so the engine arrives only when this feature is named.
+router-lua = ["dep:mlua"]
 openai = [
     "dep:base64",
     "dep:eventsource-stream",
@@ -130,6 +133,16 @@ serde_json = { version = "1", features = ["raw_value"] }
 # An implementation's dependency, never the core's. `SKILL.md` frontmatter is YAML, and parsing it is
 # the one thing a directory index does that a caller cannot do for it.
 yaml_serde = { version = "0.10", optional = true }
+
+# The Lua VM behind the `router-lua` policy. Features are named explicitly: `vendored` builds the
+# bundled Lua 5.4 so no system Lua is required, `send` makes the VM and its handles `Send + Sync` so a
+# router can be shared across threads, and the default set is off so no async, serde or macro bridge
+# arrives with it: the policy seam is synchronous and its context is plain data.
+mlua = { version = "0.12", default-features = false, features = [
+    "lua54",
+    "send",
+    "vendored",
+], optional = true }
 
 # The MCP protocol, as a client. `default-features = false` is the whole point: the default set
 # includes `server`, and a library that reaches servers must not compile one. What is left is the

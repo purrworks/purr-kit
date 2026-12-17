@@ -8,6 +8,7 @@
 //! | [`error`] | One failure shape, with a coordinate in the request. |
 //! | [`message`] | Messages, their parts, and the tool definitions that ride beside them. |
 //! | [`inference`] | Model identity, capabilities, the call shapes, the driver traits, and what a call cost. |
+//! | [`inference::router`] | Per-call routing: registered targets ranked by BM25, an optional classifier and policy, and dispatch through the chosen provider. Behind `router-lua`, the Lua policy runs in a sandboxed Lua 5.4 VM. |
 //! | [`inference::driver`] | Vendors, over a network, with one credential shape, one configuration shape, one model-reference rule, one URL-joining rule and one transport rule shared above them. Four ship: `openai`, `anthropic`, `dashscope` and `minimax`, each behind its own feature. |
 //! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, a registry that can be refreshed from sources, an index over what it serves, and a wrapper that replaces the description a model reads. |
 //! | `tool::mcp` | An MCP server as a source of tools, behind `mcp`: a child process, a pair of streams, or a Streamable HTTP endpoint. That one directory sits under `tool/` because a source is what it produces, not because it is a tool. |
@@ -29,7 +30,9 @@
 //! runtime — a connection for the last — and a caller
 //! who does not want a process host should not compile one; and `mcp` is one because a protocol client is a thing a build
 //! either asked for or did not; `sandbox-serve` is the one feature with no host behind it, because what
-//! it compiles is the endpoint a remote host talks to. The `tracing` feature is a fifth kind: it enables no implementation, it turns on the events this crate
+//! it compiles is the endpoint a remote host talks to. `router-lua` is an implementation feature as
+//! well: the core router ranks and dispatches without it, while the feature adds the Lua policy and
+//! with it a bundled Lua 5.4 VM. The `tracing` feature is a fifth kind: it enables no implementation, it turns on the events this crate
 //! emits about its own work, and a build without it expands every one of them to nothing.
 //! `docs/architecture.md` states the rules that decide where a type lives.
 
@@ -44,11 +47,14 @@ pub mod tool;
 mod tracing;
 
 pub use error::{Error, ErrorKind, Result};
+#[cfg(feature = "router-lua")]
+pub use inference::LuaPolicy;
 pub use inference::{
-    Billing, CacheTtl, Candidate, Capabilities, Details, Field, FinishReason, InputTokenUsage,
-    Lifecycle, Limits, ModelDescriptor, ModelId, ModelRef, Money, Operation, Options, Outcome,
-    Output, OutputTokenUsage, ProviderOptions, ReasoningAccounting, Receipt, Usage, Warning,
-    WorkKind,
+    Billing, CacheTtl, Candidate, Capabilities, ClassificationContext, Classifier, Details, Field,
+    FinishReason, InputTokenUsage, Lifecycle, Limits, ModelDescriptor, ModelId, ModelRef, Money,
+    Operation, Options, Outcome, Output, OutputTokenUsage, ProviderOptions, ReasoningAccounting,
+    Receipt, RouteCandidate, RouteContext, RouteDecision, RouteTarget, Router,
+    RoutingClassification, RoutingPolicy, RoutingRequest, Usage, Warning, WorkKind,
 };
 pub use message::{
     Content, MediaSource, Message, Metadata, Part, PartKind, Role, ToolArguments, ToolCall,

@@ -86,6 +86,28 @@ caller has to act on is named with the shape it changed.
 
 ### Added
 
+- `inference::router` selects one registered target per call and dispatches through it: `Router`
+  registers providers by name and `RouteTarget`s carrying a model reference, name, description and
+  capabilities; `generate`, `generate_stream`, `embed` and `decide` take only a `model_hint` beside
+  the existing request types. Candidates are ranked with `search::Bm25` over name and description
+  (`Bm25::rank_with_scores` adds the scores beside the existing `rank` order), with every registered
+  target offered to a policy, unmatched targets scored `0.0` and ties kept in registration order.
+  The default selection is an exact, case-insensitive match against a target's name, model reference
+  or model id, otherwise the best BM25 candidate; no match is `UnknownModel` at `model_hint`. An
+  optional application-implemented `Classifier` runs before an optional `RoutingPolicy` and sees the
+  hint, ranked candidates and the request (`RoutingRequest`: generate/embed/decide), so it can call a
+  small model on the request content; its `RoutingClassification` reaches the policy as plain JSON
+  data, and classifier and policy failures fail closed. The chosen provider and target are validated, `embed` requires `Operation::Embed` and
+  `decide` requires `Operation::Decide`, streaming selects once before opening the stream, provider
+  errors propagate unchanged, and nothing retries.
+- `router-lua`, behind `mlua` with vendored Lua 5.4, adds `inference::router::LuaPolicy`: a routing
+  policy written in Lua where `route(ctx)` receives the hint, ranked candidates (with score and
+  capabilities) and classification, and returns `nil` or `{ provider = "...", model = "..." }`.
+  The VM loads only the pure standard libraries and removes base file, loader, print and collector
+  globals, so no `os`, `io`, `package`, `debug`, file or network surface exists; scripts may filter,
+  weight and randomise with their own Lua logic, and syntax errors, runtime errors, invalid returns
+  and unregistered selections are refused.
+
 - `inference::driver::minimax`, behind `minimax`, serves the media half of the vendor and
   deliberately not the conversation half: H3 text-to-image and image edits over
   `POST /v1/images/generations` and `POST /v1/images/edits` with `ImagesOptions`, and T2A speech over

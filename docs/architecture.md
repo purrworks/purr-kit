@@ -42,6 +42,7 @@ sandbox-seatbelt = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:to
 sandbox-remote = ["dep:base64", "dep:reqwest", "dep:rustls", "dep:tokio"]
 sandbox-serve = ["dep:base64", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
+router-lua = ["dep:mlua"]
 openai = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 # A second driver names the same crates: they are what any driver over HTTP needs, not one vendor's.
 anthropic = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
@@ -66,14 +67,15 @@ Implementations live **inside the capability they serve**, in one subdirectory e
 because that is where a reader looks for them and because a driver and a sandbox host
 have nothing to say to each other:
 
-| Directory           | What it binds to                         | Example                                                                                                                                                                                                                     |
-| ------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `inference/driver/` | a vendor, over a network                 | an HTTP client for one model provider                                                                                                                                                                                       |
-| `sandbox/host/`     | a platform, through the operating system | `local`: a process on this machine, confined by nothing; `bwrap`: mounts and a network namespace drawn by bubblewrap; `seatbelt`: a profile drawn by macOS Seatbelt; `remote`: one boundary on the far side of a connection |
-| `sandbox/proto/`    | the sandbox wire's vocabulary            | the shapes one endpoint and one client serialize, with no transport in them                                                                                                                                                 |
-| `sandbox/serve/`    | an accepted connection, over HTTP/1.1    | `Endpoint`: the routes one `Sandbox` answers, each connection serving as one `Identity`                                                                                                                                     |
-| `skill/index/`      | a place instructions are stored          | a directory of `SKILL.md` files                                                                                                                                                                                             |
-| `tool/mcp/`         | a protocol, over a pipe or a network     | `Mcp`: a server's tools, as a `Source`                                                                                                                                                                                      |
+| Directory           | What it binds to                           | Example                                                                                                                                                                                                                     |
+| ------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `inference/driver/` | a vendor, over a network                   | an HTTP client for one model provider                                                                                                                                                                                       |
+| `inference/router/` | a scripted policy, when `router-lua` is on | `LuaPolicy`: a `RoutingPolicy` written in Lua, with pure libraries only                                                                                                                                                     |
+| `sandbox/host/`     | a platform, through the operating system   | `local`: a process on this machine, confined by nothing; `bwrap`: mounts and a network namespace drawn by bubblewrap; `seatbelt`: a profile drawn by macOS Seatbelt; `remote`: one boundary on the far side of a connection |
+| `sandbox/proto/`    | the sandbox wire's vocabulary              | the shapes one endpoint and one client serialize, with no transport in them                                                                                                                                                 |
+| `sandbox/serve/`    | an accepted connection, over HTTP/1.1      | `Endpoint`: the routes one `Sandbox` answers, each connection serving as one `Identity`                                                                                                                                     |
+| `skill/index/`      | a place instructions are stored            | a directory of `SKILL.md` files                                                                                                                                                                                             |
+| `tool/mcp/`         | a protocol, over a pipe or a network       | `Mcp`: a server's tools, as a `Source`                                                                                                                                                                                      |
 
 `tool/` has one such directory and no tools of its own. A tool is the application's own code — that is
 what a tool _is_ — so this crate ships the mechanism that runs one; what `tool/mcp/` binds is a
@@ -88,17 +90,20 @@ Two rules keep the feature set from drifting:
   for `reqwest` is a defect, not a temporary shortcut. The directory names say _why_ the code
   there is allowed to: it binds something outside the crate. `serde`, `serde_json` and
   `async-trait` are not exceptions to this — they are the three crates the core always has,
-  and the rule is about the rest. The one file outside those directories that names a
-  feature-gated crate is `src/tracing.rs`: it wraps the `tracing` crate so every `event!` and
-  `span!` expands to nothing when the feature is off, which is why the macro layer sits beside
-  `lib.rs` rather than inside a capability.
-- **The tests run nine times**: with no features, with all of them, and then once for each of
-  `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-remote`, `sandbox-serve`, `mcp`
-  and `tracing`. A gate that runs only the full set cannot tell whether the core still stands alone;
-  the first run is the one that answers the claim above, and the seven single-feature runs answer it
-  for a feature no other run compiles by itself — every host, each half of the wire on its own, the
-  MCP source, and a macro layer with two shapes. `lint` and `doc` make the same nine runs, because a
-  warning and a broken link are properties of a feature set too.
+  and the rule is about the rest. The files outside those directories that name a
+  feature-gated crate are `src/tracing.rs` and `src/inference/router/lua.rs`: `tracing.rs` wraps the
+  `tracing` crate so every `event!` and `span!` expands to nothing when the feature is off, which is
+  why the macro layer sits beside `lib.rs` rather than inside a capability; `lua.rs` is the Lua
+  policy behind `router-lua`, compiled only when that feature is named, because the router core needs
+  no VM.
+- **The tests run ten times**: with no features, with all of them, and then once for each of
+  `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-remote`, `sandbox-serve`, `mcp`,
+  `tracing` and `router-lua`. A gate that runs only the full set cannot tell whether the core still
+  stands alone; the first run is the one that answers the claim above, and the eight single-feature
+  runs answer it for a feature no other run compiles by itself — every host, each half of the wire
+  on its own, the MCP source, a macro layer with two shapes, and the Lua policy whose feature
+  compiles a VM the core does not carry. `lint` and `doc` make the same ten runs, because a warning
+  and a broken link are properties of a feature set too.
 
 ## Modules
 
@@ -113,6 +118,10 @@ inference    ModelRef · Capabilities · Limits · Output · Operation
              ProviderOptions · Options
              Usage · Outcome · Money
              Generator · Embedder · Decider · Stream · Provider
+             router/  Router · RouteTarget · RouteCandidate · RouteDecision
+                      RoutingPolicy · RouteContext · RoutingClassification
+                      Classifier · ClassificationContext · RoutingRequest
+                      LuaPolicy  a policy scripted in Lua, behind router-lua
 sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session
@@ -140,6 +149,17 @@ search       Query · Document · Bm25     a question, a thing to rank, and the 
 carries, while `operations` (`Operation`) names the call kinds a model serves. An audio-input chat
 model and a transcription model can declare the same `inputs` and `outputs` and differ only in
 `Operation`; nothing is inferred from one to the other.
+
+`inference::router` is a per-call selector and dispatcher rather than a loop or a store: it ranks
+the registered targets with `search::Bm25`, optionally classifies the call and asks a
+`RoutingPolicy` for a choice, validates the selected provider and target (including `Operation::Embed`
+for embeddings and `Operation::Decide` for decisions), and dispatches once through that provider's
+public method. It retries nothing; the caller owns fallbacks. `Operation` stays capability metadata
+rather than an argument of every call. The classifier and policy are application seams: the
+classifier sees the request (`RoutingRequest`) and ranked candidates, while the policy sees the
+resulting classification; behind `router-lua`, `LuaPolicy` runs a script in a sandboxed Lua 5.4 VM with only the pure standard
+libraries, no `os`, `io`, `package`, `debug`, file loading or network, no Rust callbacks or
+credentials, and strict validation of the returned table.
 
 Implementations sit in the capability they serve, and each one names only the routes it actually
 answers. `Auth`, `config`, `frames`, `model` and `transport` sit above the vendor
@@ -201,8 +221,9 @@ runtime: two drain the pipes into the log, one owns the child for the session's 
 read is woken by a chunk rather than by a clock. That runtime is why each host is behind its own
 feature and not in every build.
 
-Eleven implementations ship today: the directory index, four vendor drivers, four sandbox hosts,
-one tool source, and the endpoint half of the remote pair. `openai`, `anthropic`, `dashscope` and
+Twelve implementations ship today: the directory index, four vendor drivers, four sandbox hosts, one
+tool source, the endpoint half of the remote pair and the Lua routing policy `router-lua` adds.
+`openai`, `anthropic`, `dashscope` and
 `minimax` are one vendor each, and each directory grows one route at a time; the routes a driver does not carry are
 absent from its option types, not stubbed behind them. `local` starts a
 real process, passes it an allow-listed environment, reads its two streams by cursor, writes to its
@@ -249,19 +270,20 @@ Dependencies point one way:
 
 ```text
 error ← message ← inference ← tool
-             ↖        sandbox ←┘
-              ↖       skill  ←┘
-                 search ←┘
+             ↖     ↙  sandbox ←┘
+              ↖  search  skill ←┘
 ```
 
 Nothing except application code depends on `tool`, so everything below it stays
 usable without it. A program that only embeds text does not need a registry.
 
-`search` sits below all of it and depends on nothing: it ranks text and knows nothing about what the
-text describes. `skill` borrows its own name and description into a `Document` and ranks a catalogue
-with it, and `tool::Lexical` borrows a tool's name and description the same way — which is why the
-ranker is a module of its own rather than a private part of `skill/index/`. Sitting below both is what
-lets the ranking be shared without `tool` depending on `skill`.
+`search` sits below `inference`, `skill` and `tool` and depends on nothing: it ranks text and knows
+nothing about what the text describes. `inference::router` borrows a route target's name and
+description into a `Document` to rank candidates, `skill` borrows its own name and description into
+one to rank a catalogue, and `tool::Lexical` borrows a tool's name and description the same way —
+which is why the ranker is a module of its own rather than a private part of `skill/index/`. Sitting
+below all three is what lets the ranking be shared without `tool` depending on `skill` and without
+the router carrying a second ranker.
 
 What a tool index ranks is the name and the description, and **not** the arguments a tool takes.
 Argument names are the most repeated tokens in a tool catalogue — `id`, `limit`, `query`, `name` — so
@@ -372,6 +394,7 @@ implementation that is not enabled out of the dependency graph entirely.
 | `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-serve`                                                                                          | `hyper-util`         | `TokioIo`, the adapter between hyper's IO traits and tokio's, which is what lets one proxy speak to the `UnixStream` a `bwrap` bridge forwards from and the `TcpStream` a `seatbelt` loopback or an upstream proxy is. `tokio` is the only part asked for; the client and server helpers `hyper-util` also carries are the ones this crate does not use.                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-serve`                                                                                          | `http-body-util`     | The body adapters: `Limited` bounds the request body before anything is dialled, and `Full` is the page this proxy writes itself.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `openai`, `anthropic`, `dashscope`, `minimax`, `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-remote`, `sandbox-serve`, `mcp` | `tokio`              | For a driver, the `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has. For the remote client, `time` is the backoff `wait` polls with. For the host: `process` and `io-util` for the pipes, `rt` for the tasks that drain them, `sync` for the wakeup a parked read waits on, `macros` for racing the child's exit against a kill, and `net` for the egress proxy that makes `AllowList` and `Proxy` real, over a Unix socket for `bwrap` and a loopback port for `seatbelt`. For the MCP source, `process` starts a server and `sync` is the lock its connection state sits behind. Cargo unifies features, so a build that enables only `openai` compiles the process machinery too — the cost of one crate serving ten features. |
+| `router-lua`                                                                                                                                  | `mlua`               | The Lua 5.4 VM behind `LuaPolicy`. `vendored` builds the bundled Lua so no system Lua is required, `lua54` fixes the language, and `send` makes the VM and its handles `Send + Sync` so a `Router` can be shared across threads. Default features are off so no async or serde bridge arrives with it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `tracing`                                                                                                                                     | `tracing`            | The events this crate emits about its own work. Default features are off and `std` is on: the attribute macro and the `log` bridge are things a library does not need, and a subscriber is the application's. `dep:` keeps it out of a build that did not ask, so the core stays three crates.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 `tests/core_dependencies.rs` keeps both halves honest: the required list is exactly the three above,
