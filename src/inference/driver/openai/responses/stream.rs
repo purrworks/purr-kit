@@ -9,7 +9,7 @@
 //! That is what makes "ignore an event this driver does not recognise" safe. It would stop being safe
 //! the moment the assembled answer came from the increments.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -29,6 +29,7 @@ use crate::inference::{GenerateResponse, ModelRef, StreamEvent, Warning};
 struct Indexer {
     next: u32,
     parts: HashMap<(u32, u32), u32>,
+    ended: HashSet<u32>,
 }
 
 impl Indexer {
@@ -41,6 +42,22 @@ impl Indexer {
         self.next += 1;
         self.parts.insert((output, content), at);
         at
+    }
+
+    /// Close one part at most once, so two completion events for the same part do not
+    /// emit a second `PartEnd`.
+    fn end(&mut self, output: u32, content: u32) -> Option<u32> {
+        let at = self.part(output, content);
+        self.ended.insert(at).then_some(at)
+    }
+
+    /// The lowest allocated part index that was never closed, if any.
+    fn unclosed(&self) -> Option<u32> {
+        self.parts
+            .values()
+            .copied()
+            .filter(|at| !self.ended.contains(at))
+            .min()
     }
 }
 
@@ -153,12 +170,17 @@ impl Assembler {
                             args: String::new(),
                         }))
                     }
-                    // Everything else allocates silently: a `message` allocates per content part, and
-                    // `reasoning` has one summary arriving in fragments.
-                    _ => {
+                    // A message allocates per content part as those parts arrive; an empty message
+                    // item contributes no part, so reserving an index here would shift every later
+                    // part. `reasoning` has one part per item.
+                    "reasoning" => {
                         self.indexer.part(output, 0);
                         Ok(None)
                     }
+                    "message" => Ok(None),
+                    // An item type this driver does not read has no part behind it; reserving an
+                    // index here would shift every later part and let its done event close nothing.
+                    _ => Ok(None),
                 }
             }
             "response.content_part.added" => {
@@ -167,6 +189,31 @@ impl Assembler {
                     index_of(&event, "content_index"),
                 );
                 Ok(None)
+            }
+            "response.content_part.done" => {
+                let output = index_of(&event, "output_index");
+                let content = index_of(&event, "content_index");
+                Ok(self
+                    .indexer
+                    .end(output, content)
+                    .map(|index| StreamEvent::PartEnd { index }))
+            }
+            "response.output_item.done" => {
+                let output = index_of(&event, "output_index");
+                let index = match event["item"]["type"].as_str().unwrap_or_default() {
+                    "function_call" => {
+                        validate_call_arguments(&event["item"], &format!("output[{output}]"))?;
+                        self.indexer.end(output, 0)
+                    }
+                    // A message closes one content part at a time on `content_part.done`; its item
+                    // completion is not a second boundary. A single-part item has no content part
+                    // frame to close it.
+                    "reasoning" => self.indexer.end(output, 0),
+                    // An item type this driver does not read had no streamed part to close, and
+                    // allocating an index here would emit a `PartEnd` for nothing.
+                    _ => None,
+                };
+                Ok(index.map(|index| StreamEvent::PartEnd { index }))
             }
             "response.output_text.delta" | "response.refusal.delta" => {
                 let index = self.indexer.part(
@@ -219,6 +266,13 @@ impl Assembler {
             });
         match answer {
             Ok(answer) => {
+                if self.indexer.unclosed().is_some() {
+                    return Err(Error::new(
+                        ErrorKind::Unusable,
+                        "the response ended before a streamed part closed",
+                    )
+                    .at("stream"));
+                }
                 let finish = answer.finish;
                 self.answer = Some(Ok(answer));
                 Ok(Some(StreamEvent::End { finish }))
@@ -253,6 +307,35 @@ impl Assembler {
             "the stream ended before the response it was assembling",
         )
         .at("stream"))
+    }
+}
+
+/// Validate a function call's assembled arguments before its part closes.
+///
+/// A missing or non-string field is refused here just as the terminal parser refuses it, so
+/// `PartEnd` means the call's arguments are usable.
+fn validate_call_arguments(item: &Value, at: &str) -> Result<()> {
+    match item.get("arguments") {
+        None | Some(Value::Null) => Err(Error::new(
+            ErrorKind::Unusable,
+            "a tool call carries no arguments string",
+        )
+        .at(at)),
+        Some(Value::String(arguments)) if arguments.is_empty() => Ok(()),
+        Some(Value::String(arguments)) => crate::message::ToolArguments::new(arguments)
+            .map(|_| ())
+            .map_err(|_| {
+                Error::new(
+                    ErrorKind::Unusable,
+                    "a tool call's arguments are not a JSON object",
+                )
+                .at(at)
+            }),
+        Some(_) => Err(Error::new(
+            ErrorKind::Unusable,
+            "a tool call's arguments are not a string",
+        )
+        .at(at)),
     }
 }
 
@@ -321,6 +404,30 @@ mod tests {
 
     fn feed(assembler: &mut Assembler, frame: Value) -> Option<StreamEvent> {
         assembler.apply(&frame.to_string()).unwrap()
+    }
+
+    fn part_ends(events: &[StreamEvent]) -> Vec<u32> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::PartEnd { index } => Some(*index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn completed(output: Value) -> Value {
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "status": "completed",
+                "model": "gpt-5",
+                "output": output,
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }
+        })
     }
 
     fn response_body(status: &str, incomplete: Option<&str>, text: &str) -> Value {
@@ -714,7 +821,7 @@ mod tests {
     #[test]
     fn a_stream_without_a_terminal_frame_is_truncated() {
         let mut assembler = assembler();
-        feed(
+        let shown = feed(
             &mut assembler,
             json!({
                 "type": "response.output_text.delta",
@@ -723,6 +830,7 @@ mod tests {
                 "delta": "half"
             }),
         );
+        assert!(!matches!(shown, Some(StreamEvent::PartEnd { .. })));
         let error = assembler.into_answer().unwrap_err();
         assert_eq!(error.kind, ErrorKind::Truncated);
         assert_eq!(error.field.as_deref(), Some("stream"));
@@ -774,6 +882,591 @@ mod tests {
         .unwrap();
         assert!(
             matches!(event, StreamEvent::Reasoning { source: Some(ref source), .. } if source == "azure"),
+            "{event:?}"
+        );
+    }
+
+    #[test]
+    fn text_and_refusal_parts_close_after_their_content_and_before_end() {
+        let mut assembler = assembler();
+        let frames = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "message", "id": "msg_1"}
+            }),
+            json!({
+                "type": "response.content_part.added",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": ""}
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hello"
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "hello"}
+            }),
+            json!({
+                "type": "response.content_part.added",
+                "output_index": 0,
+                "content_index": 1,
+                "part": {"type": "refusal", "refusal": ""}
+            }),
+            json!({
+                "type": "response.refusal.delta",
+                "output_index": 0,
+                "content_index": 1,
+                "delta": "no"
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "content_index": 1,
+                "part": {"type": "refusal", "refusal": "no"}
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {"type": "output_text", "text": "hello"},
+                        {"type": "refusal", "refusal": "no"}
+                    ]
+                }
+            }),
+            completed(json!([{
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    {"type": "output_text", "text": "hello"},
+                    {"type": "refusal", "refusal": "no"}
+                ]
+            }])),
+        ];
+        let shown: Vec<StreamEvent> = frames
+            .into_iter()
+            .filter_map(|frame| feed(&mut assembler, frame))
+            .collect();
+
+        assert_eq!(
+            shown.len(),
+            5,
+            "one boundary per part, none for the item: {shown:?}"
+        );
+        assert!(matches!(&shown[0], StreamEvent::Text { index: 0, text } if text == "hello"));
+        assert_eq!(shown[1], StreamEvent::PartEnd { index: 0 });
+        assert!(matches!(&shown[2], StreamEvent::Text { index: 1, text } if text == "no"));
+        assert_eq!(shown[3], StreamEvent::PartEnd { index: 1 });
+        assert!(matches!(
+            shown[4],
+            StreamEvent::End {
+                finish: FinishReason::Stop
+            }
+        ));
+        let answer = assembler.into_answer().unwrap();
+        assert_eq!(answer.message.content.0.len(), 2);
+    }
+
+    #[test]
+    fn a_reasoning_item_closes_at_item_done_before_end() {
+        let mut assembler = assembler();
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "gAAA",
+            "summary": [{"type": "summary_text", "text": "think"}]
+        });
+        let frames = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1"}
+            }),
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "item_id": "rs_1",
+                "delta": "think"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": item
+            }),
+            completed(json!([item])),
+        ];
+        let shown: Vec<StreamEvent> = frames
+            .into_iter()
+            .filter_map(|frame| feed(&mut assembler, frame))
+            .collect();
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert!(matches!(&shown[0], StreamEvent::Reasoning { index: 0, .. }));
+        assert_eq!(shown[1], StreamEvent::PartEnd { index: 0 });
+        assert!(matches!(shown[2], StreamEvent::End { .. }));
+        assert_eq!(assembler.into_answer().unwrap().message.content.0.len(), 1);
+    }
+
+    #[test]
+    fn a_function_call_closes_at_item_done_before_end() {
+        let mut assembler = assembler();
+        let item = json!({
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "read",
+            "arguments": "{\"path\":\"a\"}"
+        });
+        let frames = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "read",
+                    "arguments": ""
+                }
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "delta": "{\"path\":\"a\"}"
+            }),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "output_index": 0,
+                "arguments": "{\"path\":\"a\"}"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": item
+            }),
+            completed(json!([item])),
+        ];
+        let shown: Vec<StreamEvent> = frames
+            .into_iter()
+            .filter_map(|frame| feed(&mut assembler, frame))
+            .collect();
+        assert_eq!(shown.len(), 4, "{shown:?}");
+        assert!(matches!(shown[0], StreamEvent::ToolCall { index: 0, .. }));
+        assert!(matches!(shown[1], StreamEvent::ToolCall { index: 0, .. }));
+        assert_eq!(shown[2], StreamEvent::PartEnd { index: 0 });
+        assert!(matches!(
+            shown[3],
+            StreamEvent::End {
+                finish: FinishReason::ToolCalls
+            }
+        ));
+        let answer = assembler.into_answer().unwrap();
+        assert_eq!(answer.message.content.tool_calls().len(), 1);
+    }
+
+    #[test]
+    fn mixed_items_close_each_part_once_and_map_to_the_final_content_order() {
+        let mut assembler = assembler();
+        let reasoning = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "gAAA",
+            "summary": [{"type": "summary_text", "text": "why"}]
+        });
+        let message = json!({
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                {"type": "output_text", "text": "hello"},
+                {"type": "refusal", "refusal": "no"}
+            ]
+        });
+        let call = json!({
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "read",
+            "arguments": "{\"path\":\"a\"}"
+        });
+        let frames = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1"}
+            }),
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "item_id": "rs_1",
+                "delta": "why"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": reasoning
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {"type": "message", "id": "msg_1"}
+            }),
+            json!({
+                "type": "response.content_part.added",
+                "output_index": 1,
+                "content_index": 0
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 1,
+                "content_index": 0,
+                "delta": "hello"
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 1,
+                "content_index": 0
+            }),
+            json!({
+                "type": "response.content_part.added",
+                "output_index": 1,
+                "content_index": 1
+            }),
+            json!({
+                "type": "response.refusal.delta",
+                "output_index": 1,
+                "content_index": 1,
+                "delta": "no"
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 1,
+                "content_index": 1
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": message
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 2,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "read",
+                    "arguments": ""
+                }
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 2,
+                "delta": "{\"path\":\"a\"}"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 2,
+                "item": call
+            }),
+            completed(json!([reasoning, message, call])),
+        ];
+        let shown: Vec<StreamEvent> = frames
+            .into_iter()
+            .filter_map(|frame| feed(&mut assembler, frame))
+            .collect();
+        assert_eq!(part_ends(&shown), vec![0, 1, 2, 3], "{shown:?}");
+        let end_at = shown
+            .iter()
+            .position(|event| matches!(event, StreamEvent::End { .. }))
+            .unwrap();
+        assert_eq!(end_at, shown.len() - 1, "End is last: {shown:?}");
+        for (part_end_at, index) in shown
+            .iter()
+            .enumerate()
+            .filter_map(|(at, event)| match event {
+                StreamEvent::PartEnd { index } => Some((at, *index)),
+                _ => None,
+            })
+        {
+            let last_content = shown
+                .iter()
+                .enumerate()
+                .filter_map(|(at, event)| match event {
+                    StreamEvent::Text { index: i, .. }
+                    | StreamEvent::Reasoning { index: i, .. }
+                    | StreamEvent::ToolCall { index: i, .. }
+                        if *i == index =>
+                    {
+                        Some(at)
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap();
+            assert!(
+                last_content < part_end_at && part_end_at < end_at,
+                "PartEnd({index}) must follow its content and precede End: {shown:?}"
+            );
+        }
+        let answer = assembler.into_answer().unwrap();
+        assert_eq!(
+            answer.message.content.0.len(),
+            4,
+            "indices 0..=3 are the final content positions"
+        );
+        assert!(matches!(answer.finish, FinishReason::ToolCalls));
+    }
+
+    #[test]
+    fn a_function_call_with_invalid_arguments_emits_no_part_end() {
+        let mut assembler = assembler();
+        let error = assembler
+            .apply(
+                &json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "read",
+                        "arguments": "{oops"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("output[0]"));
+        assert!(assembler.into_answer().is_err());
+    }
+
+    #[test]
+    fn a_terminal_frame_before_a_streamed_part_closes_is_refused_without_part_end() {
+        let mut assembler = assembler();
+        let shown = feed(
+            &mut assembler,
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hi"
+            }),
+        );
+        assert!(
+            matches!(shown, Some(StreamEvent::Text { index: 0, ref text }) if text == "hi"),
+            "{shown:?}"
+        );
+        let error = assembler
+            .apply(
+                &completed(json!([{
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "hi"}]
+                }]))
+                .to_string(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("stream"));
+        assert!(
+            !matches!(
+                shown,
+                Some(StreamEvent::PartEnd { .. } | StreamEvent::End { .. })
+            ),
+            "an unclosed part emits neither PartEnd nor End: {shown:?}"
+        );
+        let remembered = assembler.into_answer().unwrap_err();
+        assert_eq!(remembered.kind, ErrorKind::Unusable);
+        assert_eq!(remembered.field.as_deref(), Some("stream"));
+    }
+
+    #[test]
+    fn a_failed_response_keeps_its_error_when_a_streamed_part_is_unclosed() {
+        let mut assembler = assembler();
+        feed(
+            &mut assembler,
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hi"
+            }),
+        );
+        let error = assembler
+            .apply(
+                &json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {"code": "server_error", "message": "boom"}
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unavailable);
+        assert!(error.message.contains("boom"), "{error:?}");
+    }
+
+    #[test]
+    fn a_function_call_without_arguments_emits_no_part_end() {
+        for item in [
+            json!({"type": "function_call", "call_id": "call_1", "name": "read"}),
+            json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "read",
+                "arguments": null
+            }),
+        ] {
+            let mut assembler = assembler();
+            assert!(
+                feed(
+                    &mut assembler,
+                    json!({
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "read",
+                            "arguments": ""
+                        }
+                    })
+                )
+                .is_some()
+            );
+            let error = assembler
+                .apply(
+                    &json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": item
+                    })
+                    .to_string(),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable);
+            assert_eq!(error.field.as_deref(), Some("output[0]"));
+            assert!(assembler.into_answer().is_err());
+        }
+    }
+
+    #[test]
+    fn an_empty_message_item_does_not_shift_later_part_indices() {
+        let mut assembler = assembler();
+        let message = json!({
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": []
+        });
+        let reasoning = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "gAAA",
+            "summary": [{"type": "summary_text", "text": "why"}]
+        });
+        let frames = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "message", "id": "msg_1"}
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": message
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {"type": "reasoning", "id": "rs_1"}
+            }),
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 1,
+                "item_id": "rs_1",
+                "delta": "why"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": reasoning
+            }),
+            completed(json!([message, reasoning])),
+        ];
+        let shown: Vec<StreamEvent> = frames
+            .into_iter()
+            .filter_map(|frame| feed(&mut assembler, frame))
+            .collect();
+        assert!(
+            matches!(&shown[0], StreamEvent::Reasoning { index: 0, .. }),
+            "{shown:?}"
+        );
+        assert_eq!(shown[1], StreamEvent::PartEnd { index: 0 });
+        assert!(matches!(
+            shown[2],
+            StreamEvent::End {
+                finish: FinishReason::Stop
+            }
+        ));
+        let answer = assembler.into_answer().unwrap();
+        assert_eq!(answer.message.content.0.len(), 1);
+    }
+
+    #[test]
+    fn an_item_done_for_an_unknown_type_emits_no_part_end_and_reserves_no_index() {
+        let mut assembler = assembler();
+        assert!(
+            feed(
+                &mut assembler,
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {"type": "web_search_call", "id": "ws_1"}
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            feed(
+                &mut assembler,
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {"type": "web_search_call", "id": "ws_1"}
+                })
+            )
+            .is_none()
+        );
+        let event = feed(
+            &mut assembler,
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 1,
+                "content_index": 0,
+                "delta": "hi"
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(event, StreamEvent::Text { index: 0, ref text } if text == "hi"),
             "{event:?}"
         );
     }

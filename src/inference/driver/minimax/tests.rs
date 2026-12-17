@@ -724,7 +724,11 @@ async fn streamed_image_events_reach_the_caller_and_assemble_in_order() {
             _ => {}
         }
     }
-    assert_eq!(indices, vec![1, 0]);
+    assert_eq!(
+        indices,
+        vec![0, 1],
+        "streamed image parts use their final content positions, not completion order"
+    );
     assert!(ended);
     let answer = stream.result().unwrap();
     assert_eq!(

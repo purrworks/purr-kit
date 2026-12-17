@@ -18,7 +18,7 @@
 //! whole call answers with, and read by [`response::parse`], so a streamed answer and a whole one
 //! cannot spell the same wire two ways.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
@@ -114,6 +114,8 @@ impl Draft {
 pub struct Assembler {
     /// The half-built answer, by the wire's block index.
     blocks: BTreeMap<u32, Draft>,
+    /// Block indices whose `content_block_stop` has already been read.
+    closed: BTreeSet<u32>,
     /// The id `message_start` named the message with, which is the answer's response id.
     message_id: Option<String>,
     /// The model that answered, as `message_start` spelled it.
@@ -153,6 +155,7 @@ impl Assembler {
     ) -> Self {
         Self {
             blocks: BTreeMap::new(),
+            closed: BTreeSet::new(),
             message_id: None,
             model: None,
             usage: Value::Null,
@@ -334,8 +337,12 @@ impl Assembler {
                 }
             }
             "content_block_stop" => {
-                self.close(index_of(&event)?)?;
-                Ok(None)
+                let index = index_of(&event)?;
+                if self.close(index)? {
+                    Ok(Some(StreamEvent::PartEnd { index }))
+                } else {
+                    Ok(None)
+                }
             }
             "message_delta" => {
                 // The host repeats this delta and a later frame may carry no reason at all, which is
@@ -409,27 +416,96 @@ impl Assembler {
     /// the block is the first moment an object exists. Parsing earlier would fail on every frame but
     /// the last; keeping the bytes past this point would leave the answer unsure whether they are
     /// whole.
-    fn close(&mut self, index: u32) -> Result<()> {
-        let Some(Draft::ToolUse { partial, input, .. }) = self.blocks.get_mut(&index) else {
-            // Only a tool call has arguments to settle. Every other block is finished when its
-            // fragments are, so its stop frame has nothing left to do.
-            return Ok(());
+    ///
+    /// Returns whether the block produced a visible part, which is what earns a `PartEnd`: a block
+    /// this driver does not read stays silent, and a second stop for one block is refused rather than
+    /// emitting a second end.
+    fn close(&mut self, index: u32) -> Result<bool> {
+        if self.closed.contains(&index) {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                "a content_block_stop arrived for a block that already closed",
+            )
+            .at(format!("content[{index}]")));
+        }
+        let Some(draft) = self.blocks.get_mut(&index) else {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                "a content_block_stop arrived for a block that was never opened",
+            )
+            .at(format!("content[{index}]")));
         };
-        let arguments = if partial.trim().is_empty() {
-            // A tool with no parameters sends no fragment at all, and an empty object is the only
-            // thing an absent argument list can mean.
-            json!({})
-        } else {
-            serde_json::from_str(partial).map_err(|error| {
-                Error::new(
-                    ErrorKind::Unusable,
-                    format!("a tool call's arguments are not JSON: {error}"),
-                )
-                .at(format!("content[{index}]"))
-            })?
+        let visible = match draft {
+            Draft::ToolUse {
+                id,
+                name,
+                partial,
+                input,
+            } => {
+                if id.is_none() {
+                    return Err(Error::new(ErrorKind::Unusable, "a tool call carries no id")
+                        .at(format!("content[{index}]")));
+                }
+                let name = name.as_deref().ok_or_else(|| {
+                    Error::new(ErrorKind::Unusable, "a tool call carries no name")
+                        .at(format!("content[{index}]"))
+                })?;
+                crate::message::ToolName::new(name).map_err(|error| {
+                    Error::new(
+                        ErrorKind::Unusable,
+                        format!(
+                            "the model called a tool by a name this crate cannot carry: {error}"
+                        ),
+                    )
+                    .at(format!("content[{index}]"))
+                })?;
+                let arguments = if partial.trim().is_empty() {
+                    // A tool with no parameters sends no fragment at all, and an empty object is the
+                    // only thing an absent argument list can mean.
+                    json!({})
+                } else {
+                    serde_json::from_str(partial).map_err(|error| {
+                        Error::new(
+                            ErrorKind::Unusable,
+                            format!("a tool call's arguments are not JSON: {error}"),
+                        )
+                        .at(format!("content[{index}]"))
+                    })?
+                };
+                *input = Some(arguments);
+                true
+            }
+            Draft::Thinking { signature, .. } => {
+                if !signature
+                    .as_deref()
+                    .is_some_and(|signature| !signature.is_empty())
+                {
+                    return Err(Error::new(
+                        ErrorKind::Unusable,
+                        "a thinking block carries no usable signature, and the answer is refused \
+                         because of it: a trace nobody can replay breaks the next turn",
+                    )
+                    .at(format!("content[{index}]")));
+                }
+                true
+            }
+            Draft::Redacted { data } => {
+                if data.is_none() {
+                    return Err(Error::new(
+                        ErrorKind::Unusable,
+                        "a redacted thinking block carries no data",
+                    )
+                    .at(format!("content[{index}]")));
+                }
+                true
+            }
+            Draft::Text { .. } => true,
+            // Only a tool call has arguments to settle. Every other visible block is finished when
+            // its fragments are, and a block this driver does not read produces no part.
+            Draft::Other { .. } => false,
         };
-        *input = Some(arguments);
-        Ok(())
+        self.closed.insert(index);
+        Ok(visible)
     }
 
     /// Fold one usage report into the running one, key by key.
@@ -455,6 +531,17 @@ impl Assembler {
     /// The stream is assembled into the object a whole call answers with and read by that call's own
     /// mapping, so there is one reading of this wire rather than two that could disagree.
     fn message(&self) -> Result<Value> {
+        if let Some(index) = self
+            .blocks
+            .keys()
+            .find(|index| !self.closed.contains(index))
+        {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                "a content block ended before its content_block_stop arrived",
+            )
+            .at(format!("content[{index}]")));
+        }
         let content = self
             .blocks
             .iter()

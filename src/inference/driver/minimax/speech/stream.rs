@@ -35,6 +35,8 @@ pub(crate) struct Assembler {
     answer: Option<Result<GenerateResponse>>,
     failure: Option<Error>,
     started: bool,
+    /// Whether a `Chunk` was emitted for the audio part, which is what earns its `PartEnd`.
+    chunked: bool,
 }
 
 impl Assembler {
@@ -58,6 +60,7 @@ impl Assembler {
             answer: None,
             failure: None,
             started: false,
+            chunked: false,
         }
     }
 
@@ -228,6 +231,7 @@ impl Assembler {
                     let media_type = media::audio_media_type(&format, "event.data.audio")?;
                     let first = self.bytes.is_empty();
                     self.bytes.extend_from_slice(&chunk);
+                    self.chunked = true;
                     self.pending.push_back(StreamEvent::Chunk {
                         index: 0,
                         bytes: chunk,
@@ -294,6 +298,9 @@ impl Assembler {
         )?;
         let usage = answer.outcome.usage.clone();
         self.answer = Some(Ok(answer));
+        if self.chunked {
+            self.pending.push_back(StreamEvent::PartEnd { index: 0 });
+        }
         self.pending.push_back(StreamEvent::Usage { usage });
         self.pending.push_back(StreamEvent::End {
             finish: crate::FinishReason::Stop,

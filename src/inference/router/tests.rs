@@ -83,6 +83,7 @@ impl Generator for Fake {
         self.record(Call::Stream(model.clone()))?;
         Ok(Box::new(FakeStream {
             answer: self.answer(model),
+            sent: false,
         }))
     }
 }
@@ -117,12 +118,17 @@ impl Decider for Fake {
 
 struct FakeStream {
     answer: GenerateResponse,
+    sent: bool,
 }
 
 #[async_trait]
 impl Stream for FakeStream {
     async fn next(&mut self) -> Option<Result<StreamEvent>> {
-        None
+        if self.sent {
+            return None;
+        }
+        self.sent = true;
+        Some(Ok(StreamEvent::PartEnd { index: 0 }))
     }
 
     fn result(self: Box<Self>) -> Result<GenerateResponse> {
@@ -715,6 +721,11 @@ async fn generate_stream_selects_once_before_opening_the_stream() {
 
     let mut stream = router.generate_stream("a", request()).await.unwrap();
     assert_eq!(policy_calls.load(Ordering::SeqCst), 1, "selected on open");
+    assert_eq!(
+        stream.next().await.unwrap().unwrap(),
+        StreamEvent::PartEnd { index: 0 },
+        "a stream event passes through the router unchanged"
+    );
     assert!(stream.next().await.is_none());
     let response = stream.result().unwrap();
     assert_eq!(response.model, ModelRef::new("vendor/a").unwrap());

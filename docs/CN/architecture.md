@@ -280,6 +280,16 @@ error ← message ← inference ← tool
 `Details` 用消息那套 `PartKind` 来拆分一次调用的账目。它曾经有一个更窄的 `Modality` 枚举——同样
 五个变体，两者之间没有任何联系——往一边加一个类型，另一边会静默地少统计一项。
 
+## 流式回答
+
+流式生成在同一个 part 索引空间里发出 `StreamEvent`：`Text`、`Reasoning`、`ToolCall`、`Part` 与
+`Chunk` 都按内容 part 从 0 开始的位置寻址，`PartEnd` 在该 part 最后一个内容事件之后、`End` 之前
+关闭它。每个真正流式传输过的 part 恰好发出一个 `PartEnd`，包括自身没有任何内容事件的 part（整块
+到达的 part 或被遮盖的块）；驱动在终帧一并关闭多个由增量构建的 part 时按索引升序发出，整块 part 则在
+其 `Part` 事件之后立即关闭。格式错误、失败或截断的流不会为未完成的 part 发出 `PartEnd`。对工具调用
+而言，`PartEnd` 表示其参数已经组装并校验完毕，完整的 `ToolArguments` 仍然来自 `Stream::result`，
+而不是增量事件。
+
 ## 依赖
 
 一直存在的，就这三个：

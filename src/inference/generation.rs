@@ -88,6 +88,7 @@ impl GenerateResponse {
 ///
 /// One index space for every content variant: the index is a content part's position, so a tool
 /// call is a part at its own index rather than a second sequence an assembler must reconcile.
+/// [`StreamEvent::PartEnd`] closes each part that was actually streamed at that same index.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum StreamEvent {
@@ -157,6 +158,21 @@ pub enum StreamEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         template: Option<Part>,
     },
+    /// Closes the content part at `index`.
+    ///
+    /// Exactly one `PartEnd` is emitted for each part that was actually streamed, after that part's
+    /// last content event and before [`StreamEvent::End`]. A part with no content event of its own
+    /// (a whole part or a redacted block) still gets one `PartEnd` when the wire closes it. A stream
+    /// that closes several delta-backed parts together at its terminal frame emits their `PartEnd`
+    /// events in ascending index order, while a whole part closes immediately after its `Part`
+    /// event. A malformed, failed or truncated stream emits no `PartEnd` for a part it could not
+    /// finish. For a tool call, `PartEnd` means its arguments were assembled and validated
+    /// internally; the full [`crate::message::ToolArguments`] still comes from
+    /// [`Stream::result`](crate::inference::Stream::result) rather than from the increments.
+    PartEnd {
+        /// Which part.
+        index: u32,
+    },
     /// Interim accounting.
     Usage {
         /// What has been spent so far.
@@ -213,6 +229,16 @@ mod tests {
         };
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains(r#""event":"text""#), "{json}");
+        let decoded: StreamEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn a_part_end_event_has_its_own_kind_tag() {
+        let event = StreamEvent::PartEnd { index: 1 };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains(r#""event":"part_end""#), "{json}");
+        assert!(json.contains(r#""index":1"#), "{json}");
         let decoded: StreamEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, event);
     }

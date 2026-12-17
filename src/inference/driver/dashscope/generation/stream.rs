@@ -377,6 +377,7 @@ impl Assembler {
                 let part = response::content_part(item, at, &mut self.warnings)?;
                 let index = self.push(Slot::Whole(part.clone()));
                 self.pending.push_back(StreamEvent::Part { index, part });
+                self.pending.push_back(StreamEvent::PartEnd { index });
                 Ok(())
             }
             other => Err(Error::new(
@@ -457,6 +458,7 @@ impl Assembler {
                     .push(response::expiring_url(MediaKind::Audio, at));
                 let index = self.push(Slot::Whole(part.clone()));
                 self.pending.push_back(StreamEvent::Part { index, part });
+                self.pending.push_back(StreamEvent::PartEnd { index });
                 Ok(())
             }
         }
@@ -619,6 +621,15 @@ impl Assembler {
             warnings: self.warnings.clone(),
         };
         self.answer = Some(Ok(answer));
+        // Whole parts already ended when their `Part` event went out; the delta-backed parts
+        // close here, in ascending index order, once the answer they built was validated.
+        for (index, slot) in self.parts.iter().enumerate() {
+            if !matches!(slot, Slot::Whole(_)) {
+                self.pending.push_back(StreamEvent::PartEnd {
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                });
+            }
+        }
         self.pending.push_back(StreamEvent::End { finish });
         Ok(())
     }
@@ -827,6 +838,18 @@ mod tests {
         }))
     }
 
+    /// Append the event `apply` returned and everything queued behind it.
+    fn push_events(
+        assembler: &mut Assembler,
+        event: Option<StreamEvent>,
+        events: &mut Vec<StreamEvent>,
+    ) {
+        events.extend(event);
+        while let Some(event) = assembler.drain() {
+            events.push(event.unwrap());
+        }
+    }
+
     #[test]
     fn text_fragments_become_events_and_one_assembled_turn() {
         let mut assembler = assembler();
@@ -837,13 +860,16 @@ mod tests {
         let text = assembler.apply(&text_frame("lo")).unwrap().unwrap();
         assert!(matches!(text, StreamEvent::Text { index: 0, ref text } if text == "lo"));
 
-        let end = assembler.apply(&terminal_frame("stop")).unwrap().unwrap();
+        let part_end = assembler.apply(&terminal_frame("stop")).unwrap().unwrap();
+        assert_eq!(part_end, StreamEvent::PartEnd { index: 0 });
+        let end = assembler.drain().unwrap().unwrap();
         assert!(matches!(
             end,
             StreamEvent::End {
                 finish: FinishReason::Stop
             }
         ));
+        assert!(assembler.drain().is_none());
         assert!(assembler.settled());
         let answer = assembler.result().unwrap();
         assert_eq!(answer.message.content.as_text(), "hello");
@@ -921,16 +947,19 @@ mod tests {
                 if args == "{\"path\":\"a\"}"
         ));
 
-        let end = assembler
+        let part_end = assembler
             .apply(&terminal_frame("tool_calls"))
             .unwrap()
             .unwrap();
+        assert_eq!(part_end, StreamEvent::PartEnd { index: 0 });
+        let end = assembler.drain().unwrap().unwrap();
         assert!(matches!(
             end,
             StreamEvent::End {
                 finish: FinishReason::ToolCalls
             }
         ));
+        assert!(assembler.drain().is_none());
         let answer = assembler.result().unwrap();
         let call = answer.message.content.tool_calls()[0];
         assert_eq!(call.id, "call_1");
@@ -973,8 +1002,9 @@ mod tests {
             "usage": {"input_tokens": 2, "output_tokens": 1}
         }));
         let event = assembler.apply(&terminal).unwrap().unwrap();
+        assert_eq!(event, StreamEvent::PartEnd { index: 0 });
         assert!(matches!(
-            event,
+            assembler.drain().unwrap().unwrap(),
             StreamEvent::End {
                 finish: FinishReason::Stop
             }
@@ -1048,7 +1078,15 @@ mod tests {
             event,
             StreamEvent::Chunk { bytes, template: None, .. } if bytes == vec![4, 5, 6]
         ));
-        assembler.apply(&terminal_frame("stop")).unwrap();
+        let part_end = assembler.apply(&terminal_frame("stop")).unwrap().unwrap();
+        assert_eq!(part_end, StreamEvent::PartEnd { index: 0 });
+        assert!(matches!(
+            assembler.drain().unwrap().unwrap(),
+            StreamEvent::End {
+                finish: FinishReason::Stop
+            }
+        ));
+        assert!(assembler.drain().is_none());
         assert!(matches!(
             assembler.result().unwrap().message.content.0[0],
             Part::Audio {
@@ -1143,6 +1181,210 @@ mod tests {
         assembler.apply(&partial).unwrap();
         let error = assembler.apply(&terminal_frame("tool_calls")).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unusable);
+    }
+
+    #[test]
+    fn delta_parts_close_in_ascending_index_order_before_end() {
+        let mut assembler = assembler();
+        let mut events = Vec::new();
+        let reasoning = frame(json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {"role": "assistant", "reasoning_content": "why"}
+            }]}
+        }));
+        let tool = frame(json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {"content": "", "tool_calls": [{
+                    "index": 0, "id": "call_1", "function": {"name": "read", "arguments": "{}"}
+                }]}
+            }]}
+        }));
+        for data in [
+            reasoning.clone(),
+            tool.clone(),
+            text_frame("hel"),
+            text_frame("lo"),
+        ] {
+            let event = assembler.apply(&data).unwrap();
+            push_events(&mut assembler, event, &mut events);
+        }
+        let event = assembler.apply(&terminal_frame("tool_calls")).unwrap();
+        push_events(&mut assembler, event, &mut events);
+
+        let ends: Vec<(usize, u32)> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(at, event)| match event {
+                StreamEvent::PartEnd { index } => Some((at, *index)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ends.iter().map(|(_, index)| *index).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "ascending index order, once each: {events:?}"
+        );
+        let end_at = events.len() - 1;
+        assert!(matches!(
+            events[end_at],
+            StreamEvent::End {
+                finish: FinishReason::ToolCalls
+            }
+        ));
+        for (part_end_at, index) in ends {
+            let last_content = events
+                .iter()
+                .enumerate()
+                .filter_map(|(at, event)| match event {
+                    StreamEvent::Text { index: i, .. }
+                    | StreamEvent::Reasoning { index: i, .. }
+                    | StreamEvent::ToolCall { index: i, .. }
+                        if *i == index =>
+                    {
+                        Some(at)
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap();
+            assert!(
+                last_content < part_end_at && part_end_at < end_at,
+                "PartEnd({index}) follows its content and precedes End: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_media_parts_end_immediately_and_are_not_repeated_at_settle() {
+        let mut assembler = assembler();
+        let mut events = Vec::new();
+        let frame_with_image_and_text = frame(json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {"role": "assistant", "content": [
+                    {"image": "https://example.com/a.png?sig=1"},
+                    {"text": "caption"}
+                ]}
+            }]}
+        }));
+        let event = assembler.apply(&frame_with_image_and_text).unwrap();
+        push_events(&mut assembler, event, &mut events);
+        assert!(
+            matches!(events[1], StreamEvent::Part { index: 0, .. }),
+            "{events:?}"
+        );
+        assert_eq!(
+            events[2],
+            StreamEvent::PartEnd { index: 0 },
+            "the whole part closes immediately after its Part: {events:?}"
+        );
+        assert!(matches!(events[3], StreamEvent::Text { index: 1, .. }));
+
+        let event = assembler.apply(&terminal_frame("stop")).unwrap();
+        push_events(&mut assembler, event, &mut events);
+        let part_ends: Vec<u32> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::PartEnd { index } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            part_ends,
+            vec![0, 1],
+            "the whole part is not ended twice at settle: {events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(StreamEvent::End {
+                finish: FinishReason::Stop
+            })
+        ));
+    }
+
+    #[test]
+    fn a_url_audio_part_ends_immediately_and_settle_emits_only_end() {
+        let mut assembler = assembler();
+        let frame_with_url_audio = frame(json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {"content": [{"audio": {"url": "https://example.com/a.wav"}}]}
+            }]}
+        }));
+        let mut events = Vec::new();
+        let event = assembler.apply(&frame_with_url_audio).unwrap();
+        push_events(&mut assembler, event, &mut events);
+        assert!(
+            matches!(
+                &events[1],
+                StreamEvent::Part {
+                    index: 0,
+                    part: Part::Audio { .. }
+                }
+            ),
+            "{events:?}"
+        );
+        assert_eq!(events[2], StreamEvent::PartEnd { index: 0 });
+
+        let event = assembler.apply(&terminal_frame("stop")).unwrap();
+        push_events(&mut assembler, event, &mut events);
+        assert_eq!(
+            events.len(),
+            4,
+            "only End follows the whole part: {events:?}"
+        );
+        assert!(matches!(
+            events[3],
+            StreamEvent::End {
+                finish: FinishReason::Stop
+            }
+        ));
+    }
+
+    #[test]
+    fn failed_and_truncated_streams_emit_no_part_end() {
+        let mut truncated = assembler();
+        let mut events = Vec::new();
+        let event = truncated.apply(&text_frame("x")).unwrap();
+        push_events(&mut truncated, event, &mut events);
+        assert!(truncated.drain().is_none());
+        assert_eq!(truncated.result().unwrap_err().kind, ErrorKind::Truncated);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::PartEnd { .. }))
+        );
+
+        let mut failed = assembler();
+        let mut events = Vec::new();
+        let partial = frame(json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {"content": "", "tool_calls": [{
+                    "index": 0, "function": {"name": "read", "arguments": "{}"}
+                }]}
+            }]}
+        }));
+        let event = failed.apply(&partial).unwrap();
+        push_events(&mut failed, event, &mut events);
+        let error = failed.apply(&terminal_frame("tool_calls")).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert!(
+            failed.drain().is_none(),
+            "a failed settle leaves no PartEnd queued"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::PartEnd { .. }))
+        );
     }
 
     #[tokio::test]
