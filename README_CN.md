@@ -14,8 +14,9 @@
 跑工具，由应用决定。
 
 一个 crate：核心是你总会拿到的那部分，实现由你选择开启。实现放在它服务的能力内部——
-`inference/driver/`、`sandbox/host/`、`sandbox/proto/` 与 `sandbox/serve/`、`skill/index/`、
-`tool/mcp/`——所以驱动绑的是供应商，沙箱宿主绑的是平台，两者互不渗漏。
+`inference/driver/`、`inference/router/`、`sandbox/host/`、`sandbox/proto/` 与 `sandbox/serve/`、
+`skill/index/`、`tool/mcp/`——所以驱动绑的是供应商，路由策略绑的是一段脚本，沙箱宿主绑的是平台，
+互不渗漏。
 
 | Feature            | 绑定什么                                          | 增加什么                                                                                                                                                                        |
 | ------------------ | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -61,9 +62,8 @@
 
 ```text
 error ← message ← inference ← tool
-             ↖        sandbox ←┘
-              ↖       skill  ←┘
-                 search ←┘
+             ↖     ↙  sandbox ←┘
+              ↖  search  skill ←┘
 ```
 
 除了你自己的代码，没有东西依赖 `tool`，所以它下面的每一层都能脱离它使用。`search` 在所有模块之下，

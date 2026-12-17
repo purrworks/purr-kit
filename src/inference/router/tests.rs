@@ -227,6 +227,7 @@ fn router_with_two_providers() -> (Router, Calls) {
 #[derive(Clone)]
 struct SeenContext {
     hint: String,
+    operation: Option<Operation>,
     candidates: Vec<RouteCandidate>,
     classification: Option<RoutingClassification>,
 }
@@ -263,6 +264,7 @@ impl RoutingPolicy for TestPolicy {
         self.order.lock().unwrap().push("policy");
         self.seen.lock().unwrap().push(SeenContext {
             hint: context.model_hint.to_owned(),
+            operation: context.operation,
             candidates: context.candidates.to_vec(),
             classification: context.classification.cloned(),
         });
@@ -896,6 +898,105 @@ async fn a_decision_naming_an_unregistered_provider_or_target_is_refused() {
     assert!(calls_of(&calls).is_empty());
 }
 
+#[tokio::test]
+async fn a_classifier_is_not_run_when_no_policy_will_consume_its_result() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    router
+        .register_target(target("primary", "vendor/a", "a", "a model"))
+        .unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let classifier = TestClassifier::failing(
+        Error::new(ErrorKind::Unavailable, "classifier down").at("classifier"),
+        Arc::clone(&order),
+    );
+    let router = router.with_classifier(classifier);
+
+    let response = router.generate("a", request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/a").unwrap());
+    assert!(
+        order.lock().unwrap().is_empty(),
+        "the classifier must not run"
+    );
+    assert_eq!(
+        calls_of(&calls),
+        vec![Call::Generate(ModelRef::new("vendor/a").unwrap())]
+    );
+}
+
+#[tokio::test]
+async fn a_policy_sees_the_operation_and_fuzzy_default_skips_incapable_targets() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    router
+        .register_target(target(
+            "primary",
+            "vendor/chat",
+            "model chat",
+            "model answers questions",
+        ))
+        .unwrap();
+    router
+        .register_target(target_with(
+            "primary",
+            "vendor/embed",
+            "model embed",
+            "model embeddings",
+            Capabilities {
+                operations: vec![Operation::Embed],
+                embedding_dimensions: Some(4),
+                ..Capabilities::default()
+            },
+        ))
+        .unwrap();
+    let policy = TestPolicy::new(None);
+    let seen = Arc::clone(&policy.seen);
+    let router = router.with_policy(policy);
+
+    let response = router.embed("model", embed_request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/embed").unwrap());
+    assert_eq!(seen.lock().unwrap()[0].operation, Some(Operation::Embed));
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    router
+        .register_target(target(
+            "primary",
+            "vendor/chat",
+            "model chat",
+            "model answers questions",
+        ))
+        .unwrap();
+    router
+        .register_target(target_with(
+            "primary",
+            "vendor/embed",
+            "model embed",
+            "model embeddings",
+            Capabilities {
+                operations: vec![Operation::Embed],
+                embedding_dimensions: Some(4),
+                ..Capabilities::default()
+            },
+        ))
+        .unwrap();
+    let response = router.embed("model", embed_request()).await.unwrap();
+    assert_eq!(
+        response.model,
+        ModelRef::new("vendor/embed").unwrap(),
+        "the fuzzy default skips the higher-ranked chat target that cannot embed"
+    );
+}
+
 #[test]
 fn registration_refuses_bad_providers_targets_and_duplicates() {
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -914,6 +1015,12 @@ fn registration_refuses_bad_providers_targets_and_duplicates() {
         .register_provider("primary", provider(&calls))
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(error.field.as_deref(), Some("provider"));
+
+    let error = router
+        .register_target(target("   ", "vendor/x", "x", "blank provider"))
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("provider"));
 
     let error = router
@@ -1066,7 +1173,9 @@ async fn a_classifier_sees_the_request_being_routed() {
         ))
         .unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let router = router.with_classifier(RequestClassifier(Arc::clone(&seen)));
+    let router = router
+        .with_classifier(RequestClassifier(Arc::clone(&seen)))
+        .with_policy(TestPolicy::new(None));
 
     router.generate("chat", request()).await.unwrap();
     router.embed("chat", embed_request()).await.unwrap();
@@ -1258,4 +1367,59 @@ async fn a_lua_selection_of_an_unknown_provider_fails_closed() {
     assert_eq!(error.kind, ErrorKind::NotFound);
     assert_eq!(error.field.as_deref(), Some("provider"));
     assert!(calls_of(&calls).is_empty());
+}
+
+#[tokio::test]
+async fn attaching_a_policy_or_classifier_again_replaces_the_previous_one() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    router
+        .register_target(target("primary", "vendor/a", "a", "first model"))
+        .unwrap();
+    router
+        .register_target(target("primary", "vendor/b", "b", "second model"))
+        .unwrap();
+    let first = RouteDecision {
+        provider: "primary".to_owned(),
+        model: ModelRef::new("vendor/a").unwrap(),
+    };
+    let second = RouteDecision {
+        provider: "primary".to_owned(),
+        model: ModelRef::new("vendor/b").unwrap(),
+    };
+    let router = router
+        .with_policy(TestPolicy::new(Some(first)))
+        .with_policy(TestPolicy::new(Some(second)));
+    let response = router.generate("anything", request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/b").unwrap());
+
+    let order_first = Arc::new(Mutex::new(Vec::new()));
+    let order_second = Arc::new(Mutex::new(Vec::new()));
+    let first_classifier = TestClassifier::answering(
+        RoutingClassification::new(serde_json::json!({"which": "first"})),
+        Arc::clone(&order_first),
+    );
+    let second_classifier = TestClassifier::answering(
+        RoutingClassification::new(serde_json::json!({"which": "second"})),
+        Arc::clone(&order_second),
+    );
+    let policy = TestPolicy::new(None);
+    let seen = Arc::clone(&policy.seen);
+    let router = router
+        .with_classifier(first_classifier)
+        .with_classifier(second_classifier)
+        .with_policy(policy);
+    router.generate("a", request()).await.unwrap();
+    assert!(order_first.lock().unwrap().is_empty());
+    assert_eq!(order_second.lock().unwrap().as_slice(), ["classify"]);
+    assert_eq!(
+        seen.lock().unwrap()[0]
+            .classification
+            .as_ref()
+            .map(|value| value.value().clone()),
+        Some(serde_json::json!({"which": "second"}))
+    );
 }

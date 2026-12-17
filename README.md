@@ -15,9 +15,9 @@ There is no loop, no daemon, no storage and no session. The application owns the
 conversation and decides when to call a model or run a tool.
 
 One crate, with the core you always get and the implementations you opt into. An implementation
-lives inside the capability it serves — `inference/driver/`, `sandbox/host/`, `sandbox/proto/` and
-`sandbox/serve/`, `skill/index/`, `tool/mcp/` — so a driver binds a vendor and a sandbox host binds a
-platform, and neither leaks into the other.
+lives inside the capability it serves — `inference/driver/`, `inference/router/`, `sandbox/host/`,
+`sandbox/proto/` and `sandbox/serve/`, `skill/index/`, `tool/mcp/` — so a driver binds a vendor, a
+routing policy binds a script, and a sandbox host binds a platform, and none leaks into another.
 
 | Feature            | What it binds                                                             | What it adds                                                                                                                                                                                                                                                      |
 | ------------------ | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -65,9 +65,8 @@ Dependencies point one way:
 
 ```text
 error ← message ← inference ← tool
-             ↖        sandbox ←┘
-              ↖       skill  ←┘
-                 search ←┘
+             ↖     ↙  sandbox ←┘
+              ↖  search  skill ←┘
 ```
 
 Nothing except your own code depends on `tool`, so everything below it works

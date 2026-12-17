@@ -96,17 +96,22 @@ caller has to act on is named with the shape it changed.
   or model id, otherwise the best BM25 candidate; no match is `UnknownModel` at `model_hint`. An
   optional application-implemented `Classifier` runs before an optional `RoutingPolicy` and sees the
   hint, ranked candidates and the request (`RoutingRequest`: generate/embed/decide), so it can call a
-  small model on the request content; its `RoutingClassification` reaches the policy as plain JSON
-  data, and classifier and policy failures fail closed. The chosen provider and target are validated, `embed` requires `Operation::Embed` and
-  `decide` requires `Operation::Decide`, streaming selects once before opening the stream, provider
-  errors propagate unchanged, and nothing retries.
+  small model on the request content; it runs only when a policy is attached (otherwise its result
+  has no consumer), its `RoutingClassification` reaches the policy as plain JSON data, and classifier
+  and policy failures fail closed. Policies see the call's `operation` (when `embed`/`decide` fixes
+  one) beside the hint and candidates; the default BM25 fallback skips targets that do not serve
+  that operation. The chosen provider and target are validated, `embed` requires `Operation::Embed`
+  and `decide` requires `Operation::Decide`, streaming selects once before opening the stream,
+  provider errors propagate unchanged, and nothing retries.
 - `router-lua`, behind `mlua` with vendored Lua 5.4, adds `inference::router::LuaPolicy`: a routing
-  policy written in Lua where `route(ctx)` receives the hint, ranked candidates (with score and
-  capabilities) and classification, and returns `nil` or `{ provider = "...", model = "..." }`.
-  The VM loads only the pure standard libraries and removes base file, loader, print and collector
-  globals, so no `os`, `io`, `package`, `debug`, file or network surface exists; scripts may filter,
-  weight and randomise with their own Lua logic, and syntax errors, runtime errors, invalid returns
-  and unregistered selections are refused.
+  policy written in Lua where `route(ctx)` receives the hint, operation (when fixed), ranked
+  candidates (with score and capabilities) and classification, and returns `nil` or
+  `{ provider = "...", model = "..." }`. The VM loads only the pure standard libraries and removes
+  base file, loader, print and collector globals, so no `os`, `io`, `package`, `debug`, file or
+  network surface exists, and a fixed memory ceiling plus instruction budget make looping or
+  allocation-heavy scripts fail closed. Scripts may filter, weight and randomise with their own Lua
+  logic, and syntax errors, runtime errors, invalid returns and unregistered selections are
+  refused.
 
 - `inference::driver::minimax`, behind `minimax`, serves the media half of the vendor and
   deliberately not the conversation half: H3 text-to-image and image edits over

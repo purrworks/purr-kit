@@ -9,14 +9,24 @@
 //! Script errors, invalid returns and selections naming an unregistered provider or target are
 //! errors, so a broken script fails the call closed rather than letting a weaker default answer it.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
 use mlua::chunk::ChunkMode;
-use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value};
+use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState};
 use serde::Serialize;
 
 use super::policy::{RouteContext, RoutingPolicy};
 use super::route::{RouteCandidate, RouteDecision};
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{Capabilities, ModelRef};
+
+/// Memory ceiling for the Lua VM, in bytes.
+const MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// VM instruction budget for one route call (and the top-level load), counted in hook steps.
+const HOOK_BUDGET_STEPS: u64 = 10_000;
+/// How many VM instructions execute between hook checks.
+const HOOK_INTERVAL: u32 = 100;
 
 /// Globals removed from the VM even though the loaded library set does not install them, and the base
 /// functions that reach files, load code, print or run the collector.
@@ -40,10 +50,16 @@ const DENIED_GLOBALS: [&str; 12] = [
 /// The script is compiled and its top-level chunk runs once in [`LuaPolicy::new`], so a syntax error
 /// or a missing `route` function is refused where the policy is built. Each call builds the context
 /// table, invokes `route`, and validates the returned table strictly; no hot reload or watcher
-/// exists, so changing the policy means building another one. The `send` feature makes the VM and its
-/// function handles `Send + Sync`, with mlua serialising access inside the state, so no outer mutex is
-/// needed for a `Router` to stay shareable.
+/// exists, so changing the policy means building another one. The VM has a fixed memory ceiling and
+/// an instruction budget per script run, so a looping or allocation-heavy script fails closed instead
+/// of blocking the caller. The `send` feature makes the VM and its function handles `Send + Sync`;
+/// the policy keeps them behind a mutex so the per-call budget cannot race.
 pub struct LuaPolicy {
+    inner: Mutex<LuaState>,
+    budget: Arc<AtomicU64>,
+}
+
+struct LuaState {
     // `route` drops before `lua` so its weak handle never outlives the state it refers to.
     route: Function,
     lua: Lua,
@@ -64,6 +80,30 @@ impl LuaPolicy {
         )
         .map_err(|error| {
             Error::invalid(format!("could not create the Lua routing state: {error}")).at("script")
+        })?;
+        lua.set_memory_limit(MEMORY_LIMIT_BYTES).map_err(|error| {
+            Error::invalid(format!("could not set the Lua memory limit: {error}")).at("script")
+        })?;
+        let budget = Arc::new(AtomicU64::new(HOOK_BUDGET_STEPS));
+        let hook_budget = Arc::clone(&budget);
+        lua.set_hook(
+            HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
+            move |_lua, _debug| {
+                let remaining = hook_budget.load(Ordering::Relaxed);
+                if remaining == 0 {
+                    return Err(mlua::Error::RuntimeError(
+                        "the Lua routing script exceeded its instruction limit".to_owned(),
+                    ));
+                }
+                hook_budget.fetch_sub(1, Ordering::Relaxed);
+                Ok(VmState::Continue)
+            },
+        )
+        .map_err(|error| {
+            Error::invalid(format!(
+                "could not install the Lua instruction limit: {error}"
+            ))
+            .at("script")
         })?;
 
         let globals = lua.globals();
@@ -94,7 +134,10 @@ impl LuaPolicy {
             .at("script"));
         };
 
-        Ok(Self { route, lua })
+        Ok(Self {
+            inner: Mutex::new(LuaState { route, lua }),
+            budget,
+        })
     }
 }
 
@@ -106,8 +149,13 @@ impl std::fmt::Debug for LuaPolicy {
 
 impl RoutingPolicy for LuaPolicy {
     fn choose(&self, context: &RouteContext<'_>) -> Result<Option<RouteDecision>> {
-        let argument = context_table(&self.lua, context)?;
-        let returned: MultiValue = self.route.call(argument).map_err(policy_failure)?;
+        let state = self
+            .inner
+            .lock()
+            .map_err(|_| Error::internal("the Lua routing state lock is poisoned").at("script"))?;
+        self.budget.store(HOOK_BUDGET_STEPS, Ordering::Relaxed);
+        let argument = context_table(&state.lua, context)?;
+        let returned: MultiValue = state.route.call(argument).map_err(policy_failure)?;
         if returned.len() > 1 {
             return Err(Error::new(
                 ErrorKind::Unusable,
@@ -156,6 +204,14 @@ fn context_table(lua: &Lua, context: &RouteContext<'_>) -> Result<Table> {
     table
         .set("candidates", candidates)
         .map_err(policy_failure)?;
+
+    if let Some(operation) = context.operation {
+        let value = serde_json::to_value(operation).map_err(|error| {
+            Error::internal(format!("could not encode the call operation: {error}")).at("operation")
+        })?;
+        let value = json_to_lua(lua, &value)?;
+        table.set("operation", value).map_err(policy_failure)?;
+    }
 
     if let Some(classification) = context.classification {
         let value = json_to_lua(lua, classification.value())?;
@@ -452,6 +508,7 @@ mod tests {
         policy.choose(&RouteContext {
             model_hint: "hard problem",
             candidates: &candidates,
+            operation: None,
             classification: None,
         })
     }
@@ -500,6 +557,7 @@ mod tests {
                 assert(ctx.candidates[2].score == 0)
                 assert(ctx.candidates[2].capabilities.hosted_web_search == true)
                 assert(ctx.classification == nil)
+                assert(ctx.operation == nil)
                 return nil
             end"#,
         )
@@ -509,6 +567,7 @@ mod tests {
             .choose(&RouteContext {
                 model_hint: "hard problem",
                 candidates: &candidates,
+                operation: None,
                 classification: None,
             })
             .unwrap();
@@ -539,6 +598,7 @@ mod tests {
             .choose(&RouteContext {
                 model_hint: "write rust",
                 candidates: &candidates,
+                operation: None,
                 classification: Some(&classification),
             })
             .unwrap()
@@ -549,10 +609,13 @@ mod tests {
 
     #[test]
     fn a_script_can_weight_filter_and_randomise_with_its_own_logic() {
-        // Filtering by capability and choosing with `math.random` is the script's own policy: the
-        // crate ships no weight table or sampler for it.
+        // Filtering by capability and operation and choosing with `math.random` is the script's own
+        // policy: the crate ships no weight table or sampler for it. Two eligible candidates make
+        // the random choice non-trivial.
         let policy = LuaPolicy::new(
-            r#"function route(ctx)
+            r#"math.randomseed(42)
+            function route(ctx)
+                assert(ctx.operation == "embed")
                 local eligible = {}
                 for _, candidate in ipairs(ctx.candidates) do
                     local embeds = false
@@ -563,26 +626,120 @@ mod tests {
                         table.insert(eligible, candidate)
                     end
                 end
-                if #eligible == 0 then return nil end
-                math.randomseed(7)
+                assert(#eligible == 2)
                 local picked = eligible[math.random(#eligible)]
-                local label = string.upper(picked.name)
-                assert(label == "SMALL")
                 return { provider = picked.provider, model = picked.model }
+            end"#,
+        )
+        .unwrap();
+        let mut candidates = candidates();
+        candidates.push(RouteCandidate {
+            provider: "secondary".to_owned(),
+            model: ModelRef::new("vendor/medium").unwrap(),
+            name: "medium".to_owned(),
+            description: "a balanced model".to_owned(),
+            score: 1.5,
+            capabilities: Capabilities {
+                operations: vec![Operation::Chat, Operation::Embed],
+                ..Capabilities::default()
+            },
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            let decision = policy
+                .choose(&RouteContext {
+                    model_hint: "anything",
+                    operation: Some(Operation::Embed),
+                    candidates: &candidates,
+                    classification: None,
+                })
+                .unwrap()
+                .unwrap();
+            seen.insert(decision.provider);
+        }
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            vec!["cheap".to_owned(), "secondary".to_owned()],
+            "the seeded random path must choose among both eligible candidates"
+        );
+    }
+
+    #[test]
+    fn the_operation_is_visible_to_the_script() {
+        let policy = LuaPolicy::new(
+            r#"function route(ctx)
+                assert(ctx.operation == "transcribe")
+                return { provider = "cheap", model = "vendor/small" }
             end"#,
         )
         .unwrap();
         let candidates = candidates();
         let decision = policy
             .choose(&RouteContext {
-                model_hint: "anything",
+                model_hint: "audio",
+                operation: Some(Operation::Transcribe),
                 candidates: &candidates,
                 classification: None,
             })
             .unwrap()
             .unwrap();
-        assert_eq!(decision.provider, "cheap");
         assert_eq!(decision.model.as_str(), "vendor/small");
+    }
+
+    #[test]
+    fn classification_converts_null_bool_negative_and_large_numbers() {
+        let policy = LuaPolicy::new(
+            r#"function route(ctx)
+                assert(ctx.classification.null == nil)
+                assert(ctx.classification.boolean == true)
+                assert(ctx.classification.negative == -7)
+                assert(ctx.classification.integer == 3)
+                assert(ctx.classification.large > 1e18)
+                assert(ctx.classification.float == 1.5)
+                assert(ctx.classification.array[1] == "a")
+                assert(ctx.classification.array[2] == nil)
+                assert(ctx.classification.array[3] == "c")
+                return nil
+            end"#,
+        )
+        .unwrap();
+        let classification = RoutingClassification::new(serde_json::json!({
+            "null": null,
+            "boolean": true,
+            "negative": -7,
+            "integer": 3,
+            "large": 18446744073709551615_u64,
+            "float": 1.5,
+            "array": ["a", null, "c"],
+        }));
+        let candidates = candidates();
+        assert!(
+            policy
+                .choose(&RouteContext {
+                    model_hint: "x",
+                    operation: None,
+                    candidates: &candidates,
+                    classification: Some(&classification),
+                })
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_runaway_script_fails_closed_at_the_instruction_limit() {
+        let error = choose("function route(ctx) while true do end end").unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal);
+        assert!(error.message.contains("instruction limit"), "{error:?}");
+    }
+
+    #[test]
+    fn an_allocation_beyond_the_memory_limit_fails_closed() {
+        let error = choose(
+            "function route(ctx) local x = string.rep('x', 64 * 1024 * 1024) return nil end",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal);
     }
 
     #[test]
@@ -616,6 +773,7 @@ mod tests {
             .choose(&RouteContext {
                 model_hint: "x",
                 candidates: &candidates,
+                operation: None,
                 classification: None,
             })
             .unwrap()

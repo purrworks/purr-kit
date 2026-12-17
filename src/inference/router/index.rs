@@ -2,7 +2,7 @@
 
 use super::route::{RouteCandidate, RouteDecision, RouteTarget, normalise};
 use crate::error::{Error, ErrorKind, Result};
-use crate::inference::ModelRef;
+use crate::inference::{ModelRef, Operation};
 use crate::search::{Bm25, Document};
 
 /// Registered targets plus the ranker rebuilt when the table changes.
@@ -99,6 +99,7 @@ impl ModelTable {
         &self,
         model_hint: &str,
         candidates: &[RouteCandidate],
+        operation: Option<Operation>,
     ) -> Option<RouteDecision> {
         if let Some(target) = self
             .targets
@@ -112,7 +113,10 @@ impl ModelTable {
         }
         candidates
             .iter()
-            .find(|candidate| candidate.score > 0.0)
+            .find(|candidate| {
+                candidate.score > 0.0
+                    && operation.is_none_or(|operation| candidate.capabilities.supports(operation))
+            })
             .map(|candidate| RouteDecision {
                 provider: candidate.provider.clone(),
                 model: candidate.model.clone(),

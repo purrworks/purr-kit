@@ -84,18 +84,18 @@ protocol, and what it produces is a source rather than a tool.
 Two rules keep the feature set from drifting:
 
 - **Only a directory that binds something outside the crate may name a crate that arrives
-  behind a feature.** The directories above do — a vendor, a platform, the two halves of the
+  behind a feature.** The directories above do — a vendor, a routing policy's Lua VM
+  (`inference/router/`, whose `lua.rs` is the one module behind `router-lua`, compiled only when that
+  feature is named because the router core needs no VM), a platform, the two halves of the
   sandbox wire (`sandbox/proto/`, which encodes a page's bytes, and `sandbox/serve/`, which
   answers HTTP/1.1), a place instructions are stored, a protocol. A core module that reaches
   for `reqwest` is a defect, not a temporary shortcut. The directory names say _why_ the code
   there is allowed to: it binds something outside the crate. `serde`, `serde_json` and
   `async-trait` are not exceptions to this — they are the three crates the core always has,
-  and the rule is about the rest. The files outside those directories that name a
-  feature-gated crate are `src/tracing.rs` and `src/inference/router/lua.rs`: `tracing.rs` wraps the
-  `tracing` crate so every `event!` and `span!` expands to nothing when the feature is off, which is
-  why the macro layer sits beside `lib.rs` rather than inside a capability; `lua.rs` is the Lua
-  policy behind `router-lua`, compiled only when that feature is named, because the router core needs
-  no VM.
+  and the rule is about the rest. The one file outside those directories that names a
+  feature-gated crate is `src/tracing.rs`: it wraps the `tracing` crate so every `event!` and
+  `span!` expands to nothing when the feature is off, which is why the macro layer sits beside
+  `lib.rs` rather than inside a capability.
 - **The tests run ten times**: with no features, with all of them, and then once for each of
   `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-remote`, `sandbox-serve`, `mcp`,
   `tracing` and `router-lua`. A gate that runs only the full set cannot tell whether the core still
@@ -255,7 +255,7 @@ URL an answer returned is never downloaded.
 `remote` binds a connection instead of a platform: it reports what the endpoint reports and every
 session it starts is a handle that names work on the far side.
 
-All eleven are features, and each sandbox host is one for the same reason the drivers are: it binds
+All twelve are features, and each sandbox host is one for the same reason the drivers are: it binds
 something outside the crate. What it binds is a runtime, so `sandbox-local`, `sandbox-bwrap`,
 `sandbox-seatbelt`, `sandbox-remote` and `sandbox-serve` are what buy the tasks — `sandbox-serve`
 ships the endpoint rather than a host, and is behind a feature for the same reason: a build that

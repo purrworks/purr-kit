@@ -92,9 +92,11 @@ impl Router {
         self
     }
 
-    /// Attach a classifier that runs before the policy or default selection.
+    /// Attach a classifier that runs before the policy.
     ///
-    /// Without one, [`RouteContext::classification`] is `None`.
+    /// The classifier runs only when a policy is attached, because its classification is consumed
+    /// only by [`RouteContext::classification`]; without a policy it would be computed and
+    /// discarded. Without a classifier, [`RouteContext::classification`] is `None`.
     #[must_use]
     pub fn with_classifier(mut self, classifier: impl Classifier + 'static) -> Self {
         self.classifier = Some(Arc::new(classifier));
@@ -239,8 +241,8 @@ impl Router {
     ) -> Result<(Arc<Provider>, ModelRef)> {
         let candidates = self.routes.candidates(model_hint);
 
-        let classification = match &self.classifier {
-            Some(classifier) => {
+        let classification = match (&self.classifier, &self.policy) {
+            (Some(classifier), Some(_)) => {
                 let context = ClassificationContext {
                     model_hint,
                     candidates: &candidates,
@@ -248,13 +250,14 @@ impl Router {
                 };
                 Some(classifier.classify(&context).await?)
             }
-            None => None,
+            _ => None,
         };
 
         let chosen = match &self.policy {
             Some(policy) => {
                 let context = RouteContext {
                     model_hint,
+                    operation,
                     candidates: &candidates,
                     classification: classification.as_ref(),
                 };
@@ -267,7 +270,7 @@ impl Router {
             Some(decision) => decision,
             None => self
                 .routes
-                .default_decision(model_hint, &candidates)
+                .default_decision(model_hint, &candidates, operation)
                 .ok_or_else(|| no_match(model_hint))?,
         };
         self.validate_decision(decision, operation)

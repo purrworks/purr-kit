@@ -82,14 +82,15 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
 两条规则防止 feature 集合漂移：
 
 - **只有绑定了 crate 之外某个东西的目录，才可以指名"藏在 feature 后面的 crate"。** 上面这些
-  都是——一个供应商、一个平台、沙箱线的两半（`sandbox/proto/` 编码一页的字节，`sandbox/serve/`
-  回答 HTTP/1.1）、一个存放指令的地方、一套协议。核心模块伸手去够 `reqwest` 是缺陷，不是临时捷径。
+  都是——一个供应商、路由策略的 Lua VM（`inference/router/`，其中 `lua.rs` 是 `router-lua` 后面
+  唯一一个文件，只在这个 feature 被指名时才编译，因为路由核心本身不需要 VM）、一个平台、沙箱线的
+  两半（`sandbox/proto/` 编码一页的字节，`sandbox/serve/` 回答 HTTP/1.1）、一个存放指令的地方、
+  一套协议。核心模块伸手去够 `reqwest` 是缺陷，不是临时捷径。
   目录名说明了那里的代码**为什么**被允许这么做：它在绑定 crate 之外的东西。`serde`、`serde_json`、
   `async-trait` 不是这条规则的例外——它们是核心永远带着的三个 crate，规则管的是其余那些。这些目录
-  之外指名 feature 门后 crate 的文件是 `src/tracing.rs` 与 `src/inference/router/lua.rs`：
+  之外指名 feature 门后 crate 的唯一文件是 `src/tracing.rs`：
   `tracing.rs` 包住 `tracing` crate，让每条 `event!` 与 `span!` 在 feature 关闭时展开为空，所以这层宏放在
-  `lib.rs` 旁边，而不是某个能力内部；`lua.rs` 是 `router-lua` 后面的 Lua 策略，只在这个 feature
-  被指名时才编译，因为路由核心本身不需要 VM。
+  `lib.rs` 旁边，而不是某个能力内部。
 - **测试跑十遍**：不开任何 feature 一遍，全开一遍，然后 `sandbox-local`、`sandbox-bwrap`、
   `sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp`、`tracing` 和 `router-lua` 各单独一遍。
   只跑全集的检查无法回答核心是否还能独立成立；第一遍才是回答上面那句声明的那一遍，后八遍回答的是

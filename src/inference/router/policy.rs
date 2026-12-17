@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::classifier::RoutingClassification;
 use super::route::{RouteCandidate, RouteDecision};
 use crate::error::Result;
+use crate::inference::Operation;
 
 /// What a policy sees when it chooses a route.
 ///
@@ -14,6 +15,9 @@ use crate::error::Result;
 pub struct RouteContext<'a> {
     /// The caller's model hint, as written.
     pub model_hint: &'a str,
+    /// The operation this call serves, when the router method fixes one (`Embed` or `Decide`).
+    /// Generation has no operation argument.
+    pub operation: Option<Operation>,
     /// Every registered target, ranked by BM25 score and then registration order.
     pub candidates: &'a [RouteCandidate],
     /// The classifier's output, when a classifier ran.
