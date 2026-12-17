@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::inference::ProviderOptions;
+use crate::message::PartKind;
 
 fn driver(auth: Auth) -> Result<Driver> {
     Driver::new(Config::new(auth, Extra::default()))
@@ -87,7 +88,7 @@ fn the_provider_reports_every_route_this_driver_declares() {
 #[test]
 fn an_image_output_without_image_options_is_refused_rather_than_guessed() {
     let request = ModelRequest {
-        output: Some(crate::inference::Output::Image),
+        output: Some(PartKind::Image),
         ..ModelRequest::default()
     };
     let error = route(&request).unwrap_err();
@@ -127,7 +128,7 @@ fn a_video_output_is_refused_with_the_reason_why() {
     // The endpoint exists in the vendor's spec and was retired; a driver that sent this call would
     // spend a request to learn that.
     let request = ModelRequest {
-        output: Some(crate::inference::Output::Video),
+        output: Some(PartKind::Video),
         ..ModelRequest::default()
     };
     let error = route(&request).unwrap_err();
@@ -137,12 +138,31 @@ fn a_video_output_is_refused_with_the_reason_why() {
 }
 
 #[test]
+fn a_non_shape_part_kind_is_refused_as_an_output() {
+    for kind in [
+        PartKind::File,
+        PartKind::Data,
+        PartKind::ToolCall,
+        PartKind::ToolResult,
+        PartKind::Reasoning,
+    ] {
+        let request = ModelRequest {
+            output: Some(kind),
+            ..ModelRequest::default()
+        };
+        let error = route(&request).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{kind:?}");
+        assert_eq!(error.field.as_deref(), Some("output"), "{kind:?}");
+    }
+}
+
+#[test]
 fn an_audio_output_without_audio_options_is_refused_rather_than_guessed() {
     // There are two audio routes and they produce opposite shapes, so "give me audio" on its own
     // names neither. Picking a voice or a model for the caller is the driver's decision to not
     // take.
     let request = ModelRequest {
-        output: Some(crate::inference::Output::Audio),
+        output: Some(PartKind::Audio),
         ..ModelRequest::default()
     };
     let error = route(&request).unwrap_err();
@@ -168,7 +188,7 @@ fn audio_options_with_the_other_shape_are_refused_rather_than_answered_the_wrong
     // Asking for audio and naming the route that turns audio into text is a contradiction, and
     // so is the reverse: one of the two halves is a mistake, and the driver cannot tell which.
     let mut speech = ModelRequest {
-        output: Some(crate::inference::Output::Text),
+        output: Some(PartKind::Text),
         ..ModelRequest::default()
     };
     speech.options.insert(AudioSpeechOptions::new(Voice::Alloy));
@@ -177,7 +197,7 @@ fn audio_options_with_the_other_shape_are_refused_rather_than_answered_the_wrong
     assert_eq!(error.field.as_deref(), Some("output"));
 
     let mut transcription = ModelRequest {
-        output: Some(crate::inference::Output::Audio),
+        output: Some(PartKind::Audio),
         ..ModelRequest::default()
     };
     transcription

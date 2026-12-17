@@ -20,7 +20,7 @@ use super::*;
 use crate::inference::{
     EmbedRequest, Embedder, FinishReason, ModelRef, Options, ProviderOptions, StreamEvent,
 };
-use crate::message::{Content, MediaSource, Message, Part};
+use crate::message::{Content, MediaSource, Message, Part, PartKind};
 
 fn driver(base_url: &str) -> DashScope {
     let config = Config {
@@ -963,7 +963,7 @@ async fn an_image_call_uses_the_conversation_resource_and_returns_image_parts() 
     let driver = driver(&base);
     let mut request = ModelRequest {
         messages: std::sync::Arc::from([Message::user("a cat")]),
-        output: Some(crate::inference::Output::Image),
+        output: Some(PartKind::Image),
         ..ModelRequest::default()
     };
     request.options.insert(ImagesOptions {
@@ -1009,7 +1009,7 @@ async fn an_image_stream_is_refused_before_the_socket_is_opened() {
     let driver = driver("http://127.0.0.1:1/api/v1");
     let mut request = ModelRequest {
         messages: std::sync::Arc::from([Message::user("a cat")]),
-        output: Some(crate::inference::Output::Image),
+        output: Some(PartKind::Image),
         ..ModelRequest::default()
     };
     request.options.insert(ImagesOptions::default());
@@ -1034,7 +1034,7 @@ async fn qwen_tts_uses_the_conversation_resource_and_returns_audio() {
     let driver = driver(&base);
     let mut request = ModelRequest {
         messages: std::sync::Arc::from([Message::user("speak")]),
-        output: Some(crate::inference::Output::Audio),
+        output: Some(PartKind::Audio),
         ..ModelRequest::default()
     };
     request.options.insert(SpeechOptions::qwen_tts("Cherry"));
@@ -1081,7 +1081,7 @@ async fn qwen_audio_tts_uses_the_speech_synthesizer_resource() {
     let driver = driver(&base);
     let mut request = ModelRequest {
         messages: std::sync::Arc::from([Message::user("speak")]),
-        output: Some(crate::inference::Output::Audio),
+        output: Some(PartKind::Audio),
         ..ModelRequest::default()
     };
     request.options.insert(SpeechOptions::audio_tts("Ethan"));
@@ -1113,7 +1113,7 @@ async fn a_tts_stream_emits_audio_chunks_and_ends() {
     let driver = driver(&base);
     let mut request = ModelRequest {
         messages: std::sync::Arc::from([Message::user("speak")]),
-        output: Some(crate::inference::Output::Audio),
+        output: Some(PartKind::Audio),
         ..ModelRequest::default()
     };
     request.options.insert(SpeechOptions::qwen_tts("Cherry"));

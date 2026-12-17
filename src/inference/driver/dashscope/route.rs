@@ -12,7 +12,8 @@ use super::audio::SpeechOptions;
 use super::images::ImagesOptions;
 use super::transcription::TranscriptionOptions;
 use crate::error::{Error, Result};
-use crate::inference::{ModelRequest, Output, ProviderOptions};
+use crate::inference::{ModelRequest, ProviderOptions};
+use crate::message::PartKind;
 
 /// The generation operations this driver's generator serves.
 pub(super) const ACCEPTS: &[&str] = &[
@@ -89,19 +90,25 @@ pub(super) fn single_choice(request: &ModelRequest) -> Result<()> {
 }
 
 /// Check what a call asked to produce against what its operation produces.
-fn produces(output: Option<Output>, route: Route) -> Result<()> {
+fn produces(output: Option<PartKind>, route: Route) -> Result<()> {
     let shape = match route {
-        Route::Conversation | Route::Transcription => Output::Text,
-        Route::Images => Output::Image,
-        Route::Speech => Output::Audio,
+        Route::Conversation | Route::Transcription => PartKind::Text,
+        Route::Images => PartKind::Image,
+        Route::Speech => PartKind::Audio,
     };
     match output {
         None => Ok(()),
-        Some(Output::ToolCall | Output::Embed | Output::Decide) => Err(Error::invalid(format!(
-            "{output:?} is not something a generation call produces"
+        Some(
+            kind @ (PartKind::File
+            | PartKind::Data
+            | PartKind::ToolCall
+            | PartKind::ToolResult
+            | PartKind::Reasoning),
+        ) => Err(Error::invalid(format!(
+            "{kind:?} is not something a generation call produces"
         ))
         .at("output")),
-        Some(Output::Video) => {
+        Some(PartKind::Video) => {
             Err(Error::unsupported("this driver does not answer with video").at("output"))
         }
         Some(named) if named != shape => Err(Error::invalid(format!(
@@ -120,7 +127,7 @@ mod tests {
     )]
 
     use super::*;
-    use crate::inference::{Options, Output};
+    use crate::inference::Options;
 
     fn request() -> ModelRequest {
         ModelRequest::default()
@@ -180,7 +187,7 @@ mod tests {
     #[test]
     fn an_image_without_image_options_is_refused_rather_than_guessed() {
         let request = ModelRequest {
-            output: Some(Output::Image),
+            output: Some(PartKind::Image),
             ..request()
         };
         let error = route(&request).unwrap_err();
@@ -191,7 +198,7 @@ mod tests {
     #[test]
     fn an_audio_output_without_speech_options_is_refused() {
         let request = ModelRequest {
-            output: Some(Output::Audio),
+            output: Some(PartKind::Audio),
             ..request()
         };
         let error = route(&request).unwrap_err();
@@ -201,7 +208,7 @@ mod tests {
     #[test]
     fn a_video_output_is_unsupported_with_the_reason_why() {
         let request = ModelRequest {
-            output: Some(Output::Video),
+            output: Some(PartKind::Video),
             ..request()
         };
         let error = route(&request).unwrap_err();
@@ -210,8 +217,14 @@ mod tests {
     }
 
     #[test]
-    fn an_operation_is_not_a_shape_a_generation_call_can_ask_for() {
-        for output in [Output::ToolCall, Output::Embed, Output::Decide] {
+    fn a_non_shape_part_kind_is_not_an_output_a_generation_call_can_ask_for() {
+        for output in [
+            PartKind::File,
+            PartKind::Data,
+            PartKind::ToolCall,
+            PartKind::ToolResult,
+            PartKind::Reasoning,
+        ] {
             let request = ModelRequest {
                 output: Some(output),
                 ..request()
@@ -225,7 +238,7 @@ mod tests {
     #[test]
     fn an_option_and_an_output_that_disagree_are_refused() {
         let mut image_request = ModelRequest {
-            output: Some(Output::Text),
+            output: Some(PartKind::Text),
             ..request()
         };
         image_request.options.insert(ImagesOptions::default());
@@ -234,7 +247,7 @@ mod tests {
         assert_eq!(error.field.as_deref(), Some("output"));
 
         let mut audio_request = ModelRequest {
-            output: Some(Output::Audio),
+            output: Some(PartKind::Audio),
             ..request()
         };
         audio_request

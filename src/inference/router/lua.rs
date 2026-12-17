@@ -535,8 +535,8 @@ mod tests {
     )]
 
     use super::*;
+    use crate::inference::Operation;
     use crate::inference::router::RoutingClassification;
-    use crate::inference::{Operation, Output};
     use crate::message::PartKind;
 
     fn candidates() -> Vec<RouteCandidate> {
@@ -549,7 +549,7 @@ mod tests {
                 score: 2.5,
                 capabilities: Capabilities {
                     inputs: vec![PartKind::Text],
-                    outputs: vec![Output::Text],
+                    outputs: vec![PartKind::Text],
                     operations: vec![Operation::Chat, Operation::Embed],
                     embedding_dimensions: Some(768),
                     hosted_web_search: false,

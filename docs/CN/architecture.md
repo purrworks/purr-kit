@@ -102,9 +102,9 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
 
 ```text
 error        一种错误形状，带一个指向请求具体位置的坐标
-message      Message · Content · Part · ToolCall · ToolResult · ToolArguments
-             ToolName · ToolDefinition
-inference    ModelRef · Capabilities · Limits · Output · Operation
+message      Message · Content · Part · PartKind · ToolCall · ToolResult
+             ToolArguments · ToolName · ToolDefinition
+inference    ModelRef · Capabilities · Limits · Operation
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
              Question · Candidate · Verdict · DecisionRequest · DecisionResponse
@@ -165,9 +165,10 @@ tool/mcp/    transport  服务器在哪，以及这个来源与它保持的那�
              error      协议层的失败，翻成本 crate 的词汇
 ```
 
-`Capabilities` 把模态与任务分开：`inputs` 与 `outputs` 是调用携带的模态，`operations`（`Operation`）
-才是模型服务的调用种类。一个音频输入的对话模型与一个转写模型可以声明相同的 `inputs` 与 `outputs`，
-只在 `Operation` 上不同；两者之间不做任何推断。
+`Capabilities` 把内容形状与任务分开：`inputs` 与 `outputs` 是 `PartKind` 列表，描述调用携带与产出的
+内容，`operations`（`Operation`）才是模型服务的调用种类。一个音频输入的对话模型与一个转写模型可以声明
+相同的 `inputs` 与 `outputs`，只在 `Operation` 上不同；两者之间不做任何推断。空的 `outputs` 不声明任何
+输出形状，`embedding_dimensions` 也不声明输出种类或 operation。
 
 `inference::router` 是每次调用各自选一次目标并派发的选择器，不是循环，也不是存储：它用
 `search::Bm25` 给已注册目标排序，按需先分类、再向 `RoutingPolicy` 要一个选择，校验选中的供应商与
@@ -248,22 +249,27 @@ error ← message ← inference ← tool
 `POST /v1/images/generations` 与 `POST /v1/images/edits`，T2A 语音走 `POST /v1/t2a_v2`，两者都支持
 整段或流式。`MiniMax::provider` 只提供 `Generator`，因为这家 host 在范围内没有媒体向量或带类型判定
 操作。它的对话由 `anthropic` 兼容驱动负责；视频是任务 API，这个 crate 没有建模，所以
-`Output::Video` 返回 `Unsupported`，而不是在 `generate` 里偷偷轮询。Voice Clone、Files、音色管理、
+`PartKind::Video` 返回 `Unsupported`，而不是在 `generate` 里偷偷轮询。Voice Clone、Files、音色管理、
 音乐、重排、异步任务与 WebSocket 会话都不在范围内，答案返回的 URL 也从不由这里下载。
 
 **`utils` 模块。** 不存在这个模块。没有判断什么该放进去的标准，也就什么都挡不住。小工具
 跟着它服务的类型走。
 
-## 一套词汇，以及替代一个类型的那道检查
+## 内容形状与任务种类，以及门口的检查
 
-`Output` 同时命名"请求要什么"和"模型声明自己能做什么"。四个形状——文本、图像、音频、视频——
-是前者。三个操作——工具调用、向量、判定——是后者：工具调用骑在一个形状上而不替代它，另外两个
-有自己的请求类型。
+`PartKind` 命名内容形状：消息里的 part、模型声明的 `Capabilities::inputs` 与 `Capabilities::outputs`，
+以及生成调用的 `ModelRequest::output`。四个生成形状——文本、图像、音频、视频——是请求可以要求的
+输出。其余种类——文件、数据、工具调用、工具结果、推理——是消息可以携带的 part，不是生成调用会产出
+的东西。
 
-用一个枚举而不是两个，是因为两个之间需要一张手写的对照表，而没人检查的表就是会漂移的表。代价是
-`ModelRequest::output` 现在可以写一个操作，而生成调用兑现不了，所以 `Provider` 在派发前拒绝它。
-检查放在 `Provider` 而不是每个驱动里，理由和它放在 `sandbox` 而不是每个后端里一样：一个忘了问的
-驱动，和一个问了并通过的驱动，从外面看不出区别。
+`Operation` 命名模型服务的任务：一次对话回合、转写、语音合成、图片生成、向量或带类型的判定。它只在
+`Capabilities::operations` 里声明；operation 从不从 `inputs`、`outputs` 或 `embedding_dimensions`
+推断，一个音频输入的对话模型与一个转写模型可以声明相同的内容形状，只在 `Operation` 上不同。
+
+因为 `ModelRequest::output` 是 `PartKind`，它可以写出不是生成形状的种类，所以 `Provider` 在派发前
+拒绝文本、图像、音频、视频以外的每一种输出（`None` 仍然表示文本）。检查放在 `Provider` 而不是每
+个驱动里，理由和它放在 `sandbox` 而不是每个后端里一样：一个忘了问的驱动，和一个问了并通过的驱动，
+从外面看不出区别。
 
 一次调用指定的模型是调用的参数，而不是请求结构里的字段：`Provider::generate`、`generate_stream`、
 `embed` 与 `decide`，以及它们背后的 trait，都在请求旁边接收一个 `&ModelRef`。同一份对话因此可以不改请求

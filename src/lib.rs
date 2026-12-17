@@ -50,9 +50,9 @@ pub use error::{Error, ErrorKind, Result};
 pub use inference::{
     Billing, CacheTtl, Candidate, Capabilities, ClassificationContext, Classifier, Details, Field,
     FinishReason, InputTokenUsage, Lifecycle, Limits, ModelDescriptor, ModelId, ModelRef, Money,
-    Operation, Options, Outcome, Output, OutputTokenUsage, ProviderOptions, ReasoningAccounting,
-    Receipt, RouteCandidate, RouteContext, RouteDecision, RouteTarget, Router,
-    RoutingClassification, RoutingPolicy, RoutingRequest, Usage, Warning, WorkKind,
+    Operation, Options, Outcome, OutputTokenUsage, ProviderOptions, ReasoningAccounting, Receipt,
+    RouteCandidate, RouteContext, RouteDecision, RouteTarget, Router, RoutingClassification,
+    RoutingPolicy, RoutingRequest, Usage, Warning, WorkKind,
 };
 #[cfg(feature = "router-lua")]
 pub use inference::{LuaLimits, LuaPolicy};

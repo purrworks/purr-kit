@@ -14,8 +14,8 @@ use super::options::{
 };
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::anthropic::config::Config;
-use crate::inference::{CacheTtl, Field, ModelRef, ModelRequest, Output, ProviderOptions, Warning};
-use crate::message::{MediaSource, Message, Part, Role, ToolCall, ToolDefinition};
+use crate::inference::{CacheTtl, Field, ModelRef, ModelRequest, ProviderOptions, Warning};
+use crate::message::{MediaSource, Message, Part, PartKind, Role, ToolCall, ToolDefinition};
 
 /// What `max_tokens` becomes when the caller set no ceiling.
 ///
@@ -68,7 +68,7 @@ pub(crate) fn build(
     // This route answers with prose and tool calls, so a shape it does not produce is refused before
     // the call is spent: the alternative is a caller paying for an image and receiving a paragraph.
     if let Some(output) = request.output
-        && output != Output::Text
+        && output != PartKind::Text
     {
         return Err(Error::unsupported(format!(
             "this driver answers with prose and tool calls, not with {output:?}"

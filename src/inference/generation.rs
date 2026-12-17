@@ -2,10 +2,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{FinishReason, ModelRef, Options, Output, Warning};
+use super::{FinishReason, ModelRef, Options, Warning};
 use super::{Outcome, Usage};
-use crate::message::ToolDefinition;
-use crate::message::{Content, Message, Part};
+use crate::message::{Content, Message, Part, PartKind, ToolDefinition};
 
 /// One generation call.
 ///
@@ -34,9 +33,10 @@ pub struct ModelRequest {
     pub tools: Arc<[ToolDefinition]>,
     /// What to produce.
     ///
-    /// `None` means text. Only the four shapes are admissible — [`Output::is_generation`] must hold —
-    /// and [`crate::inference::Provider::generate`] refuses a request naming an operation.
-    pub output: Option<Output>,
+    /// `None` means text. Only the four generation shapes — [`PartKind::Text`], [`PartKind::Image`],
+    /// [`PartKind::Audio`] and [`PartKind::Video`] — are admissible, and
+    /// [`crate::inference::Provider::generate`] refuses every other `PartKind` before dispatch.
+    pub output: Option<PartKind>,
     /// A driver's own options, typed by the driver.
     pub options: Options,
     /// Ceiling on generated tokens. Budget reservation is computed from it.

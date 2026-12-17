@@ -7,6 +7,13 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- **Breaking:** `Output` is removed. `Capabilities.outputs` and `ModelRequest.output` now use
+  `PartKind`, and `Output::all`, `Output::is_generation` and `Output::part_kind` are gone. No output
+  kind is inferred: an empty `Capabilities::outputs` declares no output (not even `Text`), and
+  `embedding_dimensions` declares neither an output kind nor an operation. `Operation` is the sole
+  task declaration, and `ModelRequest::output` accepts only `PartKind::{Text, Image, Audio, Video}`
+  (or `None`, meaning text); `Provider` refuses every other `PartKind` before dispatch as
+  `ErrorKind::Invalid` at `output`.
 - **Breaking:** `Capabilities` gains `operations: Vec<Operation>` and `Capabilities::supports`, and
   the new `Operation` enum (`Chat`, `Transcribe`, `Speech`, `Image`, `Embed`, `Decide`) names the
   call kind separately from the modalities. `inputs` and `outputs` no longer imply an operation: a

@@ -23,8 +23,8 @@ use purr_kit::inference::driver::minimax::{
     AudioFormat, AudioSetting, Auth, Config, Endpoint, Extra, ImageSize, ImagesOptions, MiniMax,
     SpeechOptions, SpeechOutputFormat, SubtitleType,
 };
-use purr_kit::inference::{ModelRef, ModelRequest, Output, Provider, StreamEvent};
-use purr_kit::message::Part;
+use purr_kit::inference::{ModelRef, ModelRequest, Provider, StreamEvent};
+use purr_kit::message::{Part, PartKind};
 use purr_kit::{MediaSource, WorkKind};
 
 type ExampleResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -122,7 +122,7 @@ async fn image_whole(provider: &Provider, model: &str) -> ExampleResult {
             "A small silver robot cat sitting on a windowsill, soft morning light.",
         )]
         .into(),
-        output: Some(Output::Image),
+        output: Some(PartKind::Image),
         ..ModelRequest::default()
     };
     request.options.insert(ImagesOptions {
@@ -178,7 +178,7 @@ async fn image_stream(provider: &Provider, model: &str) -> ExampleResult {
             "Two small brass gears on a dark workbench, macro photograph.",
         )]
         .into(),
-        output: Some(Output::Image),
+        output: Some(PartKind::Image),
         ..ModelRequest::default()
     };
     request.options.insert(ImagesOptions {
@@ -234,7 +234,7 @@ async fn speech_whole(provider: &Provider, model: &str, voice: &str) -> ExampleR
             "Purr-kit speaks through the application, not for it.",
         )]
         .into(),
-        output: Some(Output::Audio),
+        output: Some(PartKind::Audio),
         ..ModelRequest::default()
     };
     request.options.insert(options);
@@ -259,7 +259,7 @@ async fn speech_stream(provider: &Provider, model: &str, voice: &str) -> Example
             "The first sentence. The second sentence.",
         )]
         .into(),
-        output: Some(Output::Audio),
+        output: Some(PartKind::Audio),
         ..ModelRequest::default()
     };
     request.options.insert(options);
