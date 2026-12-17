@@ -7,6 +7,13 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- **Breaking:** `Capabilities` gains `operations: Vec<Operation>` and `Capabilities::supports`, and
+  the new `Operation` enum (`Chat`, `Transcribe`, `Speech`, `Image`, `Embed`, `Decide`) names the
+  call kind separately from the modalities. `inputs` and `outputs` no longer imply an operation: a
+  model with audio input and text output is not automatically a transcription service. An
+  undeclared `operations` list serves none, and no operation is inferred from modalities or
+  `embedding_dimensions`. Struct literals must add the new field; `#[serde(default)]` keeps stored
+  JSON decoding.
 - **Breaking:** `ModelRequest`, `EmbedRequest` and `DecisionRequest` no longer carry a `model`
   field. `Provider::generate`, `generate_stream`, `embed` and `decide`, the matching
   `Generator`, `Embedder` and `Decider` methods, and `DashScope::generate_native` /

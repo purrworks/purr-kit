@@ -119,21 +119,76 @@ impl Output {
     }
 }
 
-/// What a model accepts and emits.
+/// What a model is asked to do, as distinct from the modalities a call carries.
 ///
-/// Zero is the conservative declaration: a model that declares nothing is a text
-/// generator that calls no tools.
+/// `inputs` and `outputs` describe modalities; an operation names the call kind. They are
+/// orthogonal: an audio-input chat model and a transcription model can both declare audio input
+/// and text output, and only [`Operation::Chat`] versus [`Operation::Transcribe`] tells them
+/// apart. No operation is inferred from a modality list; a model claims one only by declaring it
+/// in [`Capabilities::operations`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    /// One conversation turn: prose, tool calls, or both.
+    Chat,
+    /// Audio into text.
+    Transcribe,
+    /// Text into synthesised speech.
+    Speech,
+    /// Images from a prompt or an input image.
+    Image,
+    /// Documents into vectors.
+    Embed,
+    /// Answers to a batch of typed questions.
+    Decide,
+}
+
+impl Operation {
+    /// Every operation, in declaration order.
+    ///
+    /// Exists so a test can iterate the vocabulary instead of repeating it. A hand-written list in
+    /// a test silently stops covering the variant someone adds next year; the serde vocabulary test
+    /// also asserts the length, so a forgotten entry fails rather than shrinking the loop.
+    #[must_use]
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Chat,
+            Self::Transcribe,
+            Self::Speech,
+            Self::Image,
+            Self::Embed,
+            Self::Decide,
+        ]
+    }
+}
+
+/// What a model accepts, produces and serves.
+///
+/// `inputs` and `outputs` are modalities; they say what a call carries and what it produces, not
+/// what kind of task it is. `operations` names the call kinds, and the two dimensions are
+/// orthogonal: an audio-input chat model and an audio transcription model can share the same
+/// `inputs` and `outputs` and be told apart only by `operations`. Nothing is inferred from one to
+/// the other.
+///
+/// Zero is the conservative declaration: `outputs` defaults to text only, while an empty
+/// `operations` list claims no operation at all. A model must declare each operation it serves.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Capabilities {
-    /// The input part kinds it accepts.
+    /// The input modalities it accepts.
     ///
     /// Empty means **unknown**, so nothing is filtered — not "accepts nothing".
     /// A declared list rejects an undeclared part before any provider I/O.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<PartKind>,
-    /// What it can be asked to do. Empty means text only.
+    /// The output kinds it produces. Empty means text only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<Output>,
+    /// The call kinds it serves.
+    ///
+    /// Empty means **none**: no operation is inferred from `inputs`, `outputs` or
+    /// `embedding_dimensions`. A model claims an operation only by listing it here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<Operation>,
     /// Default vector width. `Some(n)` for `n > 0` also implies [`Output::Embed`].
     ///
     /// `Some(0)` is not a width: it is ignored rather than implying a zero-length embedding.
@@ -171,6 +226,15 @@ impl Capabilities {
     #[must_use]
     pub fn can(&self, output: Output) -> bool {
         self.effective_outputs().contains(&output)
+    }
+
+    /// Whether it serves one call kind.
+    ///
+    /// Reads the declared list only: an empty list serves none, and no operation is inferred from
+    /// `inputs`, `outputs` or `embedding_dimensions`.
+    #[must_use]
+    pub fn supports(&self, operation: Operation) -> bool {
+        self.operations.contains(&operation)
     }
 
     /// Whether it accepts one input kind. An undeclared list filters nothing.
@@ -220,8 +284,10 @@ pub struct Lifecycle {
 
 /// Everything a deployment declares about one model.
 ///
-/// There is no separate operation list: a model whose `inputs` include audio and whose `outputs` are
-/// text *is* a transcription service, and no label says so twice.
+/// `capabilities` keeps the two dimensions apart: `inputs` and `outputs` name modalities, while
+/// `operations` names the call kinds the model serves. They are orthogonal, so an audio-input chat
+/// model and a transcription model can share the same modalities and differ only by [`Operation`];
+/// nothing is inferred from the modality lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelDescriptor {
     /// The name within its vendor.
@@ -242,6 +308,11 @@ pub struct ModelDescriptor {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test asserts, so a panic is how it reports the failure"
+    )]
+
     use super::*;
 
     #[test]
@@ -311,6 +382,118 @@ mod tests {
         };
         assert!(capabilities.accepts(PartKind::Text));
         assert!(!capabilities.accepts(PartKind::Image));
+    }
+
+    #[test]
+    fn an_empty_operation_list_supports_no_operation() {
+        // A silent declaration serves none, and audio input plus text output does not imply
+        // transcription: both lists stay empty unless the deployment declares an operation.
+        let audio_text = Capabilities {
+            inputs: vec![PartKind::Audio, PartKind::Text],
+            outputs: vec![Output::Text],
+            ..Capabilities::default()
+        };
+        for capabilities in [Capabilities::default(), audio_text] {
+            for operation in Operation::all() {
+                assert!(
+                    !capabilities.supports(*operation),
+                    "{operation:?} must be declared, not inferred from the modalities"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_audio_input_chat_model_and_a_transcription_model_differ_by_operation() {
+        let chat = Capabilities {
+            inputs: vec![PartKind::Audio, PartKind::Text],
+            outputs: vec![Output::Text],
+            operations: vec![Operation::Chat],
+            ..Capabilities::default()
+        };
+        let transcribe = Capabilities {
+            inputs: vec![PartKind::Audio, PartKind::Text],
+            outputs: vec![Output::Text],
+            operations: vec![Operation::Transcribe],
+            ..Capabilities::default()
+        };
+        assert_eq!(chat.inputs, transcribe.inputs);
+        assert_eq!(chat.outputs, transcribe.outputs);
+        assert_eq!(chat.effective_outputs(), transcribe.effective_outputs());
+
+        assert!(chat.supports(Operation::Chat));
+        assert!(!chat.supports(Operation::Transcribe));
+        assert!(transcribe.supports(Operation::Transcribe));
+        assert!(!transcribe.supports(Operation::Chat));
+    }
+
+    #[test]
+    fn a_model_may_declare_several_operations() {
+        let capabilities = Capabilities {
+            operations: vec![Operation::Chat, Operation::Transcribe],
+            ..Capabilities::default()
+        };
+        assert!(capabilities.supports(Operation::Chat));
+        assert!(capabilities.supports(Operation::Transcribe));
+        assert!(!capabilities.supports(Operation::Speech));
+    }
+
+    #[test]
+    fn every_operation_has_a_stable_snake_case_name_and_round_trips() {
+        let expected = [
+            (Operation::Chat, "chat"),
+            (Operation::Transcribe, "transcribe"),
+            (Operation::Speech, "speech"),
+            (Operation::Image, "image"),
+            (Operation::Embed, "embed"),
+            (Operation::Decide, "decide"),
+        ];
+        assert_eq!(
+            Operation::all().len(),
+            expected.len(),
+            "a variant was added without listing it"
+        );
+
+        let mut seen = Vec::new();
+        for (operation, name) in expected {
+            assert!(!seen.contains(&operation), "{operation:?} listed twice");
+            seen.push(operation);
+            assert!(
+                Operation::all().contains(&operation),
+                "{operation:?} is missing from Operation::all()"
+            );
+
+            let json = serde_json::to_string(&operation).unwrap();
+            assert_eq!(
+                json,
+                format!("\"{name}\""),
+                "{operation:?} changed its wire name"
+            );
+            let decoded: Operation = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, operation, "{operation:?} did not round-trip");
+        }
+        assert_eq!(seen.len(), Operation::all().len());
+    }
+
+    #[test]
+    fn operations_serialize_with_the_capability_set() {
+        let capabilities = Capabilities {
+            operations: vec![Operation::Chat, Operation::Transcribe],
+            ..Capabilities::default()
+        };
+        let json = serde_json::to_string(&capabilities).unwrap();
+        assert!(
+            json.contains(r#""operations":["chat","transcribe"]"#),
+            "{json}"
+        );
+        let decoded: Capabilities = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, capabilities);
+
+        let empty = serde_json::to_string(&Capabilities::default()).unwrap();
+        assert!(
+            !empty.contains("operations"),
+            "empty operations must be omitted: {empty}"
+        );
     }
 
     #[test]
