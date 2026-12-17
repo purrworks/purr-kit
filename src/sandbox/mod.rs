@@ -31,7 +31,7 @@ pub use backend::{
 pub use confine::Confine;
 pub use enforce::{BackendCapabilities, Enforcement, SessionFeatures};
 pub use env::EnvPolicy;
-pub use exec::{ExecOptions, ExecPolicy, Resources, SessionSpec, tighter};
+pub use exec::{ExecOptions, ExecPolicy, Resources, SessionSpec};
 pub use exit::{ExitReason, SessionExit};
 pub use factory::{Backend, Sandbox};
 pub use files::Files;

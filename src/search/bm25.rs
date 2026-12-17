@@ -9,8 +9,10 @@
 //!
 //! - **The name counts three times the description.** A document is reached by its name; the
 //!   description is what a caller reads after the name caught their eye.
-//! - **A prefix matches at half weight, and only one match per field counts.** Half, so an exact hit
-//!   outranks a prefix; one, so a document cannot climb by prefixing several indexed terms at once.
+//! - **A prefix matches at half weight, and one matching term per field scores.** The field keeps the
+//!   highest-frequency match (ties by smaller term text), applies the prefix weight to that choice,
+//!   and scores no other term for that query term: an exact match of equal frequency outranks a
+//!   prefix, and a document cannot climb by prefixing several indexed terms at once.
 //! - **CJK is indexed as single characters plus adjacent pairs.** Chinese, Japanese and Korean have no
 //!   spaces, so a character pair is the smallest unit that means something without a segmentation
 //!   dictionary; the single characters keep an unmatched fragment searchable.
@@ -48,7 +50,9 @@ type Posting = (u32, u32);
 /// Terms are interned to `u32` and stored as postings (term → documents), not as a map per document.
 /// The difference is the shape of a query: scanning every document's own vocabulary costs time
 /// proportional to the catalogue, so a five-thousand-document deployment pays for all five thousand on
-/// a query that matches one. With postings, a query costs time proportional to its matches.
+/// a query that matches one. With postings, scoring touches only the postings of terms a query
+/// matches; the score vector is still sized by the catalogue, and a query whose terms match nothing
+/// produces an empty ranking.
 #[derive(Debug)]
 pub struct Bm25 {
     /// Term text to id, for looking up what a query wrote.

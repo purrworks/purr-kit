@@ -180,8 +180,9 @@ pub enum Verbosity {
 pub enum Truncation {
     /// Drop from the beginning of the conversation to fit.
     Auto,
-    /// Refuse instead. The default a driver sends, because dropping a prefix silently is the one
-    /// failure a caller cannot see afterwards.
+    /// Refuse instead. A caller opts in explicitly: omitting `truncation` leaves the provider's own
+    /// default, while naming `Disabled` refuses an over-long prompt rather than silently dropping
+    /// its prefix.
     Disabled,
 }
 

@@ -69,8 +69,9 @@ impl TryFrom<SkillFields> for Skill {
 
 /// What the specification allows beyond a name and a description.
 ///
-/// Kept as written rather than interpreted. `purr-kit` has no opinion about a licence or a version; it
-/// carries them so a caller does not have to open the file again.
+/// Carried rather than interpreted. `purr-kit` has no opinion about a licence or a version, so it
+/// carries them without opening the file again; a directory reader normalises a YAML scalar to its
+/// canonical text (`2.10` becomes `2.1`, `True` becomes `true`) because the field is a string.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SkillMeta {
     /// A licence name, or a file bundled with the skill.

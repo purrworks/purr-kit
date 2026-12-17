@@ -16,9 +16,9 @@ defines it. `purr-kit` carries the catalogue entry — `name`, `description`, `d
 `entry()`, and `resource(relative)` for anything bundled beside the body.
 
 Reading a root is the expensive half of a scan — about eighteen microseconds of syscalls per skill,
-against a few hundred bytes of content — and the reads are independent, so above sixty-four skills they
-are spread across four threads. Below that the threads cost more than they save, and the answers are
-identical either way, including which error is reported first.
+against a few hundred bytes of content — and the reads are independent, so at sixty-four skills or
+more they are spread across four threads. Below that the threads cost more than they save, and the
+answers are identical either way, including which error is reported first.
 
 The core does not read `SKILL.md` and does not parse it: parsing frontmatter would make the three
 dependencies the core always has include a YAML parser, for a file the caller already has. The
@@ -39,8 +39,9 @@ here — a query is text, and what to do with it is the thing the trait is a sea
 
 The directory index ranks, through `search::Bm25`. Okapi BM25 over two fields, with the name weighted
 three times the description, because a skill is reached by its name and the description is read
-second. A term prefix matches at half weight and only one match per field counts, so an exact hit
-outranks a prefix and a document cannot climb by prefixing several indexed terms at once. CJK is
+second. Each field takes the highest-frequency matching term for a query term (ties by smaller term
+text) and applies the prefix weight to that choice, so an exact hit of equal frequency outranks a
+prefix and a document cannot climb by prefixing several indexed terms at once. CJK is
 indexed as single characters plus adjacent pairs: those scripts have no spaces, and a pair is the
 smallest unit that carries meaning without a segmentation dictionary. A document matching nothing is
 absent rather than last, and equal scores keep catalogue order, so the same question twice cannot
@@ -63,24 +64,23 @@ it. A refresh that fails keeps the previous catalogue serving: an agent whose sk
 degraded, one whose skills vanished because a file was half-written is broken.
 
 What is deliberately absent is the watcher. inotify, FSEvents, a signal, a timer or a check before each
-turn are policies of an application, and a library that owned the thread would be owning a runtime. The query goes **into** the storage — a directory walks its files, a database
-runs its own `LIKE`, an embedding store compares vectors — because an interface that returned a slice to
-be filtered would force every store to hand over everything first, which is what a large catalogue cannot
-afford. Which of those rules applies is the storage's decision; the crate does not define one, because a
-definition would let two stores answer the same question differently while both claiming to implement the
-trait.
-
-Two things follow. A prompt renders the name and description of every skill on every turn, so a caller
-asks once and holds the answer: the per-turn path is a slice it already has, not a query. And a query
-that cannot be answered is `Err`, not an empty list — a mount that is missing and a catalogue that is
-empty are different answers, and an index that swallowed the first would present it as the second.
+turn are policies of an application, and a library that owned the thread would be owning a runtime.
 
 A deployment keeps instructions in more than one place — one directory shipped with the application,
 one beside the project, one the user maintains — so `Sources` reads several in the order given and the
 first to offer a name keeps it. Order is the policy: overriding one shipped skill is a matter of
 listing a directory first, not of deleting a file, and the entry that won still carries its own
-directory, so which copy is active is answerable from the catalogue itself.
+directory, so which copy is active is answerable from the catalogue itself. Every source is asked even
+when an earlier one filled the page, so a failure in a later source still fails the query.
+
+A prompt renders the name and description of every skill on every turn, so a caller asks once and
+holds the answer: the per-turn path is a slice it already has, not a query. And a query that cannot be
+answered is `Err`, not an empty list — a mount that is missing and a catalogue that is empty are
+different answers, and an index that swallowed the first would present it as the second.
 
 An implementation of that seam parses the frontmatter, because it is the only thing that can fill in a
 `name` and a `description` from a file. That parsing lives in `skill/index/`, behind a feature, where
-the crate may name a YAML parser — the same rule as a driver naming an HTTP client.
+the crate may name a YAML parser — the same rule as a driver naming an HTTP client. Metadata scalars
+become canonical text because `SkillMeta::metadata` is a string map: `2.10` becomes `2.1` and `True`
+becomes `true`, while a nested list or map is refused rather than flattened. A path that is not valid
+UTF-8 is refused naming `directory` instead of being reported through a lossy path.

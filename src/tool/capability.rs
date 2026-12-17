@@ -248,17 +248,20 @@ impl std::fmt::Debug for CapSet {
 
 /// One declared capability a set cannot serve, and what it holds under that name instead.
 ///
-/// The two facts a caller has to tell apart, in one value: nothing is provided under the name at all,
-/// or the name is provided by a type the tool did not ask for. The second is not a gap in the
-/// assembly — something was assembled, and it was the wrong thing — so an error that called it absent
-/// would send a reader looking for a provider they already wrote.
+/// The two facts a caller has to tell apart, in one value: nothing reachable is provided under the
+/// name — the set lacks it, or a narrowed view was not permitted it — or the name is provided by a
+/// type the tool did not ask for. The second is not a gap in the assembly — something was assembled,
+/// and it was the wrong thing — so an error that called it absent would send a reader looking for a
+/// provider they already wrote. A narrowed-out capability reads as unreachable, because a view that
+/// was not permitted the name can hand nothing out under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unsatisfied {
     /// The capability that was declared.
     pub slot: CapabilitySlot,
     /// The slot the set fills that name with, when a different type fills it.
     ///
-    /// `None` is the absence: nothing is provided under the name.
+    /// `None` is the absence: nothing is reachable under the name, either because nothing was
+    /// provided or because a narrowed view was not permitted it.
     pub carried: Option<CapabilitySlot>,
 }
 
@@ -268,7 +271,7 @@ impl fmt::Display for Unsatisfied {
         match self.carried {
             None => write!(
                 formatter,
-                "{} (nothing is provided under this name)",
+                "{} (not available to this call)",
                 self.slot.name()
             ),
             Some(carried) => write!(
@@ -319,8 +322,8 @@ impl Allow {
 /// A borrowed, narrowed read view over a [`CapSet`].
 ///
 /// `get::<T>()` rather than one accessor per capability: the type asked for decides which slot is
-/// read, so this one shape serves the three capabilities purr-kit ships and the ones it has never heard
-/// of. It is `Clone` rather than `Copy` because narrowing intersects the permitted names into an
+/// read, so this one shape serves the capabilities an application declares and the ones this crate
+/// has never heard of. It is `Clone` rather than `Copy` because narrowing intersects the permitted names into an
 /// owned set, so a narrowed view cannot be widened by narrowing it again.
 #[derive(Clone)]
 pub struct CapView<'a> {
@@ -362,8 +365,10 @@ impl<'a> CapView<'a> {
 
     /// The declared capabilities this view cannot hand out, sorted by name.
     ///
-    /// What a call reports before the tool runs: a capability this caller did not declare, one nothing
-    /// was provided under, and one provided by another type are one list, each saying which it is.
+    /// What a call reports before the tool runs: one nothing was provided under, one provided by
+    /// another type (which says so through [`Unsatisfied::carried`]), and one this view was narrowed
+    /// to exclude (which reads as unreachable, the same as an absence, because a narrowed view cannot
+    /// hand out a name it was not permitted).
     #[must_use]
     pub fn unsatisfied(&self, needs: &[CapabilitySlot]) -> Vec<Unsatisfied> {
         let mut unmet: Vec<Unsatisfied> = needs

@@ -77,6 +77,9 @@ impl Session for ClientSession {
             if let Some(exit) = state.exit {
                 return Ok(exit);
             }
+            if let Some(failure) = state.failure {
+                return Err(failure.into_error());
+            }
             if !state.running {
                 return Err(Error::new(
                     ErrorKind::Internal,

@@ -325,3 +325,35 @@ async fn a_credential_in_a_request_header_never_reaches_an_event() {
         );
     }
 }
+
+#[cfg(feature = "skill-directory")]
+#[test]
+fn the_catalogue_path_reports_its_duration_and_not_the_counts_it_returns() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    let root =
+        std::env::temp_dir().join(format!("purr-kit-telemetry-skills-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("echo")).unwrap();
+    std::fs::write(
+        root.join("echo/SKILL.md"),
+        "---\nname: echo\ndescription: Say what it was given\n---\n\nBody.\n",
+    )
+    .unwrap();
+    let directory = purr_kit::skill::index::Directory::open(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    let directory = directory.unwrap();
+    assert!(!directory.skills().is_empty());
+
+    let lines = capture.lines();
+    let opened = lines
+        .iter()
+        .find(|line| line.contains("skills.opened"))
+        .unwrap_or_else(|| panic!("skills.opened never fired; heard {lines:?}"));
+    assert!(opened.contains("millis="), "{opened}");
+    assert!(
+        !opened.contains("skills=") && !opened.contains("warnings="),
+        "the counts are returned on Directory, so logging them repeats a returned fact: {opened}"
+    );
+}

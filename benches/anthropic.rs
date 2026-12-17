@@ -263,7 +263,7 @@ fn main() {
         report(
             &format!("stream {count} text frames"),
             time(20, || {
-                let mut assembler = stream_assembler_for_bench(vendor);
+                let mut assembler = stream_assembler_for_bench(vendor).expect("assembler");
                 for frame in &frames {
                     black_box(assembler.apply_for_bench(frame).expect("frame"));
                 }
@@ -287,7 +287,7 @@ fn main() {
     report(
         "stream 64 reasoning blocks, settled",
         time(20, || {
-            let mut assembler = stream_assembler_for_bench(vendor);
+            let mut assembler = stream_assembler_for_bench(vendor).expect("assembler");
             for frame in &frames {
                 black_box(assembler.apply_for_bench(frame).expect("frame"));
             }

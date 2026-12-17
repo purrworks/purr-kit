@@ -1,8 +1,8 @@
 //! One failure shape, with a coordinate.
 //!
 //! [`Error::kind`] is what a program branches on, [`Error::field`] is which part of the request to
-//! fix, and [`Error::message`] is for a human. Three parts, because a single string forces every
-//! caller to parse prose.
+//! fix, [`Error::message`] is for a human, and [`Error::retry_after_millis`] is a delay a caller
+//! should honour. Four parts, because a single string forces every caller to parse prose.
 
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +24,11 @@ pub enum ErrorKind {
     NotFound,
     /// The state contradicts the request.
     Conflict,
-    /// A quota is spent, locally or by the provider.
+    /// A quota is spent or a rate limit was hit, locally or by the provider.
+    ///
+    /// Retryability is not uniform: a spent quota is not retryable, while a rate limit names a
+    /// delay. [`Error::is_retryable`] treats a `Budget` carrying [`Error::retry_after_millis`] as
+    /// retryable for that reason.
     Budget,
     /// No model is registered under that name.
     UnknownModel,
@@ -47,10 +51,11 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    /// Whether resending the same request could succeed.
+    /// Whether resending the same request could succeed from the kind alone.
     ///
     /// Only the transient kinds qualify. `Conflict` and `Unusable` do not: a retry repeats the exact
-    /// request that failed, so it fails the same way.
+    /// request that failed, so it fails the same way. `Budget` covers both a spent quota and a rate
+    /// limit, so its answer needs the delay: see [`Error::is_retryable`].
     #[must_use]
     pub fn is_retryable(self) -> bool {
         matches!(self, Self::Unavailable | Self::Timeout | Self::Truncated)
@@ -129,9 +134,14 @@ impl Error {
     }
 
     /// Whether resending could succeed.
+    ///
+    /// A transient kind always qualifies. A [`ErrorKind::Budget`] qualifies only when the provider
+    /// named a delay through [`Error::retry_after_millis`]: a rate limit that says when to retry is
+    /// transient, while a spent quota without one is not.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         self.kind.is_retryable()
+            || (self.kind == ErrorKind::Budget && self.retry_after_millis.is_some())
     }
 }
 
@@ -183,6 +193,45 @@ mod tests {
     #[test]
     fn a_conflict_is_not_retryable_because_the_same_request_fails_the_same_way() {
         assert!(!ErrorKind::Conflict.is_retryable());
+        assert!(
+            !Error::new(ErrorKind::Conflict, "already exists")
+                .retry_after(1_000)
+                .is_retryable(),
+            "a delay does not turn a conflict into a transient failure"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_delay_makes_a_budget_failure_retryable() {
+        assert!(!Error::new(ErrorKind::Budget, "quota spent").is_retryable());
+        let limited = Error::new(ErrorKind::Budget, "slow down").retry_after(2_000);
+        assert!(limited.is_retryable());
+        assert_eq!(limited.retry_after_millis, Some(2_000));
+    }
+
+    #[test]
+    fn every_kind_has_the_wire_name_it_is_known_by() {
+        for (kind, name) in [
+            (ErrorKind::Invalid, "invalid"),
+            (ErrorKind::Denied, "denied"),
+            (ErrorKind::NotFound, "not_found"),
+            (ErrorKind::Conflict, "conflict"),
+            (ErrorKind::Budget, "budget"),
+            (ErrorKind::UnknownModel, "unknown_model"),
+            (ErrorKind::Unavailable, "unavailable"),
+            (ErrorKind::Timeout, "timeout"),
+            (ErrorKind::Truncated, "truncated"),
+            (ErrorKind::Unusable, "unusable"),
+            (ErrorKind::Unsupported, "unsupported"),
+            (ErrorKind::Cancelled, "cancelled"),
+            (ErrorKind::Internal, "internal"),
+        ] {
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{name}\""), "{kind:?}");
+            let back: ErrorKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, kind);
+        }
+        assert!(serde_json::from_str::<ErrorKind>("\"quantum\"").is_err());
     }
 
     #[test]

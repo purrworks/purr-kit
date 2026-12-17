@@ -240,8 +240,10 @@ impl SessionManager for Manager {
     /// Everything this boundary still holds.
     ///
     /// A session that has ended stays here until the next `start` forgets it, so an entry disappears
-    /// when a session ends and another one starts; `close` empties the table instead. Output a caller
-    /// had not read by then is gone with the entry.
+    /// when a session ends and another one starts; `close` empties the table instead. Removing the
+    /// entry only drops the manager's handle: a `Session` handle the caller still holds keeps its
+    /// process and log alive and can still read output, so what goes away is the manager's ability
+    /// to list or terminate it by id, not output the caller already has a handle for.
     async fn list(&self) -> Result<Vec<SessionInfo>> {
         let sessions = self.lock_sessions()?;
         let mut listed = Vec::with_capacity(sessions.len());

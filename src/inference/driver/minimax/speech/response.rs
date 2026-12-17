@@ -7,7 +7,7 @@
 use serde_json::{Map, Value};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::inference::driver::minimax::error::body_error;
+use crate::inference::driver::minimax::error::{body_error, validate_envelope};
 use crate::inference::driver::minimax::media;
 use crate::inference::{
     Field, FinishReason, GenerateResponse, ModelRef, Outcome, Receipt, Usage, Warning, WorkKind,
@@ -43,6 +43,7 @@ pub(crate) fn parse(
     format: Option<&str>,
     output_format: SpeechOutputFormat,
 ) -> Result<GenerateResponse> {
+    validate_envelope(body, "body")?;
     if let Some(error) = body_error(body) {
         return Err(error);
     }
@@ -557,5 +558,23 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn a_non_integer_base_resp_status_is_unusable() {
+        let body = json!({
+            "data": {"audio": "0001", "status": 2},
+            "base_resp": {"status_code": "0", "status_msg": "success"}
+        });
+        let error = parse(
+            &body,
+            &ModelRef::new("minimax/speech-2.8-hd").unwrap(),
+            None,
+            None,
+            SpeechOutputFormat::Hex,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("body.base_resp.status_code"));
     }
 }

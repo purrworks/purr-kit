@@ -30,7 +30,9 @@ pub struct Message {
     /// What was said.
     pub content: Content,
     /// What the caller knows and the model does not.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// An empty metadata value is omitted on the wire: it says the same thing as absence.
+    #[serde(default, skip_serializing_if = "metadata_absent")]
     pub metadata: Option<Metadata>,
 }
 
@@ -53,6 +55,10 @@ pub struct Metadata {
     /// Everything else, one JSON value per key.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub attributes: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+fn metadata_absent(metadata: &Option<Metadata>) -> bool {
+    metadata.as_ref().is_none_or(Metadata::is_empty)
 }
 
 impl Metadata {
@@ -96,41 +102,82 @@ impl Message {
 
     /// Check the rules a provider will rely on.
     ///
-    /// Two kinds: a message must say something, and a part must appear under the role that can say
-    /// it. Both are rejected before any provider I/O, because a 400 from upstream is a worse error
+    /// Three kinds: a message must say something, a part must appear under the role that can say
+    /// it, and a tool call or result must name a non-empty id. A tool message carries tool results
+    /// and nothing else, because every driver would otherwise reject the other parts one by one.
+    /// All of it is rejected before any provider I/O, because a 400 from upstream is a worse error
     /// message than one naming the part.
+    ///
+    /// Coordinates here are relative to the message (`content[1]`), because a message does not
+    /// know its own index; [`validate_well_formed`](super::validate_well_formed) prefixes them with
+    /// `messages[i].`.
     pub fn validate(&self) -> crate::error::Result<()> {
         if self.content.0.is_empty() {
-            return Err(crate::error::Error::invalid("a message must carry content"));
+            return Err(crate::error::Error::invalid("a message must carry content").at("content"));
         }
         let mut has_tool_result = false;
-        for part in &self.content.0 {
+        let mut call_ids: Vec<&str> = Vec::new();
+        for (index, part) in self.content.0.iter().enumerate() {
+            let at = format!("content[{index}]");
             match part {
-                Part::ToolCall { .. } if self.role != Role::Assistant => {
-                    return Err(crate::error::Error::invalid(
-                        "a tool call may only appear in an assistant message",
-                    ));
+                Part::ToolCall { call } => {
+                    if self.role != Role::Assistant {
+                        return Err(crate::error::Error::invalid(
+                            "a tool call may only appear in an assistant message",
+                        )
+                        .at(&at));
+                    }
+                    if call.id.is_empty() {
+                        return Err(crate::error::Error::invalid(
+                            "a tool call needs a non-empty id",
+                        )
+                        .at(format!("{at}.id")));
+                    }
+                    if call_ids.contains(&call.id.as_str()) {
+                        return Err(crate::error::Error::invalid(format!(
+                            "two tool calls in one message share the id {:?}",
+                            call.id
+                        ))
+                        .at(format!("{at}.id")));
+                    }
+                    call_ids.push(&call.id);
                 }
                 Part::Reasoning { .. } if self.role != Role::Assistant => {
                     return Err(crate::error::Error::invalid(
                         "a reasoning part may only appear in an assistant message",
-                    ));
+                    )
+                    .at(&at));
                 }
-                Part::ToolResult { .. } => {
+                Part::ToolResult { result } => {
                     has_tool_result = true;
                     if self.role != Role::Tool {
                         return Err(crate::error::Error::invalid(
                             "a tool result may only appear in a tool message",
-                        ));
+                        )
+                        .at(&at));
                     }
+                    if result.call_id.is_empty() {
+                        return Err(crate::error::Error::invalid(
+                            "a tool result needs a non-empty call id",
+                        )
+                        .at(format!("{at}.call_id")));
+                    }
+                }
+                other if self.role == Role::Tool => {
+                    return Err(crate::error::Error::invalid(format!(
+                        "a tool message carries tool results, not a {:?} part",
+                        other.kind()
+                    ))
+                    .at(&at));
                 }
                 _ => {}
             }
         }
         if self.role == Role::Tool && !has_tool_result {
-            return Err(crate::error::Error::invalid(
-                "a tool message must carry a tool result",
-            ));
+            return Err(
+                crate::error::Error::invalid("a tool message must carry a tool result")
+                    .at("content"),
+            );
         }
         Ok(())
     }

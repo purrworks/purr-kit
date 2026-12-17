@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::inference::driver::Auth;
+use crate::inference::driver::auth::{has_control, valid_header_name};
 
 /// The vendor-specific part of a [`Config`].
 ///
@@ -73,23 +74,18 @@ impl<Vendor: self::Vendor> Config<Vendor> {
     /// Refuse a configuration no request could be built from.
     pub(crate) fn validate(&self) -> Result<()> {
         self.auth.validate()?;
-        if let Some(base) = Vendor::base_url(&self.endpoint)
-            && !(base.starts_with("https://") || base.starts_with("http://"))
-        {
-            return Err(Error::invalid(format!(
-                "a base URL starts with http:// or https://, got {base:?}"
-            ))
-            .at("endpoint.base_url"));
+        if let Some(base) = Vendor::base_url(&self.endpoint) {
+            validate_base_url(base)?;
         }
         if let Some(vendor) = self.vendor.as_deref() {
             if vendor.is_empty() {
                 return Err(Error::invalid("a vendor label cannot be empty").at("vendor"));
             }
             if vendor.contains('/') {
-                return Err(
-                    Error::invalid("a vendor label cannot contain `/`, it is the first half of a                                    `ModelRef`")
-                    .at("vendor"),
-                );
+                return Err(Error::invalid(
+                    "a vendor label cannot contain `/`, it is the first half of a `ModelRef`",
+                )
+                .at("vendor"));
             }
         }
         if self.timeout.is_zero() {
@@ -99,13 +95,72 @@ impl<Vendor: self::Vendor> Config<Vendor> {
             return Err(Error::invalid("an idle timeout of zero ends every stream")
                 .at("stream_idle_timeout"));
         }
-        for name in self.headers.keys() {
-            if name.contains([':', ' ', '\t']) || name.chars().any(char::is_control) {
+        for (name, value) in &self.headers {
+            if !valid_header_name(name) {
                 return Err(Error::invalid(format!("{name:?} is not a header name")).at("headers"));
+            }
+            if has_control(value) {
+                return Err(Error::invalid(format!(
+                    "the value for header {name:?} cannot carry a control character"
+                ))
+                .at("headers"));
             }
         }
         self.extra.validate(&self.endpoint)
     }
+}
+
+/// Check a configurable base URL: a scheme, one host, no whitespace, no query or fragment.
+///
+/// The base is a prefix a resource path is appended to, so a query or fragment in it would move
+/// the appended path into the wrong place; a host is required because an empty authority names no
+/// destination.
+fn validate_base_url(base: &str) -> Result<()> {
+    let rest = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "a base URL starts with http:// or https://, got {base:?}"
+            ))
+            .at("endpoint.base_url")
+        })?;
+    if base
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(
+            Error::invalid("a base URL cannot carry whitespace or control characters")
+                .at("endpoint.base_url"),
+        );
+    }
+    if base.contains(['?', '#']) {
+        return Err(Error::invalid(
+            "a base URL is a prefix, not an address with a query or fragment",
+        )
+        .at("endpoint.base_url"));
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err(Error::invalid("a base URL needs a host").at("endpoint.base_url"));
+    }
+    if authority.contains('@') {
+        return Err(Error::invalid(
+            "a base URL cannot carry credentials; the credential belongs in auth",
+        )
+        .at("endpoint.base_url"));
+    }
+    let host = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map_or("", |(inside, _)| inside.trim_start_matches('['))
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    if host.is_empty() {
+        return Err(Error::invalid("a base URL needs a host").at("endpoint.base_url"));
+    }
+    Ok(())
 }
 
 impl<Vendor: self::Vendor> Default for Config<Vendor> {
@@ -215,6 +270,21 @@ mod tests {
     }
 
     #[test]
+    fn a_vendor_label_that_breaks_a_model_reference_is_refused_cleanly() {
+        let config = Config {
+            vendor: Some("team/openai".to_owned()),
+            ..config()
+        };
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("vendor"));
+        assert_eq!(
+            error.message,
+            "a vendor label cannot contain `/`, it is the first half of a `ModelRef`"
+        );
+    }
+
+    #[test]
     fn a_base_url_that_is_not_one_is_refused_by_field() {
         let mut config = config();
         config.endpoint = TestEndpoint::Compatible {
@@ -248,8 +318,8 @@ mod tests {
     }
 
     #[test]
-    fn a_header_name_that_cannot_cross_the_wire_is_refused() {
-        for name in ["x-key:", "x key", "x\tkey", "x\nkey"] {
+    fn a_header_name_or_value_that_cannot_cross_the_wire_is_refused() {
+        for name in ["", "x-key:", "x key", "x\tkey", "x\nkey", "x(key)"] {
             let mut config = config();
             config.headers.insert(name.to_owned(), "v".to_owned());
             assert_eq!(
@@ -257,6 +327,51 @@ mod tests {
                 Some("headers"),
                 "{name:?} passed"
             );
+        }
+        for value in ["a\nb", "a\rb", "a\u{7f}b"] {
+            let mut config = config();
+            config.headers.insert("x-key".to_owned(), value.to_owned());
+            assert_eq!(
+                config.validate().unwrap_err().field.as_deref(),
+                Some("headers"),
+                "{value:?} passed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_base_url_needs_a_host_and_cannot_carry_a_query_fragment_or_space() {
+        for base in [
+            "https://",
+            "https:///path",
+            "https://gateway internal/v1",
+            "https://gateway.internal/v1?x=1",
+            "https://gateway.internal/v1#frag",
+            "https://user:pass@gateway.internal/v1",
+            "https://:8080",
+        ] {
+            let mut config = config();
+            config.endpoint = TestEndpoint::Compatible {
+                base_url: base.to_owned(),
+            };
+            let error = config.validate().unwrap_err();
+            assert_eq!(error.kind, crate::ErrorKind::Invalid, "{base:?}");
+            assert_eq!(
+                error.field.as_deref(),
+                Some("endpoint.base_url"),
+                "{base:?}"
+            );
+        }
+        for base in [
+            "https://gateway.internal",
+            "http://127.0.0.1:8080/v1",
+            "https://[::1]:8443/v1",
+        ] {
+            let mut config = config();
+            config.endpoint = TestEndpoint::Compatible {
+                base_url: base.to_owned(),
+            };
+            assert!(config.validate().is_ok(), "{base:?}");
         }
     }
 

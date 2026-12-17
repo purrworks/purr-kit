@@ -25,8 +25,14 @@ pub(crate) fn check_model(model: &ModelRef, vendor: &str) -> Result<()> {
 /// A model id may contain a separator — `meta-llama/Llama-3.3-70B-Instruct` is a real one — so
 /// re-parsing that name as a formatted reference would read its first half as the vendor. This
 /// builds the two halves separately, which is why a response model is never round-tripped through a
-/// formatted reference.
+/// formatted reference. The vendor label is checked to be one vendor: empty or containing a slash
+/// would silently move the boundary between vendor and name.
 pub(crate) fn answering_model(vendor: &str, name: &str) -> Result<ModelRef> {
+    if vendor.is_empty() || vendor.contains('/') {
+        return Err(
+            Error::invalid(format!("{vendor:?} is not a single vendor label")).at("vendor"),
+        );
+    }
     let id = ModelId::new(name)?;
     ModelRef::new(format!("{vendor}/{}", id.as_str()))
 }
@@ -63,5 +69,14 @@ mod tests {
     fn a_model_from_this_vendor_is_admitted_unchanged() {
         let requested = ModelRef::new("openai/gpt-5").unwrap();
         check_model(&requested, "openai").unwrap();
+    }
+
+    #[test]
+    fn an_answering_model_refuses_a_vendor_label_that_is_not_one_vendor() {
+        for vendor in ["", "team/openai"] {
+            let error = answering_model(vendor, "gpt-5").unwrap_err();
+            assert_eq!(error.kind, crate::ErrorKind::Invalid);
+            assert_eq!(error.field.as_deref(), Some("vendor"));
+        }
     }
 }

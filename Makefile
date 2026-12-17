@@ -96,11 +96,13 @@ test:
 # resolves only in the set that has it, which is what the runs with one feature are for — including the
 # two halves of the wire, each documented without the other.
 # Not part of `ci`: a benchmark measures the machine it runs on, and a gate that failed on a
-# busy runner would be a gate nobody trusted. Run it when a change touches the catalogue.
+# busy runner would be a gate nobody trusted. Run it when a change touches a measured path.
 bench:
 	cargo bench --bench tool
 	cargo bench --bench registry
 	cargo bench --features skill-directory --bench skill
+	cargo bench --features openai --bench openai
+	cargo bench --features anthropic --bench anthropic
 	cargo bench --features sandbox-local --bench log
 	cargo bench --no-default-features --features sandbox-local,sandbox-remote,sandbox-serve --bench remote
 	cargo bench --no-default-features --features sandbox-remote --bench proto

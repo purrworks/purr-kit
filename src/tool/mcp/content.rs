@@ -38,6 +38,48 @@ pub(super) fn parts(result: &CallToolResult) -> Result<Content> {
     Ok(Content::new(parts))
 }
 
+/// A result's whole content as one message, for the error a failed tool returns.
+///
+/// Text alone stays the prose the server wrote; once a non-text block or structured value is
+/// present, every part is serialized so an image-only or structured-only failure says what it
+/// carried instead of reading as silence.
+pub(super) fn summary(content: &Content) -> String {
+    if content
+        .0
+        .iter()
+        .all(|part| matches!(part, Part::Text { .. }))
+    {
+        return content.as_text();
+    }
+    content
+        .0
+        .iter()
+        .map(|part| match part {
+            Part::Text { text } => text.clone(),
+            Part::Data { value, .. } => value.to_string(),
+            Part::Image { source } => describe_media("image", source),
+            Part::Audio { source, .. } => describe_media("audio", source),
+            Part::Video { source } => describe_media("video", source),
+            Part::File { source, name } => match name {
+                Some(name) => format!("{name}: {}", describe_media("file", source)),
+                None => describe_media("file", source),
+            },
+            other => format!("{:?}", other.kind()),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One media part as metadata rather than as its inline bytes.
+fn describe_media(kind: &str, source: &MediaSource) -> String {
+    match source {
+        MediaSource::Inline { media_type, bytes } => {
+            format!("{kind} ({media_type}, {} bytes)", bytes.len())
+        }
+        MediaSource::Url { media_type, url } => format!("{kind} ({media_type}, {url})"),
+    }
+}
+
 /// One block as one part.
 fn part(block: &ContentBlock) -> Result<Part> {
     match block {

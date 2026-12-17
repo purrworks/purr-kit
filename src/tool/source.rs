@@ -19,8 +19,8 @@ use super::registry::Tool;
 /// read far more often than it is consulted: it hands over the tools it lists, and the registry decides
 /// what is served, what replaced what, and what a failure did to the previous answer.
 ///
-/// A source is a tool's *provenance*, not its transport. The crate ships no implementation that
-/// connects to anything: an MCP server, a plugin directory or a database is a source an application
+/// A source is a tool's *provenance*, not its transport. The crate ships [`Static`] and, behind the
+/// `mcp` feature, `Mcp`; a plugin directory or a database is a source an application
 /// writes, with whatever client it already has below it.
 #[async_trait]
 pub trait Source: Send + Sync {

@@ -245,6 +245,13 @@ impl Assembler {
                     }),
                     _ => None,
                 };
+                if self.blocks.contains_key(&index) {
+                    return Err(Error::new(
+                        ErrorKind::Unusable,
+                        "a content_block_start arrived for a block index that is already open",
+                    )
+                    .at(format!("content[{index}]")));
+                }
                 self.blocks.insert(index, draft);
                 Ok(opening)
             }
@@ -303,13 +310,22 @@ impl Assembler {
                     "citations_delta" => {
                         // A citation has no part in this crate. It is kept on the block rather than
                         // shown, so the answer says the sources were dropped instead of losing them
-                        // quietly.
-                        if let Draft::Text { citations, .. } = self.block(index)?
-                            && let Some(citation) = delta.get("citation")
-                            && !citation.is_null()
-                        {
-                            citations.push(citation.clone());
-                        }
+                        // quietly. A citation delta on another kind of block, or one carrying no
+                        // citation, is malformed rather than something to skip.
+                        let Draft::Text { citations, .. } = self.block(index)? else {
+                            return Err(not_this_kind(index, "citation"));
+                        };
+                        let citation = delta
+                            .get("citation")
+                            .filter(|citation| !citation.is_null())
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorKind::Unusable,
+                                    "a citations_delta carries no citation",
+                                )
+                                .at(format!("content[{index}]"))
+                            })?;
+                        citations.push(citation.clone());
                         Ok(None)
                     }
                     // A delta kind from a wire revision this driver has not read; nothing here can
@@ -535,11 +551,9 @@ fn error_of(event: &Value) -> Error {
 
 /// The assembler a bench drives, with the same defaults a real call has.
 #[doc(hidden)]
-#[must_use]
-pub fn stream_assembler_for_bench(vendor: &str) -> Assembler {
-    let requested = ModelRef::new(format!("{vendor}/claude-sonnet-4-5"))
-        .unwrap_or_else(|_| unreachable!("a vendor and a model always form a reference"));
-    Assembler::new(vendor, requested, None, Vec::new())
+pub fn stream_assembler_for_bench(vendor: &str) -> Result<Assembler> {
+    let requested = ModelRef::new(format!("{vendor}/claude-sonnet-4-5"))?;
+    Ok(Assembler::new(vendor, requested, None, Vec::new()))
 }
 
 impl StreamAssembler for Assembler {

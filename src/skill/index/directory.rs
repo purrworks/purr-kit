@@ -41,7 +41,7 @@ pub struct Directory {
 impl Directory {
     /// Read every skill under `root`.
     ///
-    /// Reading is spread across a few threads above a threshold — sixty-four skills — because the reads
+    /// Reading is spread across a few threads at the threshold — sixty-four skills — because the reads
     /// are independent and dominate the cost; below it the threads cost more than they save. The result
     /// is the same either way, including which error is reported first.
     ///
@@ -72,7 +72,7 @@ impl Directory {
             fs::read_dir(&root).map_err(|error| unreadable("the skills root", &root, error))?;
         // Two passes: the entries are cheap to enumerate, and knowing how many there are is what lets
         // the reading be spread across cores without spawning threads for four skills.
-        let mut manifests: Vec<(PathBuf, String)> = Vec::new();
+        let mut manifests: Vec<PathBuf> = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|error| unreadable("the skills root", &root, error))?;
             let path = entry.path();
@@ -83,26 +83,21 @@ impl Directory {
             let is_directory = match entry.file_type() {
                 Ok(kind) if kind.is_symlink() => path.is_dir(),
                 Ok(kind) => kind.is_dir(),
-                Err(_) => false,
+                Err(error) => return Err(unreadable("a skill entry", &path, error)),
             };
             if !is_directory {
                 continue;
             }
-
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| {
-                    Error::invalid(format!("{}: a skill directory has no name", path.display()))
-                        .at("directory")
-                })?;
-            manifests.push((path.clone(), name.to_owned()));
+            // The directory name is checked only once `SKILL.md` is known to exist: a non-UTF-8
+            // directory holding no entry point is not a skill, while a skill whose path cannot be
+            // represented without loss is refused rather than reported lossily.
+            manifests.push(path);
         }
 
         // Sorted because the entries come back in disk order, and the *first* error reported would
         // otherwise differ between two machines with the same broken catalogue. The cost is nothing
         // next to the reads.
-        manifests.sort_by(|left, right| left.0.cmp(&right.0));
+        manifests.sort();
 
         // Reading is the dominant cost of opening a catalogue — roughly eighteen microseconds of
         // syscalls per skill, against a few hundred bytes — and the reads are independent. Below a
@@ -110,10 +105,7 @@ impl Directory {
         let parsed = if manifests.len() >= PARALLEL_THRESHOLD {
             read_in_parallel(&manifests)
         } else {
-            manifests
-                .iter()
-                .map(|(path, name)| read_one(path, name))
-                .collect()
+            manifests.iter().map(|path| read_one(path)).collect()
         };
 
         let mut skills = Vec::with_capacity(parsed.len());
@@ -154,15 +146,10 @@ impl Directory {
             description: &skill.description,
         }));
         // How long a catalogue took to read is the fact a caller cannot get back: it holds the skills
-        // and their warnings, not the interval that produced them, and a root that used to open in
-        // twelve milliseconds and now takes two seconds is a mount nobody noticed was remote.
-        event!(
-            info,
-            skills = crate::tracing::display(skills.len()),
-            warnings = crate::tracing::display(warnings.len()),
-            millis = marked.millis(),
-            "skills.opened"
-        );
+        // and their warnings (and their counts), not the interval that produced them, and a root that
+        // used to open in twelve milliseconds and now takes two seconds is a mount nobody noticed
+        // was remote.
+        event!(info, millis = marked.millis(), "skills.opened");
         Ok(Self {
             skills,
             ranker,
@@ -276,13 +263,20 @@ fn parse(directory: &str, path: &Path, source: &str) -> Result<(Skill, Option<Wa
         metadata.insert(key.clone(), scalar(value, path, key)?);
     }
 
+    let Some(directory_path) = path.to_str() else {
+        return Err(Error::invalid(format!(
+            "{}: the skill directory path is not valid UTF-8",
+            path.display()
+        ))
+        .at("directory"));
+    };
     let name = SkillName::new(parsed.name).map_err(|error| located(error, path))?;
     let meta = SkillMeta {
         license: parsed.license,
         compatibility: parsed.compatibility,
         metadata,
     };
-    let skill = Skill::new(name, parsed.description, path.display().to_string(), meta)
+    let skill = Skill::new(name, parsed.description, directory_path, meta)
         .map_err(|error| located(error, path))?;
     Ok((skill, warning))
 }
@@ -306,11 +300,12 @@ fn split(source: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// A metadata value as written.
+/// A metadata value as text.
 ///
 /// The specification says these are strings, but `version: 2.1` is a YAML float and a scanner that
-/// refused it would reject a skill over a quoting habit. Scalars are kept as their text; a nested
-/// structure is an error, because flattening it would invent a notation the author did not write.
+/// refused it would reject a skill over a quoting habit. Scalars are normalised to their canonical
+/// text (`2.10` becomes `2.1`, `True` becomes `true`), not preserved byte for byte; a nested structure
+/// is an error, because flattening it would invent a notation the author did not write.
 fn scalar(value: &yaml_serde::Value, path: &Path, key: &str) -> Result<String> {
     match value {
         yaml_serde::Value::String(text) => Ok(text.clone()),
@@ -358,7 +353,7 @@ const WORKERS: usize = 4;
 ///
 /// The results come back in the order the entries were given, so two runs of the same directory agree
 /// about which error they report first.
-fn read_in_parallel(manifests: &[(PathBuf, String)]) -> Vec<Entry> {
+fn read_in_parallel(manifests: &[PathBuf]) -> Vec<Entry> {
     let chunk = manifests.len().div_ceil(WORKERS.min(manifests.len()));
     // Every slot is written once and the scope waits for every worker, so the initial value is never
     // read; a panicking worker unwinds the whole call rather than leaving a gap.
@@ -367,8 +362,8 @@ fn read_in_parallel(manifests: &[(PathBuf, String)]) -> Vec<Entry> {
     std::thread::scope(|scope| {
         for (group, results) in manifests.chunks(chunk).zip(slots.chunks_mut(chunk)) {
             scope.spawn(move || {
-                for (slot, (path, name)) in results.iter_mut().zip(group) {
-                    *slot = read_one(path, name);
+                for (slot, path) in results.iter_mut().zip(group) {
+                    *slot = read_one(path);
                 }
             });
         }
@@ -380,12 +375,19 @@ fn read_in_parallel(manifests: &[(PathBuf, String)]) -> Vec<Entry> {
 /// What one entry turns into.
 /// `Ok(None)` when the directory holds no entry point: a root may keep a `README` or a `scripts/`
 /// beside its skills, and those are not skills.
-fn read_one(path: &Path, name: &str) -> Entry {
+fn read_one(path: &Path) -> Entry {
     let manifest = path.join(ENTRY);
-    match read_capped(&manifest)? {
-        Some(source) => parse(name, path, &source).map(Some),
-        None => Ok(None),
-    }
+    let Some(source) = read_capped(&manifest)? else {
+        return Ok(None);
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err(Error::invalid(format!(
+            "{}: a skill directory name is not valid UTF-8",
+            path.display()
+        ))
+        .at("directory"));
+    };
+    parse(name, path, &source).map(Some)
 }
 
 /// Read a file, up to one byte past the limit.
@@ -428,14 +430,23 @@ fn read_capped(manifest: &Path) -> Result<Option<String>> {
 /// and joining the working directory is exactly the right reading of it. There, the question was
 /// whether the path escapes; here it is whether the path is complete.
 pub(super) fn absolute(root: PathBuf) -> Result<PathBuf> {
-    if root.is_absolute() {
-        return Ok(root);
+    let root = if root.is_absolute() {
+        root
+    } else {
+        std::env::current_dir()
+            .map_err(|error| {
+                Error::invalid(format!("cannot resolve the skills root: {error}")).at("directory")
+            })?
+            .join(root)
+    };
+    if root.to_str().is_none() {
+        return Err(Error::invalid(format!(
+            "the skills root {} is not valid UTF-8",
+            root.display()
+        ))
+        .at("directory"));
     }
-    Ok(std::env::current_dir()
-        .map_err(|error| {
-            Error::invalid(format!("cannot resolve the skills root: {error}")).at("directory")
-        })?
-        .join(root))
+    Ok(root)
 }
 
 /// A filesystem failure, with the path it happened on.
@@ -446,6 +457,7 @@ pub(super) fn absolute(root: PathBuf) -> Result<PathBuf> {
 fn unreadable(what: &str, path: &Path, error: std::io::Error) -> Error {
     let kind = match error.kind() {
         std::io::ErrorKind::NotFound => ErrorKind::NotFound,
+        std::io::ErrorKind::PermissionDenied => ErrorKind::Denied,
         _ => ErrorKind::Invalid,
     };
     Error {
@@ -1089,10 +1101,65 @@ mod tests {
         );
 
         assert_eq!(directory.list().unwrap().len(), 3);
-        assert_eq!(
-            directory.search(Query::new("GAMMA")).unwrap().len(),
-            1,
-            "the query is case-insensitive"
+    }
+
+    #[test]
+    fn metadata_scalars_are_normalised_to_canonical_text() {
+        let skill = skill_of(
+            "review",
+            "name: review\ndescription: Check a diff\nmetadata:\n  version: 2.10\n  stable: True\n",
         );
+        assert_eq!(skill.meta.metadata["version"], "2.1");
+        assert_eq!(skill.meta.metadata["stable"], "true");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_skill_path_is_refused_rather_than_reported_lossily() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"/srv/\xff/review"));
+        let error = parse(
+            "review",
+            path,
+            &skill_md("name: review\ndescription: Check a diff\n"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("directory"));
+        assert!(error.message.contains("UTF-8"), "{}", error.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_root_is_refused_rather_than_read_lossily() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = PathBuf::from(OsString::from_vec(b"/\xff/skills".to_vec()));
+        let error = absolute(root).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("directory"));
+        assert!(error.message.contains("UTF-8"), "{}", error.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permission_denied_manifest_is_denied_rather_than_invalid() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = Root::new();
+        root.write(
+            "review/SKILL.md",
+            &skill_md("name: review\ndescription: Check a diff\n"),
+        );
+        let manifest = root.0.join("review/SKILL.md");
+        let original = fs::metadata(&manifest).unwrap().permissions();
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000)).unwrap();
+        let error = Directory::open(&root.0).unwrap_err();
+        fs::set_permissions(&manifest, original).unwrap();
+        assert_eq!(error.kind, ErrorKind::Denied, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("directory"));
     }
 }

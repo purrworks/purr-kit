@@ -149,7 +149,9 @@ named here because a caller who assumed it is the one it would surprise:
   machine.
 - **A pty, a deadline and a disk ceiling are still the far host's to refuse.** The protocol carries
   the same `SessionSpec` and `Confine` the in-process hosts take, so a session the endpoint's host
-  cannot run is refused there, with the same `kind` a local caller would see.
+  cannot run is refused there, with the same `kind` a local caller would see. `Enforcement::deadline`
+  is the central gate for a boundary deadline; the hosts this crate ships leave it `false` and the
+  central check refuses `ExecPolicy::timeout_millis` before opening anything.
 
 The capabilities a `Remote` reports are the endpoint's own, fetched once when it connects: the
 `Backend` trait asks for them synchronously and `Sandbox::open` asks before `open`, which is why
@@ -166,7 +168,12 @@ is the same page the in-process hosts return — chunks, the cursor past them, `
 `tail_lost` and `eof` — and a page larger than one answer's 64 KiB is refused by the encoder rather
 than split by the transport, because the reader's cursor is the only thing that says what it has
 seen. `wait` polls the session's state with a short backoff, because the seam has no watch channel
-to subscribe to over a wire.
+to subscribe to over a wire. A wait that fails on the endpoint is recorded as a terminal `failure`
+in the session state rather than left absent, so the client reports why the exit could not be
+collected instead of polling a session that is no longer running forever. An ended session stays
+readable through the output route until its client closes it; the endpoint bounds retained
+tombstones to 64 and prunes the oldest endings past that so a client that never closes cannot hold
+every log the endpoint produced.
 
 ## Serving one
 
@@ -177,5 +184,7 @@ through it stay reachable from later connections until they are closed or the en
 The listener, the accept loop, TLS and signals are therefore the application's, and so is a Unix
 socket's peer credentials, because the endpoint is given bytes and no peer. A deployed endpoint is
 authenticated by the gateway in front of it; `Credential` is for a client on the same machine, by a
-loopback token or a socket's peer credentials. [examples/serve](../examples/serve/) writes the accept
-loop out once: socket hygiene, one identity per peer, and shutdown.
+loopback token or a socket's peer credentials. `tests/remote_ownership.rs` pins the socket-peer
+identity step and the rule that stopping the accept loop does not stop sessions already running.
+[examples/serve](../examples/serve/) writes the accept loop out once: socket hygiene, one identity
+per peer, and shutdown.

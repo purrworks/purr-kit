@@ -530,8 +530,17 @@ impl Driver {
     }
 
     /// The headers every request carries.
+    ///
+    /// Custom headers go first, then the credential and attribution headers this configuration
+    /// owns. A gateway header may add a routing hint; it may not replace the credential, the
+    /// organisation, the project or the request builder's framing headers.
     fn header_map(&self) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
+        for (name, value) in &self.config.headers {
+            insert(&mut headers, name, value)?;
+        }
+        headers.remove("accept");
+        headers.remove("content-type");
         let (name, value) = self.config.auth.header();
         insert(&mut headers, name, &value)?;
         if let Some(organization) = &self.config.extra.organization {
@@ -539,9 +548,6 @@ impl Driver {
         }
         if let Some(project) = &self.config.extra.project {
             insert(&mut headers, "openai-project", project)?;
-        }
-        for (name, value) in &self.config.headers {
-            insert(&mut headers, name, value)?;
         }
         Ok(headers)
     }

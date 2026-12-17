@@ -19,6 +19,8 @@ pub use boundary::{BoundaryAnswer, BoundaryRequest};
 pub use capability::CapabilityReport;
 pub use credential::Credential;
 pub use failure::Failure;
+#[cfg(any(feature = "sandbox-remote", test))]
+pub(crate) use output::MAX_ENCODED_BYTES;
 pub use output::{OutputPage, WireChunk, WireStream};
 pub use session::{SessionAnswer, SessionRequest, SessionState};
 

@@ -219,7 +219,8 @@ fn main() {
             &format!("stream {count} delta frames"),
             time(20, || {
                 let mut assembler =
-                    purr_kit::inference::driver::openai::stream_assembler_for_bench(vendor);
+                    purr_kit::inference::driver::openai::stream_assembler_for_bench(vendor)
+                        .expect("assembler");
                 for frame in &frames {
                     black_box(assembler.apply_for_bench(frame).expect("frame"));
                 }
@@ -239,7 +240,8 @@ fn main() {
     }
 
     // A tool call split across frames, which is where the index mapping is load-bearing.
-    let mut assembler = purr_kit::inference::driver::openai::stream_assembler_for_bench(vendor);
+    let mut assembler =
+        purr_kit::inference::driver::openai::stream_assembler_for_bench(vendor).expect("assembler");
     for (sequence, mut event) in [
         json!({"type": "response.output_item.added", "output_index": 0,
                "item": {"type": "function_call", "call_id": "call_1", "name": "read"}}),
@@ -265,7 +267,8 @@ fn main() {
         "stream one tool call split across three frames",
         time(20, || {
             let mut assembler =
-                purr_kit::inference::driver::openai::stream_assembler_for_bench(vendor);
+                purr_kit::inference::driver::openai::stream_assembler_for_bench(vendor)
+                    .expect("assembler");
             for frame in [
                 json!({"type": "response.output_item.added", "sequence_number": 1, "output_index": 0,
                        "item": {"type": "function_call", "call_id": "call_1", "name": "read"}}),

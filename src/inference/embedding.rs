@@ -36,15 +36,22 @@ impl EmbedResponse {
     ///
     /// # Errors
     ///
-    /// A broken breakdown, or a response that does not answer each document once.
+    /// A broken breakdown, or a response that does not answer each document once. The count
+    /// mismatch is [`crate::ErrorKind::Unusable`], the same kind
+    /// [`DecisionResponse::validate`](crate::inference::DecisionResponse::validate) uses for a wrong number of
+    /// verdicts: the provider's answer disagrees with the request rather than the crate having a
+    /// bug.
     pub fn validate(&self, expected: usize) -> crate::error::Result<()> {
         self.outcome.validate()?;
         if self.vectors.len() != expected {
-            return Err(crate::error::Error::internal(format!(
-                "{} documents were embedded into {} vectors",
-                expected,
-                self.vectors.len()
-            ))
+            return Err(crate::error::Error::new(
+                crate::ErrorKind::Unusable,
+                format!(
+                    "{} documents were embedded into {} vectors",
+                    expected,
+                    self.vectors.len()
+                ),
+            )
             .at("vectors"));
         }
         Ok(())

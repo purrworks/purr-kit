@@ -399,6 +399,10 @@ async fn a_native_refusal_keeps_its_kind_and_the_delay_it_named() {
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Budget);
     assert_eq!(error.retry_after_millis, Some(5_000));
+    assert!(
+        error.is_retryable(),
+        "a 429 that named a delay is retryable, unlike a spent quota"
+    );
     assert!(error.message.contains("r1"), "{error:?}");
     server.join().unwrap();
 }
@@ -1258,4 +1262,40 @@ async fn a_transcription_stream_emits_text_and_collects_annotations() {
         Part::Data { value, .. } if value["annotations"].as_array().is_some_and(|items| items.len() == 1)
     )));
     server.join().unwrap();
+}
+
+#[test]
+fn instructions_alone_are_not_a_conversation() {
+    let request = ModelRequest {
+        messages: std::sync::Arc::from(Vec::new()),
+        instructions: Some(std::sync::Arc::new(Content::text("be helpful"))),
+        ..ModelRequest::default()
+    };
+    let error = crate::inference::driver::dashscope::generation::build(
+        &ModelRef::new("dashscope/qwen-plus").unwrap(),
+        &request,
+        &Config::default(),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("messages"));
+}
+
+#[test]
+fn custom_framing_headers_are_dropped_rather_than_colliding_with_the_route() {
+    let config = Config {
+        auth: Auth::Bearer("k".to_owned()),
+        headers: BTreeMap::from([
+            ("accept".to_owned(), "text/plain".to_owned()),
+            ("content-type".to_owned(), "text/plain".to_owned()),
+            ("x-gateway".to_owned(), "yes".to_owned()),
+        ]),
+        ..Config::default()
+    };
+    let driver = DashScope::new(config).unwrap();
+    let headers = driver.headers(false).unwrap();
+    assert!(headers.get("accept").is_none(), "{headers:?}");
+    assert!(headers.get("content-type").is_none(), "{headers:?}");
+    assert_eq!(headers["x-gateway"], "yes");
 }

@@ -13,7 +13,7 @@ use super::options::{
 };
 use crate::error::{Error, Result};
 use crate::inference::driver::openai::config::Config;
-use crate::inference::{ModelRef, ModelRequest};
+use crate::inference::{ModelRef, ModelRequest, ProviderOptions};
 use crate::message::{MediaSource, Message, Part, Role};
 
 /// A speech body, and the sentence it was built from.
@@ -75,6 +75,20 @@ pub(crate) fn speech_request(
     options: &AudioSpeechOptions,
 ) -> Result<PreparedSpeech> {
     crate::inference::driver::model::check_model(model, config.vendor())?;
+    if let Voice::Custom(id) = &options.voice
+        && id.is_empty()
+    {
+        return Err(Error::invalid("a custom voice id cannot be empty")
+            .at(format!("options.{}.voice", AudioSpeechOptions::ID)));
+    }
+    if let Some(speed) = options.speed
+        && (!speed.is_finite() || !(0.25..=4.0).contains(&speed))
+    {
+        return Err(
+            Error::invalid("speed must be a finite number between 0.25 and 4.0")
+                .at(format!("options.{}.speed", AudioSpeechOptions::ID)),
+        );
+    }
     let prompt = prompt_of(&request.messages)?;
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(model.name()));
@@ -160,7 +174,15 @@ pub(crate) fn recording_of(messages: &[Message]) -> Result<Recording<'_>> {
             .at(at));
         };
         let (bytes, media_type) = match source {
-            MediaSource::Inline { media_type, bytes } => (bytes.as_slice(), media_type.as_str()),
+            MediaSource::Inline { media_type, bytes } => {
+                if bytes.is_empty() {
+                    return Err(
+                        Error::invalid("a transcription recording carries no audio bytes")
+                            .at(at.clone()),
+                    );
+                }
+                (bytes.as_slice(), media_type.as_str())
+            }
             MediaSource::Url { .. } => {
                 return Err(Error::unsupported(
                     "a transcription uploads bytes; fetching a URL would be a second network door \
@@ -212,6 +234,16 @@ pub(crate) fn transcription_request(
              TranscriptionResponseFormat::VerboseJson, or drop the granularities",
         )
         .at("options.openai/audio-transcription.timestamp_granularities"));
+    }
+    if let Some(temperature) = options.temperature
+        && (!temperature.is_finite() || !(0.0..=1.0).contains(&temperature))
+    {
+        return Err(
+            Error::invalid("temperature must be a finite number between 0 and 1").at(format!(
+                "options.{}.temperature",
+                AudioTranscriptionOptions::ID
+            )),
+        );
     }
     let recording = recording_of(&request.messages)?;
     let file = reqwest::multipart::Part::bytes(recording.bytes.to_owned())

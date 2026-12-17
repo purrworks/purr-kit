@@ -119,10 +119,9 @@ fn an_empty_message_is_refused() {
         content: Content::default(),
         metadata: None,
     };
-    assert!(
-        message.validate().is_err(),
-        "a provider answers this with a 400"
-    );
+    let error = message.validate().unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("content"));
 }
 
 #[test]
@@ -138,7 +137,8 @@ fn a_part_must_appear_under_the_role_that_can_say_it() {
         }]),
         metadata: None,
     };
-    assert!(call.validate().is_err(), "a user cannot issue a tool call");
+    let error = call.validate().unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
 
     let result = Message {
         role: Role::User,
@@ -147,10 +147,108 @@ fn a_part_must_appear_under_the_role_that_can_say_it() {
         }]),
         metadata: None,
     };
-    assert!(
-        result.validate().is_err(),
-        "a tool result needs the tool role"
-    );
+    let error = result.validate().unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+}
+
+#[test]
+fn a_reasoning_part_belongs_only_in_an_assistant_message() {
+    let message = Message {
+        role: Role::User,
+        content: Content::new([Part::Reasoning {
+            text: "thinking".to_owned(),
+            signature: None,
+            id: None,
+            source: None,
+        }]),
+        metadata: None,
+    };
+    let error = message.validate().unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+}
+
+#[test]
+fn a_tool_call_or_result_needs_a_non_empty_id() {
+    let call = Message {
+        role: Role::Assistant,
+        content: Content::new([Part::ToolCall {
+            call: crate::ToolCall {
+                id: String::new(),
+                name: ToolName::new("read").unwrap(),
+                arguments: ToolArguments::empty(),
+            },
+        }]),
+        metadata: None,
+    };
+    let error = call.validate().unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("content[0].id"));
+
+    let result = Message {
+        role: Role::Tool,
+        content: Content::new([Part::ToolResult {
+            result: crate::ToolResult::ok("", Content::text("ok")),
+        }]),
+        metadata: None,
+    };
+    let error = result.validate().unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("content[0].call_id"));
+}
+
+#[test]
+fn two_calls_in_one_message_cannot_share_an_id() {
+    let message = Message {
+        role: Role::Assistant,
+        content: Content::new([call("c1", "read"), call("c1", "read")]),
+        metadata: None,
+    };
+    let error = message.validate().unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("content[1].id"));
+
+    // The same id used again after the earlier call was answered is allowed.
+    let messages = vec![
+        Message {
+            role: Role::Assistant,
+            content: Content::new([call("c1", "read")]),
+            metadata: None,
+        },
+        Message {
+            role: Role::Tool,
+            content: Content::new([result("c1")]),
+            metadata: None,
+        },
+        Message {
+            role: Role::Assistant,
+            content: Content::new([call("c1", "read")]),
+            metadata: None,
+        },
+        Message {
+            role: Role::Tool,
+            content: Content::new([result("c1")]),
+            metadata: None,
+        },
+    ];
+    assert!(validate_well_formed(&messages).is_ok());
+}
+
+#[test]
+fn a_tool_message_carries_results_and_not_prose() {
+    let message = Message {
+        role: Role::Tool,
+        content: Content::new([
+            Part::ToolResult {
+                result: crate::ToolResult::ok("c1", Content::text("ok")),
+            },
+            Part::Text {
+                text: "extra prose".to_owned(),
+            },
+        ]),
+        metadata: None,
+    };
+    let error = message.validate().unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("content[1]"));
 }
 
 #[test]
@@ -160,13 +258,22 @@ fn a_tool_message_needs_a_result() {
         content: Content::text("just prose"),
         metadata: None,
     };
-    assert!(message.validate().is_err());
+    let error = message.validate().unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
 }
 
 #[test]
 fn metadata_round_trips_and_stays_out_of_the_payload_when_empty() {
     let plain = Message::user("hi");
     let json = serde_json::to_string(&plain).unwrap();
+    assert!(!json.contains("metadata"), "{json}");
+
+    // `Some(Metadata::default())` says exactly what `None` says, so it is not written either.
+    let empty = Message {
+        metadata: Some(Metadata::default()),
+        ..Message::user("hi")
+    };
+    let json = serde_json::to_string(&empty).unwrap();
     assert!(!json.contains("metadata"), "{json}");
 
     let annotated = Message {
@@ -230,6 +337,7 @@ fn an_unanswered_call_is_refused_with_its_id() {
     ];
     let error = validate_well_formed(&messages).unwrap_err();
     assert!(error.message.contains("c1"), "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("messages[1]"));
 }
 
 #[test]
@@ -244,6 +352,7 @@ fn a_result_for_a_call_that_never_happened_is_refused() {
     ];
     let error = validate_well_formed(&messages).unwrap_err();
     assert!(error.message.contains("ghost"), "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("messages[1].content[0]"));
 }
 
 #[test]
@@ -257,7 +366,8 @@ fn a_user_turn_before_the_answers_is_refused() {
         },
         Message::user("never mind"),
     ];
-    assert!(validate_well_formed(&messages).is_err());
+    let error = validate_well_formed(&messages).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("messages[2]"));
 }
 
 #[test]
@@ -274,7 +384,8 @@ fn a_second_assistant_turn_cannot_open_while_calls_are_pending() {
             metadata: None,
         },
     ];
-    assert!(validate_well_formed(&messages).is_err());
+    let error = validate_well_formed(&messages).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("messages[1]"));
 }
 
 #[test]
@@ -300,10 +411,12 @@ fn assistant_prose_or_reasoning_cannot_open_while_calls_are_pending() {
                 metadata: None,
             },
         ];
+        let error = validate_well_formed(&messages).unwrap_err();
         assert!(
-            validate_well_formed(&messages).is_err(),
-            "an assistant turn opened while c1 was unanswered"
+            error.message.contains("unanswered"),
+            "an assistant turn opened while c1 was unanswered: {error:?}"
         );
+        assert_eq!(error.field.as_deref(), Some("messages[1]"));
     }
 }
 
@@ -319,6 +432,7 @@ fn a_tool_the_caller_does_not_offer_is_refused_by_name() {
     ];
     let error = validate_callable(&messages, |name| name == "read").unwrap_err();
     assert!(error.message.contains("shell"), "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("messages[1].content[0]"));
     assert!(validate_callable(&messages, |_| true).is_ok());
 }
 
@@ -358,11 +472,23 @@ fn arguments_keep_the_bytes_they_arrived_with() {
 }
 
 #[test]
+fn a_decode_that_does_not_fit_the_target_names_arguments() {
+    let arguments = ToolArguments::new(r#"{"path":"/a"}"#).unwrap();
+    let error = arguments
+        .decode::<std::collections::BTreeMap<String, u64>>()
+        .unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("arguments"));
+}
+
+#[test]
 fn arguments_must_be_a_json_object() {
-    assert!(ToolArguments::new("not json").is_err());
+    let error = ToolArguments::new("not json").unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("arguments"));
     let error = ToolArguments::new("[1, 2]").unwrap_err();
     assert_eq!(error.field.as_deref(), Some("arguments"));
-    assert!(ToolArguments::default().raw() == "{}");
+    assert_eq!(ToolArguments::default().raw(), "{}");
 }
 
 #[test]
@@ -389,4 +515,65 @@ fn a_tool_call_with_non_object_arguments_does_not_deserialize() {
     let parsed: ToolCall =
         serde_json::from_str(r#"{"id":"c1","name":"ping","arguments":{}}"#).unwrap();
     assert_eq!(parsed.arguments.raw(), "{}");
+}
+
+#[test]
+fn tool_name_accepts_the_provider_alphabet_and_refuses_the_rest() {
+    let boundary = "a".repeat(128);
+    assert_eq!(ToolName::new(&boundary).unwrap().as_str(), boundary);
+    for accepted in ["read", "read_file", "read-file", "Read2"] {
+        assert_eq!(ToolName::new(accepted).unwrap().as_str(), accepted);
+    }
+    for refused in [
+        "",
+        &"a".repeat(129),
+        "read file",
+        "read\tfile",
+        "read\nfile",
+        "read.file",
+        "read/file",
+        "read:file",
+        "read?",
+        "工具",
+    ] {
+        let error = ToolName::new(refused).unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Invalid, "{refused:?}");
+        assert_eq!(error.field.as_deref(), Some("name"), "{refused:?}");
+    }
+}
+
+#[test]
+fn a_tool_definition_defaults_to_an_object_schema_and_refuses_another() {
+    let parsed: ToolDefinition =
+        serde_json::from_str(r#"{"name":"read","description":"reads a file"}"#).unwrap();
+    assert_eq!(parsed.input_schema, serde_json::json!({}));
+    assert!(parsed.validate().is_ok());
+
+    let mut definition = parsed;
+    definition.input_schema = serde_json::json!(["not", "an", "object"]);
+    let error = definition.validate().unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("input_schema"));
+}
+
+#[test]
+fn content_reports_its_tool_calls_in_order_and_whether_it_is_empty() {
+    let empty = Content::default();
+    assert!(empty.is_empty());
+    assert!(empty.tool_calls().is_empty());
+
+    let content = Content::new([
+        Part::Text {
+            text: "first".to_owned(),
+        },
+        call("c1", "read"),
+        call("c2", "write"),
+    ]);
+    assert!(!content.is_empty());
+    let ids: Vec<&str> = content
+        .tool_calls()
+        .into_iter()
+        .map(|call| call.id.as_str())
+        .collect();
+    assert_eq!(ids, ["c1", "c2"]);
 }

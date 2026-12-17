@@ -68,8 +68,10 @@ impl Assembler {
 
     /// `[DONE]` ends a transcript even when the last frame named no finish reason.
     pub(crate) fn done(&mut self) -> Result<()> {
-        if !self.settled() {
-            self.settle(&Value::Null)?;
+        if !self.settled()
+            && let Err(error) = self.settle(&Value::Null)
+        {
+            return Err(self.remember(error));
         }
         Ok(())
     }
@@ -422,5 +424,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn a_done_marker_whose_settle_fails_keeps_the_failure_for_result() {
+        let mut assembler = assembler();
+        let error = assembler.done().unwrap_err();
+        assert_ne!(error.kind, ErrorKind::Truncated, "{error:?}");
+        assert_eq!(assembler.result().unwrap_err(), error);
     }
 }

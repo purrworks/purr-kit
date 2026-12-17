@@ -46,6 +46,8 @@ struct Calls {
     hold_start: AtomicBool,
     starting: Notify,
     start_released: Gate,
+    /// Makes the next `wait` fail, so a failed exit collection can be observed over the wire.
+    fail_wait: AtomicBool,
 }
 
 /// A semaphore with no permits, which `Default` does not give and a test wants.
@@ -72,6 +74,7 @@ impl Backend for Fake {
                 memory_cap: true,
                 cpu_cap: true,
                 disk_cap: true,
+                deadline: true,
                 ..Enforcement::default()
             },
             features: SessionFeatures {
@@ -189,6 +192,13 @@ impl Session for FakeSession {
     }
 
     async fn wait(&self) -> Result<SessionExit> {
+        if self.calls.fail_wait.load(Ordering::Relaxed) {
+            return Err(crate::error::Error::new(
+                crate::ErrorKind::Unavailable,
+                "the fake host could not collect the exit",
+            )
+            .at("wait"));
+        }
         Ok(SessionExit {
             code: Some(0),
             signal: None,
@@ -1384,4 +1394,137 @@ async fn a_session_owner_stays_the_identity_stamped_at_registration() {
     // A still reaches its own session through the stamped owner.
     let allowed = call_as(&endpoint, a, &request("GET", "/v1/sessions/sess", "")).await;
     assert_eq!(status(&allowed), 200, "{allowed}");
+}
+
+#[tokio::test]
+async fn a_failed_wait_is_terminal_and_reports_the_failure() {
+    let (endpoint, calls) = endpoint();
+    calls.fail_wait.store(true, Ordering::Relaxed);
+    open(&endpoint, "build").await;
+    assert_eq!(status(&start(&endpoint, "build", "broken-wait").await), 200);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = call(&endpoint, &request("GET", "/v1/sessions/broken-wait", "")).await;
+        let state: crate::sandbox::proto::SessionState =
+            serde_json::from_str(body(&response)).unwrap();
+        if let Some(failure) = state.failure {
+            assert!(!state.running, "a failed wait is not still running");
+            assert!(state.exit.is_none(), "no exit was fabricated");
+            assert_eq!(failure.kind, "unavailable");
+            assert_eq!(failure.field.as_deref(), Some("wait"));
+            assert!(failure.message.contains("could not collect"), "{failure:?}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a session whose wait failed stayed reported as running"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The id comes free because the failure is terminal, like an exit.
+    assert_eq!(status(&start(&endpoint, "build", "broken-wait").await), 200);
+}
+
+#[tokio::test]
+async fn ended_sessions_are_retained_up_to_the_bound_and_then_pruned() {
+    let (endpoint, _) = endpoint();
+    open(&endpoint, "build").await;
+    let total = crate::sandbox::serve::state::MAX_ENDED_SESSIONS + 1;
+    for index in 0..total {
+        let id = format!("kept-{index:03}");
+        assert_eq!(status(&start(&endpoint, "build", &id).await), 200);
+        wait_for_exit(&endpoint, &id).await;
+    }
+
+    let oldest = call(&endpoint, &request("GET", "/v1/sessions/kept-000", "")).await;
+    assert_eq!(
+        status(&oldest),
+        404,
+        "the oldest ended session was pruned once the bound was passed"
+    );
+    let newest_id = format!("kept-{:03}", total - 1);
+    let newest = call(
+        &endpoint,
+        &request("GET", &format!("/v1/sessions/{newest_id}"), ""),
+    )
+    .await;
+    assert_eq!(status(&newest), 200);
+    let state: crate::sandbox::proto::SessionState = serde_json::from_str(body(&newest)).unwrap();
+    assert!(state.exit.is_some());
+}
+
+#[tokio::test]
+async fn a_path_with_an_empty_segment_is_not_a_route() {
+    let (endpoint, _) = endpoint();
+    for path in [
+        "//v1/capabilities",
+        "/v1//capabilities",
+        "/v1/sessions//first",
+    ] {
+        let response = call(&endpoint, &request("GET", path, "")).await;
+        assert_eq!(status(&response), 404, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn ids_that_are_not_one_safe_segment_are_refused() {
+    let (endpoint, calls) = endpoint();
+    for id in ["", ".", "..", "a/b", "bad id", &"x".repeat(129)] {
+        let response = open(&endpoint, id).await;
+        assert_eq!(status(&response), 400, "{id:?}");
+        let refused = failure(&response);
+        assert_eq!(refused.kind, "invalid", "{id:?}");
+        assert_eq!(refused.field.as_deref(), Some("id"), "{id:?}");
+    }
+    assert!(calls.boundaries.lock().unwrap().is_empty());
+
+    open(&endpoint, "build").await;
+    for id in [".", "a/b", "bad id"] {
+        let response = start(&endpoint, "build", id).await;
+        assert_eq!(status(&response), 400, "{id:?}");
+        assert_eq!(failure(&response).field.as_deref(), Some("id"));
+    }
+}
+
+#[tokio::test]
+async fn a_request_body_past_the_limit_is_refused_with_413() {
+    let (endpoint, calls) = endpoint();
+    let body = "x".repeat(1_100_000);
+    let request = request("POST", "/v1/boundaries", &body);
+    let (mut client, server) = duplex(2 * 1024 * 1024);
+    let serving = tokio::spawn({
+        let endpoint = Arc::clone(&endpoint);
+        async move { endpoint.serve(server).await }
+    });
+    client.write_all(request.as_bytes()).await.unwrap();
+    client.flush().await.unwrap();
+    let response = read_response(&mut client).await;
+    serving.abort();
+    let _ = serving.await;
+
+    assert_eq!(status(&response), 413);
+    let refused = failure(&response);
+    assert_eq!(refused.kind, "invalid");
+    assert_eq!(refused.field.as_deref(), Some("body"));
+    assert!(calls.boundaries.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_output_query_numbers_are_refused() {
+    let (endpoint, _) = endpoint();
+    open(&endpoint, "build").await;
+    start(&endpoint, "build", "first").await;
+    for (query, field) in [("after=soon", "after"), ("max=-1", "max")] {
+        let response = call(
+            &endpoint,
+            &request("GET", &format!("/v1/sessions/first/output?{query}"), ""),
+        )
+        .await;
+        assert_eq!(status(&response), 400, "{query}");
+        let refused = failure(&response);
+        assert_eq!(refused.kind, "invalid", "{query}");
+        assert_eq!(refused.field.as_deref(), Some(field), "{query}");
+    }
 }

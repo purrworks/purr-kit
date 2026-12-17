@@ -61,6 +61,9 @@ fn module_of(path: &Path) -> Option<String> {
 /// name `tool` is a design decision, and adding it here is how the next change hears about it.
 fn may_not_name(module: &str) -> &'static [&'static str] {
     match module {
+        // The bottom of the error vocabulary. It names no message, mechanism or ranker: every layer
+        // above carries an Error, and an edge back up would make the value layer depend on its users.
+        "error" => &["inference", "message", "sandbox", "search", "skill", "tool"],
         // The bottom of the value layer. Naming any mechanism here is where a cycle starts: the
         // mechanism needs a message, and the message would need the mechanism.
         "message" => &["inference", "sandbox", "skill", "tool"],

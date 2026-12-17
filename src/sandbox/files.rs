@@ -20,7 +20,10 @@ pub struct Files {
 }
 
 impl Files {
-    /// No reads beyond what the process needs to start, no writes at all.
+    /// Reads everywhere, writes nowhere.
+    ///
+    /// An empty read list means "all" for [`Files::read`], so this is the whole host readable and no
+    /// write allowed; a narrower readable set names its roots itself with `read_only: true`.
     #[must_use]
     pub fn read_only() -> Self {
         Self {

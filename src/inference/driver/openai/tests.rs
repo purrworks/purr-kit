@@ -271,3 +271,22 @@ fn a_config_debug_form_still_hides_the_key_after_a_driver_was_built() {
     let printed = format!("{built:?}");
     assert!(!printed.contains("sk-never-print"), "{printed}");
 }
+
+#[test]
+fn a_custom_header_cannot_replace_the_credential_or_attribution() {
+    let mut config = Config::new(Auth::Bearer("sk-1".to_owned()), Extra::default());
+    config.extra.organization = Some("org-1".to_owned());
+    config
+        .headers
+        .insert("authorization".to_owned(), "Bearer wrong".to_owned());
+    config
+        .headers
+        .insert("openai-organization".to_owned(), "org-wrong".to_owned());
+    config
+        .headers
+        .insert("accept".to_owned(), "text/plain".to_owned());
+    let headers = Driver::new(config).unwrap().header_map().unwrap();
+    assert_eq!(headers["authorization"], "Bearer sk-1");
+    assert_eq!(headers["openai-organization"], "org-1");
+    assert!(headers.get("accept").is_none(), "{headers:?}");
+}

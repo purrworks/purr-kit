@@ -145,6 +145,19 @@ impl Backend for Bwrap {
         // the first command. The same call also refuses a write set outside its read set.
         let files = confine.files.normalized()?;
         self.profile.mounts(&files)?;
+        // bwrap binds each named root, and binding a root that does not exist fails when the session
+        // starts. Refusing it at open names the field where the boundary was declared instead.
+        for (field, roots) in [("files.read", &files.read), ("files.write", &files.write)] {
+            if let Some(root) = roots
+                .iter()
+                .find(|root| !std::path::Path::new(root).exists())
+            {
+                return Err(Error::invalid(format!(
+                    "Confine::{field} names {root:?}, which does not exist"
+                ))
+                .at(field));
+            }
+        }
         // The namespace probe is the same one a real session asks for, so a host that can start
         // bwrap but cannot open the namespaces fails here rather than on the first command.
         probe(&self.profile.binary, confine.net.mode).await?;

@@ -71,10 +71,10 @@ pub(crate) fn build(
         .cloned()
         .ok_or_else(|| Error::invalid("an image call needs its own options").at("options"))?;
     let mut wires = Vec::with_capacity(images.len());
-    for (index, source) in images.iter().enumerate() {
+    for (part_index, source) in &images {
         wires.push(media::wire_image(
             source,
-            &format!("messages[0].content[{index}]"),
+            &format!("messages[0].content[{part_index}]"),
         )?);
     }
     check_shape(&prompt, &images, &options, streaming)?;
@@ -162,8 +162,8 @@ pub(crate) fn build(
     })
 }
 
-/// The one user turn: exactly one prompt, plus reference images when it is an edit.
-fn conversation(request: &ModelRequest) -> Result<(String, Vec<MediaSource>)> {
+/// The one user turn: exactly one prompt, plus reference images with their content coordinates.
+fn conversation(request: &ModelRequest) -> Result<(String, Vec<(usize, MediaSource)>)> {
     if request.instructions.is_some() {
         return Err(
             Error::invalid("an image operation has no instructions field").at("instructions"),
@@ -200,7 +200,7 @@ fn conversation(request: &ModelRequest) -> Result<(String, Vec<MediaSource>)> {
                 }
                 prompt = Some(text.clone());
             }
-            Part::Image { source } => images.push(source.clone()),
+            Part::Image { source } => images.push((index, source.clone())),
             other => {
                 return Err(Error::unsupported(format!(
                     "an image operation carries a prompt and reference pictures, not a {:?} part",
@@ -219,7 +219,7 @@ fn conversation(request: &ModelRequest) -> Result<(String, Vec<MediaSource>)> {
 /// Every rule the typed options and the conversation must agree on.
 fn check_shape(
     prompt: &str,
-    images: &[MediaSource],
+    images: &[(usize, MediaSource)],
     options: &ImagesOptions,
     streaming: bool,
 ) -> Result<()> {
@@ -717,5 +717,23 @@ mod tests {
         // measured against.
         let error = build(&model(), &request, &config(), false).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn an_image_error_names_its_content_coordinate_after_the_prompt() {
+        let request = request(Content::new([
+            Part::Text {
+                text: "make it winter".to_owned(),
+            },
+            Part::Image {
+                source: crate::message::MediaSource::Inline {
+                    media_type: "application/octet-stream".to_owned(),
+                    bytes: vec![1, 2, 3],
+                },
+            },
+        ]));
+        let error = build(&model(), &request, &config(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("messages[0].content[1]"));
     }
 }

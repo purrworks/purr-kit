@@ -25,6 +25,7 @@ pub(crate) fn status_error(status: u16, body: &str) -> Error {
                 value["base_resp"]["status_msg"].as_str(),
                 value["trace_id"].as_str(),
                 "the provider reported a failure",
+                Some(status),
             );
         }
         if let Some(detail) = value.get("error").filter(|detail| !detail.is_null()) {
@@ -57,6 +58,7 @@ pub(crate) fn body_error(body: &Value) -> Option<Error> {
             body["base_resp"]["status_msg"].as_str(),
             body["trace_id"].as_str(),
             "the provider reported a failure",
+            None,
         ));
     }
     match body.get("error") {
@@ -165,7 +167,16 @@ fn refused(
 }
 
 /// One `base_resp` failure.
-fn base_error(status: i64, message: Option<&str>, trace_id: Option<&str>, fallback: &str) -> Error {
+///
+/// The status is consulted after the vendor's own code, so an uncatalogued code keeps the HTTP
+/// class the host answered with rather than collapsing to `Unavailable`.
+fn base_error(
+    status: i64,
+    message: Option<&str>,
+    trace_id: Option<&str>,
+    fallback: &str,
+    http_status: Option<u16>,
+) -> Error {
     let code = status.to_string();
     let mut message = message.unwrap_or(fallback).to_owned();
     if !message.contains(&code) {
@@ -177,10 +188,10 @@ fn base_error(status: i64, message: Option<&str>, trace_id: Option<&str>, fallba
     {
         message.push_str(&format!(" (trace_id: {trace_id})"));
     }
-    Error::new(
-        kind_of_code(&code).unwrap_or(ErrorKind::Unavailable),
-        message,
-    )
+    let kind = kind_of_code(&code)
+        .or_else(|| http_status.map(kind_of_status))
+        .unwrap_or(ErrorKind::Unavailable);
+    Error::new(kind, message)
 }
 
 /// A vendor code, when this crate has something to say about it.
@@ -366,5 +377,16 @@ mod tests {
         assert_eq!(embedded_code("(abc)"), None);
         assert_eq!(embedded_code("()"), None);
         assert_eq!(embedded_code("(12) trailing"), None);
+    }
+
+    #[test]
+    fn an_uncatalogued_base_resp_code_keeps_the_http_status() {
+        let body = serde_json::json!({
+            "base_resp": {"status_code": 7777, "status_msg": "something new"},
+            "trace_id": "t2"
+        });
+        let error = status_error(429, &body.to_string());
+        assert_eq!(error.kind, ErrorKind::Budget, "{error:?}");
+        assert!(error.message.contains("7777"), "{error:?}");
     }
 }

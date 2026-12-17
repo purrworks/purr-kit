@@ -52,10 +52,10 @@ impl Refresh {
 /// **outside** the lock and swapped in whole — a search already in progress never waits for it. What
 /// waits is the next read, for the duration of moving an `Arc`.
 ///
-/// Two concurrent refreshes both rebuild and the later swap wins. Neither can leave a half-built
-/// catalogue — each swaps one `Arc` — but the order of the two returned [`Refresh`] values is not
-/// something a caller can rely on: each was computed against the snapshot that was being served when it
-/// started.
+/// Two concurrent refreshes both rebuild outside the lock, and the comparison and swap happen under
+/// one write lock: the first to take it reports changes from the snapshot it replaced, and the second
+/// reports changes from the snapshot the first installed. Neither can leave a half-built catalogue,
+/// and the two reports together describe one serial chain rather than both claiming the same change.
 ///
 /// A refresh that fails keeps the previous snapshot serving. An agent whose skills failed to re-read is
 /// degraded; an agent whose skills vanished because a file was half-written is broken.
@@ -91,9 +91,15 @@ impl Live {
         // Outside the lock: a rebuild takes as long as the filesystem does, and holding the write lock
         // for it would make every reader wait on a disk.
         let next = Directory::open(&self.root)?;
-        let previous = self.snapshot();
+        // The comparison and the swap take the same write lock, so two concurrent refreshes cannot
+        // both diff against the same old snapshot and report the same change twice.
+        let mut current = self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = Arc::clone(&current);
         let refresh = difference(&previous, &next);
-        self.replace(next);
+        *current = Arc::new(next);
         Ok(refresh)
     }
 
@@ -112,13 +118,6 @@ impl Live {
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
-    }
-
-    fn replace(&self, directory: Directory) {
-        *self
-            .current
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(directory);
     }
 }
 
@@ -422,6 +421,49 @@ mod tests {
         // Rename the directory so the name agrees, and the warning goes away.
         fs::rename(root.path().join("review-copy"), root.path().join("review")).unwrap();
         assert!(live.refresh().unwrap().warnings.is_empty());
+    }
+
+    #[test]
+    fn concurrent_refreshes_report_one_serial_chain_of_changes() {
+        let root = Root::new();
+        for index in 0..64 {
+            root.write(&format!("base-{index:02}"), "Filler");
+        }
+        let live = Live::open(root.path()).unwrap();
+
+        for round in 0..20 {
+            let name = format!("new-{round:02}");
+            root.write(&name, "Appears now");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let reports = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..2)
+                    .map(|_| {
+                        let barrier = std::sync::Arc::clone(&barrier);
+                        let live = &live;
+                        scope.spawn(move || {
+                            barrier.wait();
+                            live.refresh().unwrap()
+                        })
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let reported: Vec<&str> = reports
+                .iter()
+                .flat_map(|refresh| refresh.added.iter().map(SkillName::as_str))
+                .collect();
+            let appearances = reported
+                .iter()
+                .filter(|reported| **reported == name)
+                .count();
+            assert_eq!(
+                appearances, 1,
+                "two concurrent refreshes reported {name} as added {appearances} times: {reported:?}"
+            );
+        }
     }
 
     #[test]

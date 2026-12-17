@@ -38,7 +38,10 @@ fn append(
         }
         Role::Assistant => {
             // Text and data stay in one assistant item; a tool call and a reasoning part are items of
-            // their own, and the wire has no nesting that would keep them together.
+            // their own, and the wire has no nesting that would keep them together. The order of
+            // the parts is the order of the items, so a run of prose is flushed before a call or a
+            // reasoning part and a later run starts a second assistant item rather than jumping
+            // ahead of them.
             let mut content = Vec::new();
             for (part_index, part) in message.content.0.iter().enumerate() {
                 match part {
@@ -48,18 +51,22 @@ fn append(
                     Part::Data { value, .. } => {
                         content.push(json!({"type": "input_text", "text": value.to_string()}));
                     }
-                    Part::ToolCall { call } => items.push(json!({
-                        "type": "function_call",
-                        "call_id": call.id,
-                        "name": call.name.as_str(),
-                        "arguments": call.arguments.raw(),
-                    })),
+                    Part::ToolCall { call } => {
+                        flush_assistant(items, &mut content);
+                        items.push(json!({
+                            "type": "function_call",
+                            "call_id": call.id,
+                            "name": call.name.as_str(),
+                            "arguments": call.arguments.raw(),
+                        }));
+                    }
                     Part::Reasoning {
                         text,
                         signature,
                         id,
                         ..
                     } => {
+                        flush_assistant(items, &mut content);
                         // Replay needs both halves: the id names the item and the encrypted content is
                         // its body. One without the other is a fragment the provider refuses, so it is
                         // dropped and reported rather than sent and rejected.
@@ -83,9 +90,7 @@ fn append(
                     other => return Err(cannot_carry(other, index, part_index)),
                 }
             }
-            if !content.is_empty() {
-                items.push(json!({"role": "assistant", "content": content}));
-            }
+            flush_assistant(items, &mut content);
         }
         Role::Tool => {
             for (part_index, part) in message.content.0.iter().enumerate() {
@@ -107,6 +112,16 @@ fn append(
         }
     }
     Ok(())
+}
+
+/// Emit the assistant prose accumulated so far, if any, in its own message item.
+fn flush_assistant(items: &mut Vec<Value>, content: &mut Vec<Value>) {
+    if !content.is_empty() {
+        items.push(json!({
+            "role": "assistant",
+            "content": std::mem::take(content),
+        }));
+    }
 }
 
 /// A system or user message: one item, its parts as content.

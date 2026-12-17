@@ -128,10 +128,14 @@ impl Usage {
         self.input_tokens.saturating_add(self.output_tokens)
     }
 
-    /// One meter, or zero when it was not reported.
+    /// One meter, or `None` when it was not reported.
+    ///
+    /// Absence is not zero: a call that reported an images meter of `0` returns `Some(0)`, while a
+    /// call that reported no images meter returns `None`. A counter read through this method can
+    /// therefore tell a measured zero from a missing measurement.
     #[must_use]
-    pub fn work_value(&self, kind: WorkKind) -> u64 {
-        self.work.get(&kind).copied().unwrap_or(0)
+    pub fn work_value(&self, kind: WorkKind) -> Option<u64> {
+        self.work.get(&kind).copied()
     }
 
     /// Sum the meters a budget accumulator sums.

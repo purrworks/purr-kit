@@ -45,7 +45,7 @@ pub struct ModelRequest {
 
 /// One generation call's complete result.
 ///
-/// `outcome` names the answering model rather than repeating the one that was asked for, because a
+/// `model` names the answering model rather than repeating the one that was asked for, because a
 /// fallback chain may answer with another: a record built from the request would bill a model that
 /// never ran.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,11 +60,11 @@ pub struct GenerateResponse {
     pub message: Message,
     /// Why it stopped.
     pub finish: FinishReason,
-    /// Which model actually answered, and what it spent.
+    /// The provider's receipt and what the call spent.
     ///
-    /// One value for both halves: a driver that filled them in separately is a driver that could
-    /// leave the record unable to say who answered — and under fallback the answering model is not
-    /// the requested one.
+    /// The answering model lives in [`GenerateResponse::model`], not here: a fallback decision
+    /// compares it, and an untyped receipt could not be compared. A driver fills in both from one
+    /// answer so the two cannot name different models.
     pub outcome: Outcome,
     /// Fields the provider could not honour in full.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -85,8 +85,10 @@ impl Assembler {
 
     /// `[DONE]` is an end marker for this surface; settle with whatever audio arrived.
     pub(crate) fn done(&mut self) -> Result<()> {
-        if !self.settled() {
-            self.settle()?;
+        if !self.settled()
+            && let Err(error) = self.settle()
+        {
+            return Err(self.remember(error));
         }
         Ok(())
     }
@@ -160,7 +162,7 @@ impl Assembler {
                     return Err(Error::new(
                         ErrorKind::Unusable,
                         format!(
-                            "the speech stream stopped for a reason this crate cannot carry:                              {word:?}"
+                            "the speech stream stopped for a reason this crate cannot carry: {word:?}"
                         ),
                     )
                     .at("output.finish_reason"));
@@ -731,5 +733,13 @@ mod tests {
         }
         assert_eq!(chunks, 1);
         assert!(Box::new(stream).result().is_ok());
+    }
+
+    #[test]
+    fn a_done_marker_whose_settle_fails_keeps_the_failure_for_result() {
+        let mut assembler = assembler(false);
+        let error = assembler.done().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{error:?}");
+        assert_eq!(assembler.result().unwrap_err(), error);
     }
 }

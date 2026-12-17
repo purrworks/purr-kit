@@ -7,7 +7,7 @@ use super::options::{
 };
 use crate::error::{Error, Result};
 use crate::inference::driver::openai::config::Config;
-use crate::inference::{ModelRef, ModelRequest};
+use crate::inference::{ModelRef, ModelRequest, ProviderOptions};
 use crate::message::{MediaSource, Message, Part, Role};
 
 /// A request body, ready to send, and what the caller should be told about it.
@@ -53,8 +53,8 @@ fn prompt_of(messages: &[Message]) -> Result<String> {
     Ok(prompt)
 }
 
-/// The images an edit takes, and the sentence beside them.
-fn edit_inputs(messages: &[Message]) -> Result<(Vec<MediaSource>, String)> {
+/// The images an edit takes, their content coordinates, and the sentence beside them.
+fn edit_inputs(messages: &[Message]) -> Result<(Vec<(usize, MediaSource)>, String)> {
     let [message] = messages else {
         return Err(Error::invalid(
             "an edit takes one user message carrying its images and a prompt",
@@ -68,7 +68,7 @@ fn edit_inputs(messages: &[Message]) -> Result<(Vec<MediaSource>, String)> {
     let mut prompt: Option<String> = None;
     for (index, part) in message.content.0.iter().enumerate() {
         match part {
-            Part::Image { source } => images.push(source.clone()),
+            Part::Image { source } => images.push((index, source.clone())),
             Part::Text { text } => match prompt.as_mut() {
                 Some(existing) => existing.push_str(text),
                 None => prompt = Some(text.clone()),
@@ -92,6 +92,36 @@ fn edit_inputs(messages: &[Message]) -> Result<(Vec<MediaSource>, String)> {
     Ok((images, prompt))
 }
 
+/// Refuse image option values the wire would reject before a request is spent.
+fn validate_options(
+    request_path: &str,
+    n: Option<u32>,
+    output_compression: Option<u32>,
+    partial_images: Option<u32>,
+) -> Result<()> {
+    if let Some(count) = n
+        && !(1..=10).contains(&count)
+    {
+        return Err(Error::invalid("an image count is an integer in 1..=10")
+            .at(format!("{request_path}.n")));
+    }
+    if let Some(compression) = output_compression
+        && compression > 100
+    {
+        return Err(
+            Error::invalid("output_compression is an integer in 0..=100")
+                .at(format!("{request_path}.output_compression")),
+        );
+    }
+    if let Some(partial) = partial_images
+        && partial > 3
+    {
+        return Err(Error::invalid("partial_images is an integer in 0..=3")
+            .at(format!("{request_path}.partial_images")));
+    }
+    Ok(())
+}
+
 /// Build the body for a generation.
 pub(crate) fn generations(
     model: &ModelRef,
@@ -100,6 +130,12 @@ pub(crate) fn generations(
     options: &ImagesOptions,
 ) -> Result<PreparedImages> {
     crate::inference::driver::model::check_model(model, config.vendor())?;
+    validate_options(
+        &format!("options.{}", ImagesOptions::ID),
+        options.n,
+        options.output_compression,
+        options.partial_images,
+    )?;
     let prompt = prompt_of(&request.messages)?;
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(model.name()));
@@ -170,24 +206,31 @@ pub(crate) fn edits(
     options: &ImageEditOptions,
 ) -> Result<PreparedImages> {
     crate::inference::driver::model::check_model(model, config.vendor())?;
+    validate_options(
+        &format!("options.{}", ImageEditOptions::ID),
+        options.n,
+        options.output_compression,
+        options.partial_images,
+    )?;
     let (images, prompt) = edit_inputs(&request.messages)?;
     let mut form = reqwest::multipart::Form::new()
         .text("model", model.name().to_owned())
         .text("prompt", prompt);
-    for (index, source) in images.iter().enumerate() {
-        let (bytes, media_type) = inline(source, index)?;
+    for (index, (part_index, source)) in images.iter().enumerate() {
+        let at = format!("messages[0].content[{part_index}]");
+        let (bytes, media_type) = inline(source, &at)?;
         form = form.part(
             "image[]",
             reqwest::multipart::Part::bytes(bytes.to_owned())
                 .file_name(file_name(index, media_type))
                 .mime_str(media_type)
                 .map_err(|_| {
-                    Error::invalid(format!("{media_type:?} is not a media type")).at("messages[0]")
+                    Error::invalid(format!("{media_type:?} is not a media type")).at(&at)
                 })?,
         );
     }
     if let Some(mask) = &options.mask {
-        let (bytes, media_type) = inline(mask, images.len())?;
+        let (bytes, media_type) = inline(mask, "options.mask")?;
         form = form.part(
             "mask",
             reqwest::multipart::Part::bytes(bytes.to_owned())
@@ -244,13 +287,20 @@ pub(crate) fn edits(
 /// Borrowed because an `Arc<[Message]>` keeps the conversation alive, so the caller's buffer is not
 /// cloned per route — a real image is megabytes. `reqwest` needs a `'static` body and takes an
 /// owned copy where the form is built, at the one place that cost is unavoidable.
-fn inline(source: &MediaSource, index: usize) -> Result<(&[u8], &str)> {
+fn inline<'a>(source: &'a MediaSource, at: &str) -> Result<(&'a [u8], &'a str)> {
     match source {
-        MediaSource::Inline { media_type, bytes } => Ok((bytes.as_slice(), media_type.as_str())),
+        MediaSource::Inline { media_type, bytes } => {
+            if bytes.is_empty() {
+                return Err(
+                    Error::invalid("an uploaded image carries no bytes").at(at.to_owned())
+                );
+            }
+            Ok((bytes.as_slice(), media_type.as_str()))
+        }
         MediaSource::Url { .. } => Err(Error::unsupported(
             "an upload takes bytes; fetching a URL would be a second network door this crate does not open",
         )
-        .at(format!("messages[0].content[{index}]"))),
+        .at(at.to_owned())),
     }
 }
 

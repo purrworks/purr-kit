@@ -45,7 +45,14 @@ jobs:
             exit 1
           fi
 
+      - name: Install the programs the Linux sandbox tests drive
+        run: sudo apt-get update && sudo apt-get install --yes bubblewrap socat
+
       - name: make test
+        env:
+          # The tools are installed on this runner, so a test that skips is a lost installation
+          # rather than a platform without the tool.
+          PURR_KIT_REQUIRE_TOOLS: "1"
         run: make test
 
       - name: Publish

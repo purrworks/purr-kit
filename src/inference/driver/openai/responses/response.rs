@@ -57,7 +57,7 @@ pub(crate) fn parse(
         let kind = item["type"].as_str().unwrap_or_default();
         match kind {
             "message" => read_message(item, index, &mut parts, &mut warnings)?,
-            "reasoning" => parts.push(read_reasoning(item)),
+            "reasoning" => parts.push(read_reasoning(item, vendor)),
             "function_call" => {
                 parts.push(Part::ToolCall {
                     call: read_call(item, index)?,
@@ -127,16 +127,33 @@ fn read_message(
         Error::new(ErrorKind::Unusable, "an output message carries no content")
             .at(format!("output[{index}]"))
     })?;
-    for part in content {
+    for (part_index, part) in content.iter().enumerate() {
+        let at = format!("output[{index}].content[{part_index}]");
         match part["type"].as_str().unwrap_or_default() {
-            "output_text" => parts.push(Part::Text {
-                text: part["text"].as_str().unwrap_or_default().to_owned(),
-            }),
+            "output_text" => {
+                let text = part["text"].as_str().ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Unusable,
+                        "an output_text part carries no text string",
+                    )
+                    .at(&at)
+                })?;
+                parts.push(Part::Text {
+                    text: text.to_owned(),
+                });
+            }
             "refusal" => {
                 // The refusal text is what the model said, and it belongs in the transcript. That the
                 // call was refused belongs in the report.
+                let refusal = part["refusal"].as_str().ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Unusable,
+                        "a refusal part carries no refusal string",
+                    )
+                    .at(&at)
+                })?;
                 parts.push(Part::Text {
-                    text: part["refusal"].as_str().unwrap_or_default().to_owned(),
+                    text: refusal.to_owned(),
                 });
                 warnings.push(Warning {
                     field: crate::inference::Field::Output,
@@ -149,7 +166,7 @@ fn read_message(
                     ErrorKind::Unusable,
                     format!("an output message carries a {other:?} part this driver does not read"),
                 )
-                .at(format!("output[{index}]")));
+                .at(at));
             }
         }
     }
@@ -157,7 +174,7 @@ fn read_message(
 }
 
 /// A `reasoning` item: its summary is the prose, its encrypted content is the signature.
-fn read_reasoning(item: &Value) -> Part {
+fn read_reasoning(item: &Value, vendor: &str) -> Part {
     let text = item["summary"]
         .as_array()
         .map(|summaries| {
@@ -172,7 +189,7 @@ fn read_reasoning(item: &Value) -> Part {
         text,
         signature: item["encrypted_content"].as_str().map(str::to_owned),
         id: item["id"].as_str().map(str::to_owned),
-        source: Some("openai".to_owned()),
+        source: Some(vendor.to_owned()),
     }
 }
 
@@ -192,16 +209,23 @@ fn read_call(item: &Value, index: usize) -> Result<ToolCall> {
         )
         .at(at())
     })?;
-    let arguments = match item["arguments"].as_str().unwrap_or_default() {
+    let arguments = match item["arguments"].as_str() {
         // A tool with no arguments arrives as the empty string rather than as `{}`.
-        "" => ToolArguments::empty(),
-        text => ToolArguments::new(text).map_err(|_| {
+        Some("") => ToolArguments::empty(),
+        Some(text) => ToolArguments::new(text).map_err(|_| {
             Error::new(
                 ErrorKind::Unusable,
                 "a tool call's arguments are not a JSON object",
             )
             .at(at())
         })?,
+        None => {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                "a tool call carries no arguments string",
+            )
+            .at(at()));
+        }
     };
     Ok(ToolCall {
         id: call_id.to_owned(),
@@ -567,5 +591,60 @@ mod tests {
         let mut body = text_body();
         body["model"] = Value::Null;
         assert_eq!(parse_body(body).unwrap().model.as_str(), "openai/gpt-5");
+    }
+
+    #[test]
+    fn an_output_text_or_refusal_without_its_text_is_unusable() {
+        for content in [
+            json!([{"type": "output_text"}]),
+            json!([{"type": "output_text", "text": 7}]),
+            json!([{"type": "refusal"}]),
+            json!([{"type": "refusal", "refusal": null}]),
+        ] {
+            let mut body = text_body();
+            body["output"] = json!([{
+                "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                "content": content
+            }]);
+            let error = parse_body(body).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{content}");
+            assert_eq!(
+                error.field.as_deref(),
+                Some("output[0].content[0]"),
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tool_call_without_an_arguments_string_is_unusable() {
+        for item in [
+            json!({"type": "function_call", "call_id": "call_1", "name": "read"}),
+            json!({"type": "function_call", "call_id": "call_1", "name": "read", "arguments": 3}),
+        ] {
+            let mut body = text_body();
+            body["output"] = json!([item]);
+            let error = parse_body(body).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable);
+            assert_eq!(error.field.as_deref(), Some("output[0]"));
+        }
+    }
+
+    #[test]
+    fn reasoning_is_attributed_to_the_configured_vendor_not_a_hardcoded_one() {
+        let answer = parse(
+            &text_body(),
+            "azure",
+            &ModelRef::new("azure/gpt-5").unwrap(),
+            None,
+        )
+        .unwrap();
+        match &answer.message.content.0[0] {
+            Part::Reasoning { source, .. } => {
+                assert_eq!(source.as_deref(), Some("azure"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(answer.model.vendor(), "azure");
     }
 }

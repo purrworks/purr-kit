@@ -401,7 +401,7 @@ fn a_speech_answer_counts_characters_rather_than_bytes_and_nothing_else() {
         .unwrap()
         .outcome
         .usage;
-    assert_eq!(usage.work_value(WorkKind::InputCharacters), 5);
+    assert_eq!(usage.work_value(WorkKind::InputCharacters), Some(5));
     assert_eq!(usage.input_tokens, 0);
     assert_eq!(usage.output_tokens, 0);
     assert_eq!(usage.work.len(), 1, "one meter, and it is the counted one");
@@ -486,7 +486,7 @@ fn a_token_accounting_transcript_counts_tokens() {
     assert_eq!(usage.output_tokens, 2);
     assert_eq!(
         usage.work_value(WorkKind::AudioDurationMillis),
-        0,
+        None,
         "no length was reported"
     );
 }
@@ -503,7 +503,7 @@ fn a_duration_accounting_transcript_counts_milliseconds_rounded() {
     .unwrap()
     .outcome
     .usage;
-    assert_eq!(usage.work_value(WorkKind::AudioDurationMillis), 1_500);
+    assert_eq!(usage.work_value(WorkKind::AudioDurationMillis), Some(1_500));
     assert_eq!(usage.input_tokens, 0, "a duration is not a token count");
 
     let rounded = transcription(
@@ -514,7 +514,7 @@ fn a_duration_accounting_transcript_counts_milliseconds_rounded() {
     .unwrap()
     .outcome
     .usage;
-    assert_eq!(rounded.work_value(WorkKind::AudioDurationMillis), 123);
+    assert_eq!(rounded.work_value(WorkKind::AudioDurationMillis), Some(123));
 }
 
 #[test]
@@ -599,4 +599,96 @@ fn a_model_from_another_vendor_is_refused_by_both_audio_routes() {
     .unwrap();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("model"));
+}
+
+#[test]
+fn audio_options_are_range_and_finiteness_checked_before_the_wire() {
+    let request = ModelRequest {
+        messages: vec![Message::user("hello")].into(),
+        ..ModelRequest::default()
+    };
+    for speed in [0.2, 4.1, f32::NAN, f32::INFINITY] {
+        let options = AudioSpeechOptions {
+            speed: Some(speed),
+            ..AudioSpeechOptions::new(Voice::Alloy)
+        };
+        let error = speech_request(&model(), &request, &config(), &options)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{speed}");
+        assert_eq!(
+            error.field.as_deref(),
+            Some("options.openai/audio-speech.speed")
+        );
+    }
+    let options = AudioSpeechOptions::new(Voice::Custom(String::new()));
+    let error = speech_request(&model(), &request, &config(), &options)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(
+        error.field.as_deref(),
+        Some("options.openai/audio-speech.voice")
+    );
+
+    for temperature in [-0.1, 1.1, f32::NAN] {
+        let request = ModelRequest {
+            messages: vec![Message {
+                role: crate::message::Role::User,
+                content: crate::message::Content::new([crate::message::Part::Audio {
+                    source: crate::message::MediaSource::Inline {
+                        media_type: "audio/wav".to_owned(),
+                        bytes: vec![1, 2, 3],
+                    },
+                    format: None,
+                    duration_millis: None,
+                }]),
+                metadata: None,
+            }]
+            .into(),
+            ..ModelRequest::default()
+        };
+        let options = AudioTranscriptionOptions {
+            temperature: Some(temperature),
+            ..AudioTranscriptionOptions::default()
+        };
+        let error = transcription_request(&model(), &request, &config(), &options)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{temperature}");
+        assert_eq!(
+            error.field.as_deref(),
+            Some("options.openai/audio-transcription.temperature")
+        );
+    }
+}
+
+#[test]
+fn a_transcription_with_empty_inline_bytes_is_refused_by_coordinate() {
+    let request = ModelRequest {
+        messages: vec![Message {
+            role: crate::message::Role::User,
+            content: crate::message::Content::new([crate::message::Part::Audio {
+                source: crate::message::MediaSource::Inline {
+                    media_type: "audio/wav".to_owned(),
+                    bytes: Vec::new(),
+                },
+                format: None,
+                duration_millis: None,
+            }]),
+            metadata: None,
+        }]
+        .into(),
+        ..ModelRequest::default()
+    };
+    let error = transcription_request(
+        &model(),
+        &request,
+        &config(),
+        &AudioTranscriptionOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("messages[0].content[0]"));
 }

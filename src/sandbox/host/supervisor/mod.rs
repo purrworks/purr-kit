@@ -83,9 +83,11 @@ impl Backend for Supervisor {
             )
             .at("runtime"));
         }
-        // `Enforcement` has no flag for a deadline, so the one bound no host built on this supervisor
-        // can declare is refused here rather than claimed and then dropped. The output cap is kept by
-        // the log, so it is declared and this check does not see it.
+        // No host built on this supervisor has a clock, so none claims `Enforcement::deadline`; the
+        // central gate refuses a policy deadline already, and this check still refuses a direct open,
+        // because a spawn that claimed a clock this supervisor does not have would be a silent
+        // downgrade. The output cap is kept by the log, so it is declared and this check does not
+        // see it.
         if confine.exec.timeout_millis.is_some() {
             return Err(Error::unsupported(
                 "this host has no clock of its own, so it cannot keep a deadline",

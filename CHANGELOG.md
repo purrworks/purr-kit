@@ -13,10 +13,69 @@ caller has to act on is named with the shape it changed.
   `embed_native` take `model: &ModelRef` as their first argument. `Config::default_model` is
   removed, so a call names its model explicitly; a model naming another vendor is still refused by
   the driver at `model`. The `#[doc(hidden)]` bench body builders `responses_body_for_bench`,
-  `images_form_for_bench` and `messages_body_for_bench` take `model: &ModelRef` too.
+  `images_form_for_bench` and `messages_body_for_bench` take `model: &ModelRef`, and
+  `stream_assembler_for_bench` returns a `Result` because its model reference is validated.
 - **Breaking:** `CapView` and `Binding` are `Clone` rather than `Copy`. Narrowing a `CapView` now
   intersects its allowed names into an owned set, so a tool cannot widen the binding the registry
   narrowed for it by re-narrowing it.
+- **Breaking:** `Usage::work_value` returns `Option<u64>` rather than collapsing an absent meter to
+  `0`, so a measured zero and a missing measurement stay different facts.
+- **Breaking:** `sandbox::tighter` is removed. It was exported while its own documentation said it
+  was not caller-reachable, and no manager in the crate used it.
+- **Breaking:** `Enforcement` gains `deadline: bool`, and `SessionState` gains
+  `failure: Option<Failure>`. Both default to `false`/`None` through serde, so stored or older JSON
+  continues to decode; the sandbox protocol's `CapabilityReport` carries the extra flag as an
+  additive field. The shipped sandbox hosts leave `deadline` false and the central gate refuses
+  `ExecPolicy::timeout_millis` before opening anything; a custom backend that keeps a clock claims
+  it. A session whose host wait fails now reports a terminal failure instead of reading as running.
+- **Breaking:** `ToolName::new` enforces the provider-safe alphabet — ASCII letters, digits, `_` and
+  `-`, at most 128 bytes — rather than only rejecting whitespace and control characters, so a name
+  containing punctuation a provider refuses is caught before a call is spent.
+- **Breaking:** `ModelId` and `ModelRef` deserialization now runs the same validation as their
+  constructors, refusing an empty id or a reference that is not exactly `vendor/name`.
+- **Breaking:** `ToolMeta::default` is conservative: `mutates_state` is `true` and `self_timeout`
+  is `false`, so a tool that declares nothing is not retried as though it were safe. `Registry::meta`
+  therefore returns `Some` for every served tool, with the conservative claim when nothing was
+  overridden.
+- `Error::is_retryable` treats `ErrorKind::Budget` as retryable only when `retry_after_millis` is
+  present; a 429 carrying `Retry-After` is transient, a spent quota without one is not.
+- `EmbedResponse::validate` reports a vector-count mismatch as `Unusable` at `vectors`, matching
+  `DecisionResponse::validate`; a choice question with no choices is refused before dispatch as
+  `Invalid` at `questions[i].choices`.
+- Message validation now rejects empty tool call/result ids, two calls sharing an id in one
+  message, and non-result parts under `Role::Tool`. Validation errors in `message`, conversation
+  checks, tool schemas and argument decoding carry `field` coordinates such as `messages[i]`,
+  `messages[i].content[j]`, `input_schema` and `arguments`.
+- `Message` serialization omits `metadata` when it is `Some(Metadata::default())`, matching its
+  documentation that an empty metadata value says the same thing as absence.
+- `Sources::search` asks every source even after the page is full, so a later source's failure
+  still fails the query; `Live::refresh` compares and swaps under one write lock so concurrent
+  refreshes report one serial chain of changes.
+- `NetPolicy::narrows_to` reads an empty allow list with its mode (`AllowList` empty permits
+  nothing, `Proxy` empty permits everything), refuses changed rules or a changed upstream proxy,
+  and compares interception hosts, body inspection and Unix-socket lists. `Sandbox::open` now gates
+  `ExecPolicy::timeout_millis` through `Enforcement::deadline`.
+- `OutputPage` refuses more than 64 chunks as well as more than 64 KiB of bytes, and the remote
+  wire's answer cap is shared with the encoder so both halves agree. `Remote`'s `SessionManager`
+  close is idempotent on an already-absent boundary.
+- The endpoint bounds ended-session tombstones to 64 and prunes the oldest, while a live session
+  keeps its output readable until closed; the protocol's `SessionState` reports a failed wait.
+- MCP error results summarize all content (text, structured data, media) rather than text alone,
+  keep `ErrorKind::Denied` as the tool's own refusal, and a lost child is dropped before its
+  replacement connects.
+- Skill directory reading checks `SKILL.md` before requiring a UTF-8 directory name, rejects
+  non-UTF-8 paths instead of reporting them lossily, maps `PermissionDenied` to `Denied`, and
+  rejects a file-type error instead of silently skipping the entry.
+- OpenAI, Anthropic, DashScope and MiniMax request builders validate option ranges, finiteness,
+  header names/values, base URLs, Azure project/api-version interpolation, tool-choice targets and
+  custom-header collisions before dispatch, and stream assemblers preserve the original
+  stream-level failure through `Stream::result`. Response parsers report missing text, arguments,
+  empty base64/url payloads and unusable model names as `Unusable` instead of coercing defaults.
+- `Route::parse` rejects empty path segments, and the endpoint's protocol response header uses
+  `PROTOCOL_VERSION` rather than a second hardcoded spelling.
+- `MediaSource::Url::media_type` is documented as required (MCP links without a type use
+  `application/octet-stream`), and skill metadata documentation states that YAML scalar values are
+  normalised to canonical text.
 
 ### Added
 
@@ -69,6 +128,21 @@ caller has to act on is named with the shape it changed.
 
 - `examples/dashscope`, run by hand with a live key: independent calls covering text, the tool round
   trip, a stream, native choices, an inline-image turn, embeddings, a generated image, TTS and ASR.
+
+### Fixed
+
+- Tool and MCP documentation now agrees with the code on three transports, the sources the crate
+  ships, what `Described` changes, sorted `Refresh.failed` entries, the MCP `Debug` form and the
+  capability set; architecture and README tables list every implementation directory and the
+  development dependencies, and the layering guard covers the `error` module.
+- `skills.opened` emits only the duration, since the skill and warning counts are returned on
+  `Directory`; docs/skills describes the release threshold as sixty-four or more and drops a
+  spliced paragraph.
+- `sandbox::host::supervisor` records an exit even through a poisoned lock, refuses a
+  non-existent bwrap bind root at open, continues accepting after a transient accept error, and
+  documents that a held session handle keeps output readable after the manager forgets it.
+- `Files::read_only`, `Resources::max_output_bytes` at zero, and the hostname allow-list's
+  resolve-at-dial semantics are documented as implemented.
 
 ## 0.1.0-rc.2 - 2026-12-06
 

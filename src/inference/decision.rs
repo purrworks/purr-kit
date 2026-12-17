@@ -27,6 +27,9 @@ pub struct Question {
     /// The question text.
     pub text: String,
     /// The choices for [`QuestionKind::Choice`].
+    ///
+    /// A choice question with no choices is refused before dispatch: it offers nothing to choose
+    /// from. (An empty [`Question::levels`] on a score question is different: it constrains nothing.)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
     /// The ordered levels for [`QuestionKind::Score`].
@@ -229,6 +232,24 @@ impl DecisionResponse {
     }
 }
 
+/// Check the questions a decision request asks before it is sent.
+///
+/// The only shape a driver cannot answer at all is a choice question with no choices. A score
+/// question with no levels is a different fact — the caller declared no scale, so its verdict is
+/// unconstrained — while a choice question with nothing to choose from would make every verdict
+/// wrong.
+pub(crate) fn validate_questions(questions: &[Question]) -> Result<()> {
+    for (index, question) in questions.iter().enumerate() {
+        if question.kind == QuestionKind::Choice && question.choices.is_empty() {
+            return Err(
+                Error::invalid("a choice question needs at least one choice to answer")
+                    .at(format!("questions[{index}].choices")),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a weighed label the question never offered.
 ///
 /// An undeclared list constrains nothing, for the same reason an empty `Capabilities::inputs`
@@ -413,6 +434,20 @@ mod tests {
             }],
         });
         response.validate(&questions).unwrap();
+    }
+
+    #[test]
+    fn a_choice_question_with_no_choices_is_refused_before_dispatch() {
+        let questions = vec![Question {
+            name: "kind".to_owned(),
+            kind: QuestionKind::Choice,
+            text: "which one?".to_owned(),
+            choices: Vec::new(),
+            levels: Vec::new(),
+        }];
+        let error = validate_questions(&questions).unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("questions[0].choices"));
     }
 
     #[test]

@@ -80,8 +80,8 @@ impl Connection {
 impl Drop for Connection {
     /// Kill the process this connection started.
     ///
-    /// A source that replaced its connection has already spawned the replacement, and a source being
-    /// dropped is a source whose tools are gone; either way the server is no longer answerable through
+    /// A source drops a lost connection before it connects a replacement, and a source being dropped
+    /// is a source whose tools are gone; either way the server is no longer answerable through
     /// anything and would be a process nobody can reach. `start_kill` rather than `kill`: a `Drop`
     /// cannot wait, and tokio reaps the child once it exits.
     fn drop(&mut self) {
@@ -138,8 +138,20 @@ impl Target {
                     )
                     .at("mcp")
                 };
-                let stdin = child.stdin.take().ok_or_else(absent)?;
-                let stdout = child.stdout.take().ok_or_else(absent)?;
+                let stdin = match child.stdin.take() {
+                    Some(stdin) => stdin,
+                    None => {
+                        let _ = child.start_kill();
+                        return Err(absent());
+                    }
+                };
+                let stdout = match child.stdout.take() {
+                    Some(stdout) => stdout,
+                    None => {
+                        let _ = child.start_kill();
+                        return Err(absent());
+                    }
+                };
                 let service = ().serve((stdout, stdin)).await.map_err(|error| {
                     // The handshake failed, so the process is not a server for anything: it is killed
                     // rather than left as a child of a connection that was never made.

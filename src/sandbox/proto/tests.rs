@@ -121,8 +121,24 @@ fn a_session_request_answer_and_state_round_trip() {
             signal: None,
             reason: ExitReason::Exited,
         }),
+        failure: None,
     };
     assert_eq!(round(&state), state);
+
+    let failed = SessionState {
+        id: "second".to_owned(),
+        pid: None,
+        running: false,
+        exit: None,
+        failure: Some(crate::sandbox::proto::Failure::from_error(
+            &crate::Error::new(ErrorKind::Unavailable, "the exit could not be collected"),
+        )),
+    };
+    assert_eq!(round(&failed), failed);
+    assert_eq!(
+        failed.failure.unwrap().into_error().kind,
+        ErrorKind::Unavailable
+    );
 }
 
 #[test]
@@ -141,24 +157,29 @@ fn a_page_round_trips_with_its_cursor_and_losses() {
 #[test]
 fn every_failure_kind_round_trips() {
     let kinds = [
-        ErrorKind::Invalid,
-        ErrorKind::Denied,
-        ErrorKind::NotFound,
-        ErrorKind::Conflict,
-        ErrorKind::Budget,
-        ErrorKind::UnknownModel,
-        ErrorKind::Unavailable,
-        ErrorKind::Timeout,
-        ErrorKind::Truncated,
-        ErrorKind::Unusable,
-        ErrorKind::Unsupported,
-        ErrorKind::Cancelled,
-        ErrorKind::Internal,
+        (ErrorKind::Invalid, "invalid"),
+        (ErrorKind::Denied, "denied"),
+        (ErrorKind::NotFound, "not_found"),
+        (ErrorKind::Conflict, "conflict"),
+        (ErrorKind::Budget, "budget"),
+        (ErrorKind::UnknownModel, "unknown_model"),
+        (ErrorKind::Unavailable, "unavailable"),
+        (ErrorKind::Timeout, "timeout"),
+        (ErrorKind::Truncated, "truncated"),
+        (ErrorKind::Unusable, "unusable"),
+        (ErrorKind::Unsupported, "unsupported"),
+        (ErrorKind::Cancelled, "cancelled"),
+        (ErrorKind::Internal, "internal"),
     ];
-    for kind in kinds {
+    for (kind, name) in kinds {
         let error = Error::new(kind, "a reason").at("field").retry_after(1500);
         let failure = Failure::from_error(&error);
-        assert_eq!(Failure::kind_name(kind), failure.kind);
+        assert_eq!(
+            Failure::kind_name(kind),
+            name,
+            "the wire name of {kind:?} is a protocol contract"
+        );
+        assert_eq!(failure.kind, name);
         assert_eq!(failure.into_error(), error);
     }
 }
@@ -228,6 +249,55 @@ fn a_page_larger_than_one_answer_is_refused_while_it_is_decoded() {
     }))
     .unwrap();
     assert_eq!(exact.decode().unwrap().chunks.len(), 1);
+}
+
+#[test]
+fn a_page_of_many_tiny_chunks_fits_the_answer_bound_and_round_trips() {
+    let tiny = vec![b'x'; 1];
+    let many: Vec<&[u8]> = (0..64).map(|_| tiny.as_slice()).collect();
+    let mut expected = output(&many);
+    expected.next_seq = u64::MAX;
+    for (index, chunk) in expected.chunks.iter_mut().enumerate() {
+        chunk.seq = u64::MAX - index as u64;
+    }
+    expected.dropped_before = Some(u64::MAX);
+    expected.tail_lost = Some(u64::MAX);
+    let page = OutputPage::encode(expected.clone()).unwrap();
+    let encoded = serde_json::to_vec(&page).unwrap();
+    assert!(
+        encoded.len() <= super::MAX_ENCODED_BYTES,
+        "the largest legal page encoded to {} bytes, over the {} answer bound",
+        encoded.len(),
+        super::MAX_ENCODED_BYTES
+    );
+    assert_eq!(page.decode().unwrap(), expected);
+
+    // One chunk past the cap is refused by both halves with the same field.
+    let over: Vec<&[u8]> = (0..65).map(|_| tiny.as_slice()).collect();
+    let error = OutputPage::encode(output(&over)).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert_eq!(error.field.as_deref(), Some("chunks"));
+    let mut page = OutputPage::encode(output(&many)).unwrap();
+    let extra = page.chunks[0].clone();
+    page.chunks.push(extra);
+    let error = page.decode().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("chunks"));
+}
+
+#[test]
+fn a_chunk_whose_bytes_are_not_base64_is_unusable_at_its_coordinate() {
+    let page: OutputPage = serde_json::from_value(serde_json::json!({
+        "next_seq": 1,
+        "chunks": [
+            {"seq": 0, "stream": "stdout", "bytes": "not base64![]"},
+        ],
+        "eof": false,
+    }))
+    .unwrap();
+    let error = page.decode().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("chunks[0].bytes"));
 }
 
 #[test]

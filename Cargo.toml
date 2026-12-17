@@ -102,9 +102,9 @@ minimax = [
     "dep:tokio",
 ]
 # An MCP server is a tool source, and reaching one is a protocol rather than a vendor, so the feature
-# covers both transports: a capability is one name here, and a caller who wants one server does not
-# choose between two spellings of the same idea. `base64` and `tokio` are what the two transports and
-# the content mapping need; the `rmcp/` entries are the half of the SDK this crate uses, with its
+# covers its transports: a capability is one name here, and a caller who wants one server does not
+# choose between transport spellings of the same idea. `base64` and `tokio` are what the transports
+# and the content mapping need; the `rmcp/` entries are the half of the SDK this crate uses, with its
 # default `server` set left off because a library that reaches servers compiles no server.
 mcp = [
     "dep:base64",
@@ -133,7 +133,7 @@ yaml_serde = { version = "0.10", optional = true }
 
 # The MCP protocol, as a client. `default-features = false` is the whole point: the default set
 # includes `server`, and a library that reaches servers must not compile one. What is left is the
-# client, the two transports and the TLS choice, each named by the `mcp` feature.
+# client, its transports and the TLS choice, each named by the `mcp` feature.
 rmcp = { version = "3", default-features = false, optional = true }
 
 # Telemetry, opted into by the caller. `default-features = false` with `std`: the attribute macro and

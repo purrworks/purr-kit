@@ -194,7 +194,7 @@ fn a_response_with_fewer_vectors_than_documents_is_left_to_the_door() {
     );
     // `Provider::embed` runs exactly this check, against the documents it was given.
     let error = parsed.validate(2).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Internal);
+    assert_eq!(error.kind, ErrorKind::Unusable);
     assert_eq!(error.field.as_deref(), Some("vectors"));
 }
 
@@ -261,4 +261,23 @@ fn the_model_the_call_names_is_the_one_built_into_the_body() {
     .unwrap();
     assert_eq!(prepared.body["model"], "text-embedding-3-small");
     assert_eq!(prepared.model, model());
+}
+
+#[test]
+fn an_empty_model_name_falls_back_to_the_requested_one() {
+    let empty = json!({
+        "model": "",
+        "data": [{"index": 0, "embedding": [0.5]}],
+    });
+    let parsed = parse(&empty, "openai", &model(), None).unwrap();
+    assert_eq!(parsed.model, model());
+
+    let non_string = json!({
+        "model": 7,
+        "data": [{"index": 0, "embedding": [0.5]}],
+    });
+    assert_eq!(
+        parse(&non_string, "openai", &model(), None).unwrap().model,
+        model()
+    );
 }

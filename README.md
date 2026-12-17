@@ -15,8 +15,9 @@ There is no loop, no daemon, no storage and no session. The application owns the
 conversation and decides when to call a model or run a tool.
 
 One crate, with the core you always get and the implementations you opt into. An implementation
-lives inside the capability it serves — `inference/driver/`, `sandbox/host/`, `skill/index/` — so a
-driver binds a vendor and a sandbox host binds a platform, and neither leaks into the other.
+lives inside the capability it serves — `inference/driver/`, `sandbox/host/`, `sandbox/proto/` and
+`sandbox/serve/`, `skill/index/`, `tool/mcp/` — so a driver binds a vendor and a sandbox host binds a
+platform, and neither leaks into the other.
 
 | Feature            | What it binds                                                             | What it adds                                                                                                                                                                                                                                                      |
 | ------------------ | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

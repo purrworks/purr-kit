@@ -942,6 +942,10 @@ async fn a_streamed_http_refusal_is_an_error_before_sse_parsing() {
         .unwrap();
     assert_eq!(error.kind, ErrorKind::Budget);
     assert_eq!(error.retry_after_millis, Some(3_000));
+    assert!(
+        error.is_retryable(),
+        "a rate limit with a Retry-After delay is retryable"
+    );
     server.join().unwrap();
 }
 

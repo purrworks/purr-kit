@@ -455,6 +455,21 @@ async fn an_open_boundary_validates_its_mounts_before_it_probes() {
 }
 
 #[tokio::test]
+async fn a_root_that_does_not_exist_is_refused_at_open_before_the_probe() {
+    use crate::sandbox::Backend;
+
+    // No base paths, so coverage succeeds and the existence check is what answers; no real bwrap is
+    // needed because the refusal is before the probe.
+    let host = Bwrap::new().base([]);
+    let missing = "/purr-kit-definitely-missing-root";
+    let Err(error) = host.open(&confine(&[missing], &[missing], false)).await else {
+        panic!("a nonexistent bind root was accepted");
+    };
+    assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("files.read"), "{error:?}");
+}
+
+#[tokio::test]
 async fn the_probe_asks_for_the_namespaces_a_session_will_get() {
     use std::os::unix::fs::PermissionsExt;
 

@@ -51,6 +51,7 @@ Each of these is why a boundary sits where it does. `docs/architecture.md` carri
 error ← message ← inference ← tool
              ↖        sandbox ←┘
               ↖       skill  ←┘
+                 search ←┘
 ```
 
 `message` must not name `inference` or `tool`; `inference` must not name `tool`: a tool may call a
