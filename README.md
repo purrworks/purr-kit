@@ -15,13 +15,14 @@ There is no loop, no daemon, no storage and no session. The application owns the
 conversation and decides when to call a model or run a tool.
 
 One crate, with the core you always get and the implementations you opt into. An implementation
-lives inside the capability it serves — `inference/driver/`, `sandbox/host/`, `sandbox/proto/` and
-`sandbox/serve/`, `skill/index/`, `tool/mcp/` — so a driver binds a vendor and a sandbox host binds a
-platform, and neither leaks into the other.
+lives inside the capability it serves — `inference/driver/`, `inference/router/`, `sandbox/host/`,
+`sandbox/proto/` and `sandbox/serve/`, `skill/index/`, `tool/mcp/` — so a driver binds a vendor, a
+routing policy binds a script, and a sandbox host binds a platform, and none leaks into another.
 
 | Feature            | What it binds                                                             | What it adds                                                                                                                                                                                                                                                      |
 | ------------------ | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `skill-directory`  | a directory of `SKILL.md` files                                           | `skill::index::Directory`, a catalogue parsed from frontmatter and ranked by BM25, and `Live`, the same catalogue rebuilt outside a lock and swapped in whole                                                                                                     |
+| `router-lua`       | a Lua script, through a bundled Lua 5.4 VM                                | `inference::router::LuaPolicy`: a `RoutingPolicy` written in Lua, with pure standard libraries only — no `os`, `io`, `package`, `debug`, file loading or network                                                                                                  |
 | `openai`           | one vendor's HTTP endpoints                                               | `inference::driver::openai`: a text turn over the responses surface, whole or streamed; images; speech and transcription; embeddings; decisions                                                                                                                   |
 | `anthropic`        | one vendor's conversation endpoint                                        | `inference::driver::anthropic`: `POST /v1/messages`, whole or streamed, with tool calls and the thinking a replay needs                                                                                                                                           |
 | `dashscope`        | one vendor's native `/api/v1` surface                                     | `inference::driver::dashscope`: native conversations (text or media, whole or streamed, with tools, reasoning, search and per-part media settings), synchronous images, Qwen-TTS and Qwen-Audio-TTS, short-audio transcription, and text or multimodal embeddings |
@@ -53,7 +54,7 @@ one of them to nothing.
 | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `error`     | One error shape, with a coordinate in the request.                                                                                                                                                                                                                                                                                             |
 | `message`   | `Message`, `Content`, `Part`, `ToolCall`, `ToolResult`, `ToolName`, `ToolDefinition`.                                                                                                                                                                                                                                                          |
-| `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer.                                                                                                                                                                                                                                     |
+| `inference` | Model identity, capabilities and limits, call shapes, streaming, the accounting attached to an answer, and the router that ranks registered targets, classifies and selects one, and dispatches through the chosen provider.                                                                                                                   |
 | `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and the sessions it runs. Behind `sandbox-serve` and `sandbox-remote`, the protocol one endpoint and one client speak, and the `Identity` an endpoint serves each connection as.                                                                                             |
 | `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`, `CapabilitySlot`: the half that executes. `ToolIndex`, `Lexical`: finding one in a catalogue too big for a prompt. `Source`, `Refresh`: where those tools come from. `Described`: a tool whose description the caller writes. `Mcp`: an MCP server as one of those sources, behind the `mcp` feature. |
 | `search`    | `Query`, `Document`, `Bm25`: a question, a thing to rank, and Okapi BM25 over a name and a description.                                                                                                                                                                                                                                        |
@@ -64,9 +65,8 @@ Dependencies point one way:
 
 ```text
 error ← message ← inference ← tool
-             ↖        sandbox ←┘
-              ↖       skill  ←┘
-                 search ←┘
+             ↖     ↙  sandbox ←┘
+              ↖  search  skill ←┘
 ```
 
 Nothing except your own code depends on `tool`, so everything below it works

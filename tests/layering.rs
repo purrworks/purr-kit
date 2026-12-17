@@ -136,6 +136,11 @@ fn a_module_names_only_what_sits_below_it() {
         edges
     );
     assert!(
+        edges.contains(&("inference".to_owned(), "search".to_owned())),
+        "the scan did not see `inference` naming `search`; parsed {:?}",
+        edges
+    );
+    assert!(
         edges.contains(&("tool".to_owned(), "message".to_owned())),
         "the scan did not see `tool` naming `message`; parsed {:?}",
         edges

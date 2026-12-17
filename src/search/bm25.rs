@@ -136,6 +136,18 @@ impl Bm25 {
     /// A document with no matching term is absent rather than last: a caller distinguishing "nothing
     /// matched" from "the best match is poor" cannot do it from a list of zero scores.
     pub fn rank(&self, query: &str) -> Vec<usize> {
+        self.rank_with_scores(query)
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Indices of the matching documents with the score each one earned, best first.
+    ///
+    /// The same selection, order and tie-break as [`Bm25::rank`], with the score kept beside the
+    /// document. A caller that exposes the ranking to a policy needs both, and recomputing the score
+    /// from the order alone would invent a number the index never returned.
+    pub fn rank_with_scores(&self, query: &str) -> Vec<(usize, f64)> {
         let terms = tokenize(query);
         if terms.is_empty() || self.name_lengths.is_empty() {
             return Vec::new();
@@ -232,7 +244,7 @@ impl Bm25 {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(left.0.cmp(&right.0))
         });
-        scored.into_iter().map(|(index, _)| index).collect()
+        scored
     }
 
     /// The terms a query term asks for: itself when it is indexed, otherwise every indexed term that
@@ -595,6 +607,33 @@ mod tests {
     }
 
     #[test]
+    fn a_ranked_score_is_kept_beside_the_document_it_scored() {
+        let documents = catalogue();
+        let bm25 = Bm25::new(documents.iter().copied());
+
+        let scored = bm25.rank_with_scores("house rules");
+        assert_eq!(scored.len(), 1, "only review mentions the house rules");
+        assert_eq!(scored[0].0, 0, "review is the first document");
+        assert!(scored[0].1 > 0.0, "a matched document has a positive score");
+
+        let ranked: Vec<usize> = bm25
+            .rank_with_scores("PDF")
+            .iter()
+            .map(|(index, _)| *index)
+            .collect();
+        assert_eq!(
+            ranked,
+            bm25.rank("PDF"),
+            "the order is the same one rank returns"
+        );
+        assert_eq!(
+            bm25.rank_with_scores("kubernetes"),
+            Vec::new(),
+            "a query that matches nothing has no score to keep"
+        );
+    }
+
+    #[test]
     fn a_prefix_tie_does_not_depend_on_hash_order() {
         // Two indexed terms of equal frequency under one prefix, with different document frequencies.
         // The winner picks the idf, so resolving the tie by hash order gives one catalogue two
@@ -858,20 +897,7 @@ mod differential {
             let bm25 = Bm25::new(documents.iter().copied());
             for query in queries(&mut rng) {
                 let expected = reference(&documents, &query);
-                let actual: Vec<(usize, f64)> = bm25
-                    .rank(&query)
-                    .into_iter()
-                    .map(|index| {
-                        // Recovered from the reference by index, so the comparison is of both the page
-                        // and the scores that produced it.
-                        let score = expected
-                            .iter()
-                            .find(|(candidate, _)| *candidate == index)
-                            .map_or(f64::NAN, |(_, score)| *score);
-                        (index, score)
-                    })
-                    .collect();
-
+                let actual = bm25.rank_with_scores(&query);
                 let expected_order: Vec<usize> = expected.iter().map(|(index, _)| *index).collect();
                 let actual_order: Vec<usize> = actual.iter().map(|(index, _)| *index).collect();
                 assert_eq!(
@@ -879,6 +905,11 @@ mod differential {
                     expected_order,
                     "query {query:?} over {} documents",
                     documents.len()
+                );
+                assert_eq!(
+                    bm25.rank(&query),
+                    expected_order,
+                    "rank must keep the same page as rank_with_scores"
                 );
 
                 for (index, score) in &actual {
