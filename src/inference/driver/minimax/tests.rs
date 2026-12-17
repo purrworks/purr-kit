@@ -335,11 +335,7 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     ] {
         let mut request = image_without_options.clone();
         request.output = Some(kind);
-        let error = driver
-            .provider()
-            .generate(&model(), request)
-            .await
-            .unwrap_err();
+        let error = route(&request).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid, "{kind:?}");
         assert_eq!(error.field.as_deref(), Some("output"), "{kind:?}");
     }

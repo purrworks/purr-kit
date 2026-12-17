@@ -105,7 +105,7 @@ fn produces(output: Option<PartKind>, route: Route) -> Result<()> {
             | PartKind::ToolResult
             | PartKind::Reasoning),
         ) => Err(Error::invalid(format!(
-            "{kind:?} is not something a generation call produces"
+            "{kind:?} is not an output shape a generation request can ask for"
         ))
         .at("output")),
         Some(PartKind::Video) => {

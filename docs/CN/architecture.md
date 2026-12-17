@@ -259,8 +259,9 @@ error ← message ← inference ← tool
 
 `PartKind` 命名内容形状：消息里的 part、模型声明的 `Capabilities::inputs` 与 `Capabilities::outputs`，
 以及生成调用的 `ModelRequest::output`。四个生成形状——文本、图像、音频、视频——是请求可以要求的
-输出。其余种类——文件、数据、工具调用、工具结果、推理——是消息可以携带的 part，不是生成调用会产出
-的东西。
+输出。其余种类——文件、数据、工具调用、工具结果、推理——是消息可以携带的 part，不是
+`ModelRequest::output` 可以要求的输出形状。`PartKind::ToolCall` 仍然出现在 `Capabilities::outputs`
+里，作为“支持工具调用”的声明型能力：它描述 assistant turn 可以携带的内容，不是请求可以索取的形状。
 
 `Operation` 命名模型服务的任务：一次对话回合、转写、语音合成、图片生成、向量或带类型的判定。它只在
 `Capabilities::operations` 里声明；operation 从不从 `inputs`、`outputs` 或 `embedding_dimensions`

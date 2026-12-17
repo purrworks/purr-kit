@@ -671,6 +671,20 @@ fn a_shape_this_driver_does_not_answer_is_refused_by_field() {
     }
     assert_eq!(refused, 3, "the shapes are Image, Audio and Video");
 
+    for kind in [
+        PartKind::File,
+        PartKind::Data,
+        PartKind::ToolCall,
+        PartKind::ToolResult,
+        PartKind::Reasoning,
+    ] {
+        let mut request = request(vec![Message::user("a cat")]);
+        request.output = Some(kind);
+        let error = build(&requested(), &request, &config(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{kind:?}");
+        assert_eq!(error.field.as_deref(), Some("output"), "{kind:?}");
+    }
+
     // Saying nothing and saying text are the same request here, so neither is refused.
     for accepted in [None, Some(PartKind::Text)] {
         let mut request = request(vec![Message::user("hi")]);

@@ -287,17 +287,18 @@ impl std::fmt::Debug for Provider {
     }
 }
 
-/// Refuse a generation request that names a part kind a generation call cannot produce.
+/// Refuse a generation request whose `output` names a part kind a request cannot ask for.
 ///
 /// `ModelRequest::output` is a [`PartKind`], so a caller can write a file, structured data, a tool
-/// call, a tool result or reasoning into it. None can mean anything for a generation call: tool
-/// calls ride on a turn's shape, and the others are parts a message carries rather than outputs a
-/// model is asked to generate. The check is here, once, at the door rather than in each driver.
+/// call, a tool result or reasoning into it. Those are message content kinds, not output shapes a
+/// generation request can ask for: tool calls ride on an assistant turn, and the others are parts a
+/// response may carry rather than shapes to request. The check is here, once, at the door rather
+/// than in each driver.
 fn generation_output(request: &ModelRequest) -> Result<()> {
     match request.output {
         None | Some(PartKind::Text | PartKind::Image | PartKind::Audio | PartKind::Video) => Ok(()),
         Some(kind) => Err(Error::invalid(format!(
-            "{kind:?} is not something a generation call produces"
+            "{kind:?} is not an output shape a generation request can ask for"
         ))
         .at("output")),
     }
@@ -960,11 +961,24 @@ mod tests {
 
         let provider = Provider::new(Arc::new(Quiet));
         for kind in REFUSED {
-            let mut request = request();
-            request.output = Some(kind);
-            let error = provider.generate(&model(), request).await.unwrap_err();
+            let mut generate_request = request();
+            generate_request.output = Some(kind);
+            let error = provider
+                .generate(&model(), generate_request)
+                .await
+                .unwrap_err();
             assert_eq!(error.kind, ErrorKind::Invalid, "{kind:?}");
             assert_eq!(error.field.as_deref(), Some("output"), "{kind:?}");
+
+            let mut stream_request = request();
+            stream_request.output = Some(kind);
+            let error = provider
+                .generate_stream(&model(), stream_request)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.kind, ErrorKind::Invalid, "{kind:?} stream");
+            assert_eq!(error.field.as_deref(), Some("output"), "{kind:?} stream");
         }
     }
 

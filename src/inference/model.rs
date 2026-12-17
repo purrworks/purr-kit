@@ -97,7 +97,11 @@ pub struct Capabilities {
     pub inputs: Vec<PartKind>,
     /// The output content kinds it produces.
     ///
-    /// Empty means **none declared**: no output kind is implied, not even `Text`.
+    /// Empty means **none declared**: no output kind is implied, not even `Text`. A model that can
+    /// call tools lists [`PartKind::ToolCall`] here as a declaration-only capability; it describes
+    /// content an assistant turn can carry, not a shape a [`ModelRequest::output`] can request.
+    ///
+    /// [`ModelRequest::output`]: crate::inference::ModelRequest::output
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<PartKind>,
     /// The call kinds it serves.

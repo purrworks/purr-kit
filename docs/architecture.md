@@ -351,8 +351,10 @@ serve.
 `PartKind` names content shapes: the parts a message carries, the `Capabilities::inputs` and
 `Capabilities::outputs` a model declares, and `ModelRequest::output` for a generation call. The four
 generation shapes — text, image, audio and video — are what a request may ask for. The other kinds —
-file, data, tool call, tool result and reasoning — are parts a message can carry, not something a
-generation call produces.
+file, data, tool call, tool result and reasoning — are parts a message can carry, not output shapes a
+`ModelRequest::output` can ask for. `PartKind::ToolCall` still appears in `Capabilities::outputs` as
+the declaration-only tool-calling capability: it describes content an assistant turn can carry, not a
+shape a request can demand.
 
 `Operation` names the task a model serves: a conversation turn, transcription, speech, image
 generation, embeddings or a typed decision. It is declared only in `Capabilities::operations`; no

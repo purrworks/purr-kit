@@ -63,7 +63,7 @@ pub(super) fn route(request: &ModelRequest) -> Result<Route> {
             }
             Some(PartKind::Text) | None => Ok(Route::Text),
             Some(kind) => Err(Error::invalid(format!(
-                "{kind:?} is not something a generation call produces"
+                "{kind:?} is not an output shape a generation request can ask for"
             ))
             .at("output")),
         },
