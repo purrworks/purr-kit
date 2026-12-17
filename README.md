@@ -137,7 +137,7 @@ between releases are in [CHANGELOG.md](https://github.com/purrworks/purr-kit/blo
 
 ## Status
 
-`0.1.0-rc.2`, the second release candidate. Module names and shapes may still move
+`0.1.0-rc.3`, the third release candidate. Module names and shapes may still move
 before `0.1.0`; moving a type between modules is a re-export.
 
 Built by [purrworks](https://github.com/purrworks).

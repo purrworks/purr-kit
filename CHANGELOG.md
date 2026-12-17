@@ -3,208 +3,63 @@
 One section per release, newest first. What moved and why, not every commit: a change a
 caller has to act on is named with the shape it changed.
 
-## Unreleased
+## 0.1.0-rc.3 - 2026-12-17
+
+**Upgrading from `0.1.0-rc.2`.** This release contains breaking API changes; the migration and
+persisted-data consequences are collected here.
 
 ### Changed
 
-- **Breaking:** `Output` is removed. `Capabilities.outputs` and `ModelRequest.output` now use
-  `PartKind`, and `Output::all`, `Output::is_generation` and `Output::part_kind` are gone. No output
-  kind is inferred: an empty `Capabilities::outputs` declares no output (not even `Text`), and
-  `embedding_dimensions` declares neither an output kind nor an operation. `Operation` is the sole
-  task declaration, and `ModelRequest::output` accepts only `PartKind::{Text, Image, Audio, Video}`
-  (or `None`, meaning text); `Provider` refuses every other `PartKind` before dispatch as
-  `ErrorKind::Invalid` at `output`. Persisted capability JSON whose `outputs` contains `"embed"` or
-  `"decide"` no longer decodes: declare those in `operations` instead.
-- **Breaking:** `Capabilities` gains `operations: Vec<Operation>` and `Capabilities::supports`, and
-  the new `Operation` enum (`Chat`, `Transcribe`, `Speech`, `Image`, `Embed`, `Decide`) names the
-  call kind separately from the modalities. `inputs` and `outputs` no longer imply an operation: a
-  model with audio input and text output is not automatically a transcription service. An
-  undeclared `operations` list serves none, and no operation is inferred from modalities or
-  `embedding_dimensions`. Struct literals must add the new field; `#[serde(default)]` keeps stored
-  JSON decoding.
-- **Breaking:** `ModelRequest`, `EmbedRequest` and `DecisionRequest` no longer carry a `model`
-  field. `Provider::generate`, `generate_stream`, `embed` and `decide`, the matching
-  `Generator`, `Embedder` and `Decider` methods, and `DashScope::generate_native` /
-  `embed_native` take `model: &ModelRef` as their first argument. `Config::default_model` is
-  removed, so a call names its model explicitly; a model naming another vendor is still refused by
-  the driver at `model`. The `#[doc(hidden)]` bench body builders `responses_body_for_bench`,
-  `images_form_for_bench` and `messages_body_for_bench` take `model: &ModelRef`, and
-  `stream_assembler_for_bench` returns a `Result` because its model reference is validated.
-- **Breaking:** `CapView` and `Binding` are `Clone` rather than `Copy`. Narrowing a `CapView` now
-  intersects its allowed names into an owned set, so a tool cannot widen the binding the registry
-  narrowed for it by re-narrowing it.
-- **Breaking:** `Usage::work_value` returns `Option<u64>` rather than collapsing an absent meter to
-  `0`, so a measured zero and a missing measurement stay different facts.
-- **Breaking:** `sandbox::tighter` is removed. It was exported while its own documentation said it
-  was not caller-reachable, and no manager in the crate used it.
-- **Breaking:** `Enforcement` gains `deadline: bool`, and `SessionState` gains
-  `failure: Option<Failure>`. Both default to `false`/`None` through serde, so stored or older JSON
-  continues to decode; the sandbox protocol's `CapabilityReport` carries the extra flag as an
-  additive field. The shipped sandbox hosts leave `deadline` false and the central gate refuses
-  `ExecPolicy::timeout_millis` before opening anything; a custom backend that keeps a clock claims
-  it. A session whose host wait fails now reports a terminal failure instead of reading as running.
-- **Breaking:** `ToolName::new` enforces the provider-safe alphabet — ASCII letters, digits, `_` and
-  `-`, at most 128 bytes — rather than only rejecting whitespace and control characters, so a name
-  containing punctuation a provider refuses is caught before a call is spent.
-- **Breaking:** `ModelId` and `ModelRef` deserialization now runs the same validation as their
-  constructors, refusing an empty id or a reference that is not exactly `vendor/name`.
-- **Breaking:** `ToolMeta::default` is conservative: `mutates_state` is `true` and `self_timeout`
-  is `false`, so a tool that declares nothing is not retried as though it were safe. `Registry::meta`
-  therefore returns `Some` for every served tool, with the conservative claim when nothing was
-  overridden.
-- `Error::is_retryable` treats `ErrorKind::Budget` as retryable only when `retry_after_millis` is
-  present; a 429 carrying `Retry-After` is transient, a spent quota without one is not.
-- `EmbedResponse::validate` reports a vector-count mismatch as `Unusable` at `vectors`, matching
-  `DecisionResponse::validate`; a choice question with no choices is refused before dispatch as
-  `Invalid` at `questions[i].choices`.
-- Message validation now rejects empty tool call/result ids, two calls sharing an id in one
-  message, and non-result parts under `Role::Tool`. Validation errors in `message`, conversation
-  checks, tool schemas and argument decoding carry `field` coordinates such as `messages[i]`,
-  `messages[i].content[j]`, `input_schema` and `arguments`.
-- `Message` serialization omits `metadata` when it is `Some(Metadata::default())`, matching its
-  documentation that an empty metadata value says the same thing as absence.
-- `Sources::search` asks every source even after the page is full, so a later source's failure
-  still fails the query; `Live::refresh` compares and swaps under one write lock so concurrent
-  refreshes report one serial chain of changes.
-- `NetPolicy::narrows_to` reads an empty allow list with its mode (`AllowList` empty permits
-  nothing, `Proxy` empty permits everything), refuses changed rules or a changed upstream proxy,
-  and compares interception hosts, body inspection and Unix-socket lists. `Sandbox::open` now gates
-  `ExecPolicy::timeout_millis` through `Enforcement::deadline`.
-- `OutputPage` refuses more than 64 chunks as well as more than 64 KiB of bytes, and the remote
-  wire's answer cap is shared with the encoder so both halves agree. `Remote`'s `SessionManager`
-  close is idempotent on an already-absent boundary.
-- The endpoint bounds ended-session tombstones to 64 and prunes the oldest, while a live session
-  keeps its output readable until closed; the protocol's `SessionState` reports a failed wait.
-- MCP error results summarize all content (text, structured data, media) rather than text alone,
-  keep `ErrorKind::Denied` as the tool's own refusal, and a lost child is dropped before its
-  replacement connects.
-- Skill directory reading checks `SKILL.md` before requiring a UTF-8 directory name, rejects
-  non-UTF-8 paths instead of reporting them lossily, maps `PermissionDenied` to `Denied`, and
-  rejects a file-type error instead of silently skipping the entry.
-- OpenAI, Anthropic, DashScope and MiniMax request builders validate option ranges, finiteness,
-  header names/values, base URLs, Azure project/api-version interpolation, tool-choice targets and
-  custom-header collisions before dispatch, and stream assemblers preserve the original
-  stream-level failure through `Stream::result`. Response parsers report missing text, arguments,
-  empty base64/url payloads and unusable model names as `Unusable` instead of coercing defaults.
-- `Route::parse` rejects empty path segments, and the endpoint's protocol response header uses
-  `PROTOCOL_VERSION` rather than a second hardcoded spelling.
-- `MediaSource::Url::media_type` is documented as required (MCP links without a type use
-  `application/octet-stream`), and skill metadata documentation states that YAML scalar values are
-  normalised to canonical text.
+- **Breaking:** Provider and driver calls name their models explicitly. `ModelRequest`,
+  `EmbedRequest` and `DecisionRequest` no longer carry `model`; their methods take
+  `model: &ModelRef` first, and `Config::default_model` is removed. The hidden bench builders
+  follow the same rule.
+- **Breaking:** `Operation` (`Chat`, `Transcribe`, `Speech`, `Image`, `Embed`, `Decide`)
+  declares what a model does. `Capabilities` gains `operations` and `supports`; an empty list
+  serves no operations. `Output` is removed in favour of `PartKind`, and modalities or
+  `embedding_dimensions` no longer imply an operation. Struct literals must add `operations`;
+  `ModelRequest.output` accepts only text and media generation kinds. Persisted `outputs`
+  containing `"embed"` or `"decide"` must move those declarations to `operations`.
+- **Breaking:** `CapView` and `Binding` are `Clone`, not `Copy`. Narrowing intersects the
+  permitted capabilities, so a tool cannot recover a capability its caller did not declare.
+- **Breaking:** `Usage::work_value` returns `Option<u64>`, distinguishing an absent meter from a
+  measured zero. `ToolMeta::default` assumes `mutates_state: true`, making an undeclared tool
+  unsafe to retry.
+- **Breaking:** `ToolName` accepts only ASCII letters, digits, `_` and `-`, up to 128 bytes.
+  `ModelId` and `ModelRef` deserialization now applies the same validation as construction.
+- **Breaking:** `Enforcement` gains `deadline` and `SessionState` gains `failure`; struct
+  literals must add them, while serde defaults keep older JSON readable. `sandbox::tighter` is
+  removed. The shipped hosts do not claim deadline enforcement, and a failed remote wait is now a
+  terminal failure rather than an endless poll.
 
 ### Added
 
-- `tool::ToolProgressSink` and `tool::Progress` report observational progress from a running tool.
-  `Binding::progress()` returns a call-scoped handle whose `emit` passes an existing
-  `message::Part` to a synchronous, best-effort sink; `enabled()` is false and `emit` is a no-op
-  for `Binding::new`, `Binding::empty`, `Registry::call` and `Registry::call_batch`.
-  `Registry::call_with_progress` and `Registry::call_batch_with_progress` supply the sink, tagging
-  each event with the tool name and `Some(call.id)` for batch calls. Progress never enters
-  `Message`, `ToolResult.content` or a model request, is not merged into the final `Content`, and is
-  not sent automatically on completion; unknown tools and unsatisfied capabilities produce none,
-  while progress emitted before a failure is kept.
-- `StreamEvent::PartEnd { index }` closes each streamed content part at its zero-based part position.
-  Exactly one is emitted per streamed part after its last content event and before
-  `StreamEvent::End`, including a part with no content event of its own (a whole part or a redacted
-  block); a driver closing several delta-backed parts together at its terminal frame emits them in
-  ascending index order, while a whole part closes immediately after its `Part` event. None is
-  emitted for a part a malformed, failed or truncated stream did not finish. For a tool call,
-  `PartEnd` means its arguments were assembled and validated internally, while the full
-  `ToolArguments` still comes from `Stream::result`. Anthropic, OpenAI Responses, DashScope
-  generation/transcription/speech and MiniMax image/speech streams emit it; callers matching
-  `StreamEvent` exhaustively must add the arm.
-- `inference::router` selects one registered target per call and dispatches through it: `Router`
-  registers providers by name and `RouteTarget`s carrying a model reference, name, description and
-  capabilities; `generate`, `generate_stream`, `embed` and `decide` take only a `model_hint` beside
-  the existing request types. Candidates are ranked with `search::Bm25` over name and description
-  (`Bm25::rank_with_scores` adds the scores beside the existing `rank` order), with every registered
-  target offered to a policy, unmatched targets scored `0.0` and ties kept in registration order.
-  The default selection is an exact, case-insensitive match against a target's name, model reference
-  or model id, otherwise the best BM25 candidate; no match is `UnknownModel` at `model_hint`. An
-  optional application-implemented `Classifier` runs before an optional `RoutingPolicy` and sees the
-  hint, ranked candidates and the request (`RoutingRequest`: generate/embed/decide), so it can call a
-  small model on the request content; it runs only when a policy is attached (otherwise its result
-  has no consumer), its `RoutingClassification` reaches the policy as plain JSON data, and classifier
-  and policy failures fail closed. Policies see the call's `operation` (when `embed`/`decide` fixes
-  one) beside the hint and candidates; the default BM25 fallback skips targets that do not serve
-  that operation. The chosen provider and target are validated, `embed` requires `Operation::Embed`
-  and `decide` requires `Operation::Decide`, streaming selects once before opening the stream,
-  provider errors propagate unchanged, and nothing retries.
-- `router-lua`, behind `mlua` with vendored Lua 5.4, adds `inference::router::LuaPolicy`: a routing
-  policy written in Lua where `route(ctx)` receives the hint, operation (when fixed), ranked
-  candidates (with score and capabilities) and classification, and returns `nil` or
-  `{ provider = "...", model = "..." }`. The VM loads only the pure standard libraries and removes
-  base file, loader, print and collector globals, so no `os`, `io`, `package`, `debug`, file or
-  network surface exists, and configurable `LuaLimits` (memory ceiling and instruction budget,
-  defaulting to 16 MiB and 1,000,000 instructions via `LuaPolicy::with_limits`) make looping or
-  allocation-heavy scripts fail closed. Scripts may filter, weight and randomise with their own Lua
-  logic, and syntax errors, runtime errors, invalid returns and unregistered selections are
-  refused.
-
-- `inference::driver::minimax`, behind `minimax`, serves the media half of the vendor and
-  deliberately not the conversation half: H3 text-to-image and image edits over
-  `POST /v1/images/generations` and `POST /v1/images/edits` with `ImagesOptions`, and T2A speech over
-  `POST /v1/t2a_v2` with `SpeechOptions`, each whole or streamed. `MiniMax::provider` serves only a
-  `Generator`; no embedder and no decider. The options select the operation, never a model name, and
-  `PartKind::Text`, `PartKind::Video` and a call naming neither option set are `Unsupported` before any
-  socket is opened. The vendor's conversations belong to the Anthropic-compatible driver; video is a
-  task API this crate does not model, so it is not polled inside `generate`.
-- Image answers keep a partial success: every successful image is a part of one assistant turn, a
-  failed item becomes a warning with its index, code and message, and a call in which every item
-  failed is an error rather than an empty turn. `ImagesGenerated` counts the images that succeeded.
-  The image stream reorders completion events by `image_index`; a stream that ends without
-  `completed` is `Truncated`.
-- Speech answers decode the vendor's hexadecimal payload rather than base64, keep
-  `audio_length` as the part's duration and `usage_characters` as `InputCharacters`, and return
-  `subtitle_file` as a URL part. A stream keeps the first chunk's audio template, replaces the
-  accumulated bytes with the final complete payload, and replaces a subtitle segment by its
-  `text_begin` rather than appending the same sentence again. `base_resp.status_code != 0` is an
-  error even under HTTP `200`.
-- `Endpoint` is the international or China host, with a complete custom prefix for a gateway, the
-  historical `api.minimaxi.com` host or the `https://api-uw.minimax.io` TTS host. A whole image call
-  needs a deadline that covers the vendor's ten-minute wait; this driver does not retry a
-  non-idempotent generation.
-- `examples/minimax`, run by hand with a live key: a whole and a streamed image, and a whole and a
-  streamed speech clip with subtitles.
-
-- `inference::driver::dashscope`, behind `dashscope`, speaks the vendor's own `/api/v1` surface and
-  nothing else. `DashScope::provider` serves `Generator` and `Embedder`: conversations (prose,
-  pictures, audio, video and files, by URL or inline base64) over the multimodal-generation resource,
-  whole or streamed; synchronous image generation and editing with `ImagesOptions`; Qwen-TTS and
-  Qwen-Audio-TTS with a two-dialect `SpeechOptions`; short-audio transcription with
-  `TranscriptionOptions`; and text or multimodal embeddings through `TextEmbeddingOptions` or
-  `MultiModalEmbeddingOptions`. `DashScope::embed_native` keeps sparse entries and modality labels.
-  The options select the operation; neither a model name nor the media a request happens to carry
-  does. Rerank, asynchronous tasks, Filetrans, embedding batches and Realtime are absent.
-
-- `DashScope::generate_native` returns every choice a native call produced in
-  `NativeGenerationResponse`; the canonical `GenerateResponse` has one assistant turn, so `n` other
-  than `None`/`1` is refused before dispatch through `Provider`. Usage is the call's and is not copied
-  into each choice.
-
-- `Endpoint` carries a `Region` and an optional `WorkspaceId` for the shared, workspace and trial
-  hosts, with `Custom` as the escape hatch for a gateway. A region or workspace that cannot form the
-  selected host is refused in `DashScope::new`, before any request. Native errors are read from the
-  vendor's own `{ code, message, request_id }` envelope, including an error code carried by an HTTP
-  `200`, and a stream that ends without a terminal frame is `Truncated`.
-
-- `examples/dashscope`, run by hand with a live key: independent calls covering text, the tool round
-  trip, a stream, native choices, an inline-image turn, embeddings, a generated image, TTS and ASR.
+- `inference::router` registers named providers and models, ranks candidates from a model hint,
+  and dispatches generation, streaming, embedding and decisions without retrying. It supports an
+  application `Classifier` and `RoutingPolicy`; no match is `UnknownModel`. The optional
+  `router-lua` feature adds a pure, memory- and instruction-bounded Lua policy.
+- `StreamEvent::PartEnd { index }` marks each completed streamed part before `End`, including a
+  part with no delta of its own. Callers matching `StreamEvent` exhaustively must add the arm.
+- `ToolProgressSink` and `Progress` report best-effort `Part` values while a tool runs.
+  `Registry::call_with_progress` and `call_batch_with_progress` opt in; progress stays outside
+  messages, tool results and model requests.
+- `dashscope` adds native conversations, images, speech, transcription and embeddings, with
+  `DashScope::generate_native` for multiple choices. `minimax` adds H3 image generation/editing
+  and T2A speech, whole or streamed; MiniMax conversations remain with `anthropic`, and video is
+  unsupported. Both drivers have live-key examples.
 
 ### Fixed
 
-- Tool and MCP documentation now agrees with the code on three transports, the sources the crate
-  ships, what `Described` changes, sorted `Refresh.failed` entries, the MCP `Debug` form and the
-  capability set; architecture and README tables list every implementation directory and the
-  development dependencies, and the layering guard covers the `error` module.
-- `skills.opened` emits only the duration, since the skill and warning counts are returned on
-  `Directory`; docs/skills describes the release threshold as sixty-four or more and drops a
-  spliced paragraph.
-- `sandbox::host::supervisor` records an exit even through a poisoned lock, refuses a
-  non-existent bwrap bind root at open, continues accepting after a transient accept error, and
-  documents that a held session handle keeps output readable after the manager forgets it.
-- `Files::read_only`, `Resources::max_output_bytes` at zero, and the hostname allow-list's
-  resolve-at-dial semantics are documented as implemented.
+- Message, tool and driver validation rejects malformed requests before dispatch and unusable
+  responses afterward, with structured field coordinates. Stream errors survive `Stream::result`;
+  rate-limit delays make `Budget` errors retryable; empty metadata is omitted.
+- `NetPolicy::narrows_to` handles mode-dependent empty allow lists and refuses unproved rule or
+  proxy changes. Remote output pages are bounded by bytes and chunks, close is idempotent, and
+  ended-session tombstones are bounded.
+- MCP failures summarize structured and media content without putting inline bytes in the error
+  message, and a lost child is dropped before reconnecting. Skill searches probe every source,
+  concurrent refreshes compare and swap atomically, and directory errors distinguish invalid UTF-8
+  paths from denied access.
 
 ## 0.1.0-rc.2 - 2026-12-06
 
