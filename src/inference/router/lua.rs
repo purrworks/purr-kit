@@ -21,12 +21,65 @@ use super::route::{RouteCandidate, RouteDecision};
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{Capabilities, ModelRef};
 
-/// Memory ceiling for the Lua VM, in bytes.
-const MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
-/// VM instruction budget for one route call (and the top-level load), counted in hook steps.
-const HOOK_BUDGET_STEPS: u64 = 10_000;
+/// Default memory ceiling for the Lua VM, in bytes.
+const DEFAULT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Default VM instruction budget for one route call (and the top-level load).
+const DEFAULT_INSTRUCTION_LIMIT: u64 = 1_000_000;
 /// How many VM instructions execute between hook checks.
 const HOOK_INTERVAL: u32 = 100;
+
+/// Resource limits applied to a [`LuaPolicy`]'s VM.
+///
+/// Both limits are required to be positive: zero would make execution either unbounded or
+/// impossible, which is not a usable configuration. A policy's own default is
+/// [`LuaLimits::default`]; pass another value to [`LuaPolicy::with_limits`] to tune it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LuaLimits {
+    /// Maximum memory the VM may allocate, in bytes.
+    pub memory_bytes: usize,
+    /// Maximum VM instructions one script load or `route` call may execute.
+    pub instructions: u64,
+}
+
+impl Default for LuaLimits {
+    fn default() -> Self {
+        Self {
+            memory_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+            instructions: DEFAULT_INSTRUCTION_LIMIT,
+        }
+    }
+}
+
+impl LuaLimits {
+    /// Build a validated limit pair.
+    ///
+    /// # Errors
+    ///
+    /// Either limit is zero.
+    pub fn new(memory_bytes: usize, instructions: u64) -> Result<Self> {
+        let limits = Self {
+            memory_bytes,
+            instructions,
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.memory_bytes == 0 {
+            return Err(Error::invalid("a Lua memory limit must be positive").at("limits"));
+        }
+        if self.instructions == 0 {
+            return Err(Error::invalid("a Lua instruction limit must be positive").at("limits"));
+        }
+        Ok(())
+    }
+
+    /// How many hook checks correspond to the instruction limit.
+    fn hook_budget(&self) -> u64 {
+        self.instructions.div_ceil(u64::from(HOOK_INTERVAL)).max(1)
+    }
+}
 
 /// Globals removed from the VM even though the loaded library set does not install them, and the base
 /// functions that reach files, load code, print or run the collector.
@@ -50,13 +103,15 @@ const DENIED_GLOBALS: [&str; 12] = [
 /// The script is compiled and its top-level chunk runs once in [`LuaPolicy::new`], so a syntax error
 /// or a missing `route` function is refused where the policy is built. Each call builds the context
 /// table, invokes `route`, and validates the returned table strictly; no hot reload or watcher
-/// exists, so changing the policy means building another one. The VM has a fixed memory ceiling and
-/// an instruction budget per script run, so a looping or allocation-heavy script fails closed instead
-/// of blocking the caller. The `send` feature makes the VM and its function handles `Send + Sync`;
-/// the policy keeps them behind a mutex so the per-call budget cannot race.
+/// exists, so changing the policy means building another one. The VM has a configurable memory
+/// ceiling and an instruction budget per script run ([`LuaLimits`]), so a looping or allocation-heavy
+/// script fails closed instead of blocking the caller. The `send` feature makes the VM and its
+/// function handles `Send + Sync`; the policy keeps them behind a mutex so the per-call budget cannot
+/// race.
 pub struct LuaPolicy {
     inner: Mutex<LuaState>,
     budget: Arc<AtomicU64>,
+    budget_steps: u64,
 }
 
 struct LuaState {
@@ -73,6 +128,18 @@ impl LuaPolicy {
     /// The Lua state could not be created, the script has a syntax or load-time runtime error, or it
     /// does not define `route` as a function.
     pub fn new(script: impl Into<String>) -> Result<Self> {
+        Self::with_limits(script, LuaLimits::default())
+    }
+
+    /// Build a policy with explicit memory and instruction limits.
+    ///
+    /// # Errors
+    ///
+    /// A limit is zero, the Lua state could not be created, the script has a syntax or load-time
+    /// runtime error, or it does not define `route` as a function.
+    pub fn with_limits(script: impl Into<String>, limits: LuaLimits) -> Result<Self> {
+        limits.validate()?;
+        let budget_steps = limits.hook_budget();
         let script = script.into();
         let lua = Lua::new_with(
             StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8,
@@ -81,21 +148,21 @@ impl LuaPolicy {
         .map_err(|error| {
             Error::invalid(format!("could not create the Lua routing state: {error}")).at("script")
         })?;
-        lua.set_memory_limit(MEMORY_LIMIT_BYTES).map_err(|error| {
-            Error::invalid(format!("could not set the Lua memory limit: {error}")).at("script")
+        lua.set_memory_limit(limits.memory_bytes).map_err(|error| {
+            Error::invalid(format!("could not set the Lua memory limit: {error}")).at("limits")
         })?;
-        let budget = Arc::new(AtomicU64::new(HOOK_BUDGET_STEPS));
+        let budget = Arc::new(AtomicU64::new(budget_steps));
         let hook_budget = Arc::clone(&budget);
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
             move |_lua, _debug| {
                 let remaining = hook_budget.load(Ordering::Relaxed);
-                if remaining == 0 {
+                if remaining <= 1 {
                     return Err(mlua::Error::RuntimeError(
                         "the Lua routing script exceeded its instruction limit".to_owned(),
                     ));
                 }
-                hook_budget.fetch_sub(1, Ordering::Relaxed);
+                hook_budget.store(remaining - 1, Ordering::Relaxed);
                 Ok(VmState::Continue)
             },
         )
@@ -103,7 +170,7 @@ impl LuaPolicy {
             Error::invalid(format!(
                 "could not install the Lua instruction limit: {error}"
             ))
-            .at("script")
+            .at("limits")
         })?;
 
         let globals = lua.globals();
@@ -137,6 +204,7 @@ impl LuaPolicy {
         Ok(Self {
             inner: Mutex::new(LuaState { route, lua }),
             budget,
+            budget_steps,
         })
     }
 }
@@ -153,7 +221,7 @@ impl RoutingPolicy for LuaPolicy {
             .inner
             .lock()
             .map_err(|_| Error::internal("the Lua routing state lock is poisoned").at("script"))?;
-        self.budget.store(HOOK_BUDGET_STEPS, Ordering::Relaxed);
+        self.budget.store(self.budget_steps, Ordering::Relaxed);
         let argument = context_table(&state.lua, context)?;
         let returned: MultiValue = state.route.call(argument).map_err(policy_failure)?;
         if returned.len() > 1 {
@@ -872,6 +940,59 @@ mod tests {
 
         let error = choose("function route(ctx) return missing.field end").unwrap_err();
         assert_eq!(error.kind, ErrorKind::Internal);
+    }
+
+    #[test]
+    fn configured_limits_apply_and_zero_limits_are_refused() {
+        let policy = LuaPolicy::with_limits(
+            "function route(ctx) return nil end",
+            LuaLimits::new(4 * 1024 * 1024, 5_000).unwrap(),
+        )
+        .unwrap();
+        let candidates = candidates();
+        assert!(
+            policy
+                .choose(&RouteContext {
+                    model_hint: "x",
+                    operation: None,
+                    candidates: &candidates,
+                    classification: None,
+                })
+                .unwrap()
+                .is_none()
+        );
+
+        for limits in [
+            LuaLimits {
+                memory_bytes: 0,
+                instructions: 1_000,
+            },
+            LuaLimits {
+                memory_bytes: 1_024,
+                instructions: 0,
+            },
+        ] {
+            let error =
+                LuaPolicy::with_limits("function route(ctx) return nil end", limits).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Invalid);
+            assert_eq!(error.field.as_deref(), Some("limits"));
+        }
+
+        let tight = LuaPolicy::with_limits(
+            "function route(ctx) while true do end end",
+            LuaLimits::new(1024 * 1024, 2_000).unwrap(),
+        )
+        .unwrap();
+        let error = tight
+            .choose(&RouteContext {
+                model_hint: "x",
+                operation: None,
+                candidates: &candidates,
+                classification: None,
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal);
+        assert!(error.message.contains("instruction limit"), "{error:?}");
     }
 
     #[test]

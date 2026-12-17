@@ -54,7 +54,7 @@ mod tests;
 
 pub use classifier::{ClassificationContext, Classifier, RoutingClassification, RoutingRequest};
 #[cfg(feature = "router-lua")]
-pub use lua::LuaPolicy;
+pub use lua::{LuaLimits, LuaPolicy};
 pub use policy::{RouteContext, RoutingPolicy};
 pub use route::{RouteCandidate, RouteDecision, RouteTarget};
 

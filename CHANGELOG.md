@@ -108,7 +108,8 @@ caller has to act on is named with the shape it changed.
   candidates (with score and capabilities) and classification, and returns `nil` or
   `{ provider = "...", model = "..." }`. The VM loads only the pure standard libraries and removes
   base file, loader, print and collector globals, so no `os`, `io`, `package`, `debug`, file or
-  network surface exists, and a fixed memory ceiling plus instruction budget make looping or
+  network surface exists, and configurable `LuaLimits` (memory ceiling and instruction budget,
+  defaulting to 16 MiB and 1,000,000 instructions via `LuaPolicy::with_limits`) make looping or
   allocation-heavy scripts fail closed. Scripts may filter, weight and randomise with their own Lua
   logic, and syntax errors, runtime errors, invalid returns and unregistered selections are
   refused.

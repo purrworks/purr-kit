@@ -47,8 +47,6 @@ pub mod tool;
 mod tracing;
 
 pub use error::{Error, ErrorKind, Result};
-#[cfg(feature = "router-lua")]
-pub use inference::LuaPolicy;
 pub use inference::{
     Billing, CacheTtl, Candidate, Capabilities, ClassificationContext, Classifier, Details, Field,
     FinishReason, InputTokenUsage, Lifecycle, Limits, ModelDescriptor, ModelId, ModelRef, Money,
@@ -56,6 +54,8 @@ pub use inference::{
     Receipt, RouteCandidate, RouteContext, RouteDecision, RouteTarget, Router,
     RoutingClassification, RoutingPolicy, RoutingRequest, Usage, Warning, WorkKind,
 };
+#[cfg(feature = "router-lua")]
+pub use inference::{LuaLimits, LuaPolicy};
 pub use message::{
     Content, MediaSource, Message, Metadata, Part, PartKind, Role, ToolArguments, ToolCall,
     ToolDefinition, ToolName, ToolResult,

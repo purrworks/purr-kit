@@ -121,7 +121,7 @@ inference    ModelRef · Capabilities · Limits · Output · Operation
              router/  Router · RouteTarget · RouteCandidate · RouteDecision
                       RoutingPolicy · RouteContext · RoutingClassification
                       Classifier · ClassificationContext · RoutingRequest
-                      LuaPolicy  a policy scripted in Lua, behind router-lua
+                      LuaPolicy · LuaLimits  a policy scripted in Lua, behind router-lua
 sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session

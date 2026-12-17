@@ -44,10 +44,10 @@ pub use money::{Billing, Money};
 pub use options::{Field, Options, ProviderOptions, Warning, accept};
 pub use outcome::{Outcome, Receipt};
 pub use provider::{Decider, Embedder, Generator, Provider, Stream};
-#[cfg(feature = "router-lua")]
-pub use router::LuaPolicy;
 pub use router::{
     ClassificationContext, Classifier, RouteCandidate, RouteContext, RouteDecision, RouteTarget,
     Router, RoutingClassification, RoutingPolicy, RoutingRequest,
 };
+#[cfg(feature = "router-lua")]
+pub use router::{LuaLimits, LuaPolicy};
 pub use usage::{InputTokenUsage, OutputTokenUsage, ReasoningAccounting, Usage, WorkKind};

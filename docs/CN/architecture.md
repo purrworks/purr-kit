@@ -114,7 +114,7 @@ inference    ModelRef · Capabilities · Limits · Output · Operation
              router/  Router · RouteTarget · RouteCandidate · RouteDecision
                       RoutingPolicy · RouteContext · RoutingClassification
                       Classifier · ClassificationContext · RoutingRequest
-                      LuaPolicy  用 Lua 写的策略，藏在 router-lua 后面
+                      LuaPolicy · LuaLimits  用 Lua 写的策略，藏在 router-lua 后面
 sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session
