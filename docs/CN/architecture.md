@@ -284,9 +284,11 @@ error ← message ← inference ← tool
 
 流式生成在同一个 part 索引空间里发出 `StreamEvent`：`Text`、`Reasoning`、`ToolCall`、`Part` 与
 `Chunk` 都按内容 part 从 0 开始的位置寻址，`PartEnd` 在该 part 最后一个内容事件之后、`End` 之前
-关闭它。每个真正流式传输过的 part 恰好发出一个 `PartEnd`；驱动一次关闭多个 part 时按索引升序发出，
-失败或截断的流不会为未完成的 part 发出 `PartEnd`。对工具调用而言，`PartEnd` 表示其参数已经组装并
-校验完毕，完整的 `ToolArguments` 仍然来自 `Stream::result`，而不是增量事件。
+关闭它。每个真正流式传输过的 part 恰好发出一个 `PartEnd`，包括自身没有任何内容事件的 part（整块
+到达的 part 或被遮盖的块）；驱动在终帧一并关闭多个由增量构建的 part 时按索引升序发出，整块 part 则在
+其 `Part` 事件之后立即关闭。格式错误、失败或截断的流不会为未完成的 part 发出 `PartEnd`。对工具调用
+而言，`PartEnd` 表示其参数已经组装并校验完毕，完整的 `ToolArguments` 仍然来自 `Stream::result`，
+而不是增量事件。
 
 ## 依赖
 

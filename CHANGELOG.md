@@ -96,13 +96,14 @@ caller has to act on is named with the shape it changed.
 
 - `StreamEvent::PartEnd { index }` closes each streamed content part at its zero-based part position.
   Exactly one is emitted per streamed part after its last content event and before
-  `StreamEvent::End`, in ascending index order when a driver closes several at once, and none is
-  emitted for a part a failed or truncated stream did not finish. For a tool call, `PartEnd` means
-  its arguments were
-  assembled and validated internally, while the full `ToolArguments` still comes from
-  `Stream::result`. Anthropic, OpenAI Responses, DashScope generation/transcription/speech and
-  MiniMax image/speech streams emit it; callers matching `StreamEvent` exhaustively must add the
-  arm.
+  `StreamEvent::End`, including a part with no content event of its own (a whole part or a redacted
+  block); a driver closing several delta-backed parts together at its terminal frame emits them in
+  ascending index order, while a whole part closes immediately after its `Part` event. None is
+  emitted for a part a malformed, failed or truncated stream did not finish. For a tool call,
+  `PartEnd` means its arguments were assembled and validated internally, while the full
+  `ToolArguments` still comes from `Stream::result`. Anthropic, OpenAI Responses, DashScope
+  generation/transcription/speech and MiniMax image/speech streams emit it; callers matching
+  `StreamEvent` exhaustively must add the arm.
 - `inference::router` selects one registered target per call and dispatches through it: `Router`
   registers providers by name and `RouteTarget`s carrying a model reference, name, description and
   capabilities; `generate`, `generate_stream`, `embed` and `decide` take only a `model_hint` beside

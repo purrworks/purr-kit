@@ -161,11 +161,14 @@ pub enum StreamEvent {
     /// Closes the content part at `index`.
     ///
     /// Exactly one `PartEnd` is emitted for each part that was actually streamed, after that part's
-    /// last content event and before [`StreamEvent::End`]. A stream that closes several parts at once
-    /// emits their `PartEnd` events in ascending index order. A failed or truncated stream emits no
-    /// `PartEnd` for a part it could not finish. For a tool call, `PartEnd` means its arguments were
-    /// assembled and validated internally; the full [`crate::message::ToolArguments`] still comes
-    /// from [`Stream::result`](crate::inference::Stream::result) rather than from the increments.
+    /// last content event and before [`StreamEvent::End`]. A part with no content event of its own
+    /// (a whole part or a redacted block) still gets one `PartEnd` when the wire closes it. A stream
+    /// that closes several delta-backed parts together at its terminal frame emits their `PartEnd`
+    /// events in ascending index order, while a whole part closes immediately after its `Part`
+    /// event. A malformed, failed or truncated stream emits no `PartEnd` for a part it could not
+    /// finish. For a tool call, `PartEnd` means its arguments were assembled and validated
+    /// internally; the full [`crate::message::ToolArguments`] still comes from
+    /// [`Stream::result`](crate::inference::Stream::result) rather than from the increments.
     PartEnd {
         /// Which part.
         index: u32,

@@ -923,3 +923,90 @@ fn an_unknown_block_emits_no_part_end() {
         "{shown:?}"
     );
 }
+
+#[test]
+fn a_message_stop_with_an_unclosed_block_is_refused_without_part_end() {
+    let mut assembler = assembler();
+    let mut shown = Vec::new();
+    for frame in [
+        message_start(),
+        text_start(0),
+        text_delta(0, "hi"),
+        message_delta("end_turn", json!({"output_tokens": 1})),
+    ] {
+        if let Some(event) = assembler.apply(&frame.to_string()).unwrap() {
+            shown.push(event);
+        }
+    }
+    let error = assembler.apply(&message_stop().to_string()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+    assert!(
+        !shown
+            .iter()
+            .any(|event| matches!(event, StreamEvent::PartEnd { .. })),
+        "an unclosed block emits no PartEnd: {shown:?}"
+    );
+    let remembered = assembler.into_answer().unwrap_err();
+    assert_eq!(remembered.kind, ErrorKind::Unusable);
+    assert_eq!(remembered.field.as_deref(), Some("content[0]"));
+}
+
+#[test]
+fn a_block_that_cannot_become_a_part_emits_no_part_end() {
+    let cases = [
+        vec![
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": ""}
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "why"}
+            }),
+        ],
+        vec![json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "redacted_thinking"}
+        })],
+        vec![json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "name": "read", "input": {}}
+        })],
+        vec![json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "input": {}}
+        })],
+        vec![json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "bad name", "input": {}}
+        })],
+    ];
+    for frames in cases {
+        let mut assembler = assembler();
+        let mut shown = Vec::new();
+        if let Some(event) = assembler.apply(&message_start().to_string()).unwrap() {
+            shown.push(event);
+        }
+        for frame in frames {
+            if let Some(event) = assembler.apply(&frame.to_string()).unwrap() {
+                shown.push(event);
+            }
+        }
+        let error = assembler.apply(&block_stop(0).to_string()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("content[0]"), "{error:?}");
+        assert!(
+            !shown
+                .iter()
+                .any(|event| matches!(event, StreamEvent::PartEnd { .. })),
+            "a block that cannot become a part emits no PartEnd: {shown:?}"
+        );
+    }
+}

@@ -103,13 +103,13 @@ async fn images_are_reordered_by_index_and_a_failure_is_a_warning() {
     }
     assert_eq!(
         part_indices,
-        vec![1, 0],
-        "completion order is preserved in events"
+        vec![0, 1],
+        "image parts use their positions in the final content, not completion order"
     );
     assert_eq!(
         part_ends,
-        vec![1, 0],
-        "each successful image closes at its own index, and none closes for the failed image"
+        vec![0, 1],
+        "each successful image closes once, and none closes for the failed image"
     );
     assert!(usage_seen);
     assert!(ended);
@@ -178,14 +178,6 @@ async fn a_stream_without_completed_is_truncated() {
         stream.next().await.unwrap().unwrap(),
         StreamEvent::Start { .. }
     ));
-    assert!(matches!(
-        stream.next().await.unwrap().unwrap(),
-        StreamEvent::Part { index: 0, .. }
-    ));
-    assert_eq!(
-        stream.next().await.unwrap().unwrap(),
-        StreamEvent::PartEnd { index: 0 }
-    );
     assert_eq!(
         stream.next().await.unwrap().unwrap_err().kind,
         crate::ErrorKind::Truncated
@@ -313,7 +305,7 @@ async fn a_completed_event_without_a_success_is_the_failure_it_reported() {
 }
 
 #[tokio::test]
-async fn every_successful_image_part_ends_immediately_and_no_failed_image_does() {
+async fn image_parts_and_ends_use_final_content_indices_with_a_failed_image() {
     let frames = vec![
         json!({
             "type": "image_generation.partial_succeeded",
@@ -350,6 +342,14 @@ async fn every_successful_image_part_ends_immediately_and_no_failed_image_does()
             );
         }
     }
+    let parts: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::Part { index, .. } => Some(*index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(parts, vec![0, 1], "{events:?}");
     let ends: Vec<u32> = events
         .iter()
         .filter_map(|event| match event {
@@ -357,18 +357,25 @@ async fn every_successful_image_part_ends_immediately_and_no_failed_image_does()
             _ => None,
         })
         .collect();
-    assert_eq!(ends, vec![2, 0], "{events:?}");
-    assert!(
-        !ends.contains(&1),
-        "the failed image index emits no PartEnd"
-    );
+    assert_eq!(ends, vec![0, 1], "{events:?}");
     assert!(matches!(
         events.last(),
         Some(StreamEvent::End {
             finish: FinishReason::Stop
         })
     ));
-    assert!(stream.result().is_ok());
+    let answer = stream.result().unwrap();
+    assert_eq!(
+        answer.message.content.0.len(),
+        3,
+        "two images followed by the native record"
+    );
+    for index in ends {
+        assert!(
+            matches!(answer.message.content.0[index as usize], Part::Image { .. }),
+            "PartEnd({index}) names the image at that final content position"
+        );
+    }
 }
 
 #[tokio::test]

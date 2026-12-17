@@ -2,9 +2,12 @@
 //!
 //! The vendor pushes completions in the order they finish, not in the order they were asked for. The
 //! `image_index` on each event is the image's place in the answer, so the assembler keys its results
-//! by that index and the final turn is sorted rather than appended. A failed image is a warning, not
-//! an `Image` part, and a stream with no `completed` event is `Truncated`. A `base_resp` and
-//! `trace_id` pair is tolerated defensively; the H3 documentation does not promise one.
+//! by that index and the final turn is sorted rather than appended. The streamed `Part` and
+//! `PartEnd` events are emitted at `completed` in that sorted final order, so their indices are the
+//! images' final content positions rather than completion order or the vendor's `image_index`. A
+//! failed image is a warning, not an `Image` part, and a stream with no `completed` event is
+//! `Truncated`. A `base_resp` and `trace_id` pair is tolerated defensively; the H3 documentation does
+//! not promise one.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -313,16 +316,6 @@ impl Assembler {
                 output_format: format,
             },
         );
-        self.pending.push_back(StreamEvent::Part {
-            index,
-            part: Part::Image {
-                source: MediaSource::Url {
-                    media_type: media_type.to_owned(),
-                    url: url.to_owned(),
-                },
-            },
-        });
-        self.pending.push_back(StreamEvent::PartEnd { index });
         Ok(())
     }
 
@@ -526,6 +519,18 @@ impl Assembler {
             warnings: std::mem::take(&mut self.warnings),
         };
         self.answer = Some(Ok(answer));
+        // Image indices name places in the final content, which only exists once every image has
+        // finished: failures compact the list and the native record is appended after the images.
+        // The images themselves are already sorted by vendor image index, so their final positions
+        // are 0..len and the trailing native record is never streamed.
+        for (position, record) in self.images.values().enumerate() {
+            let index = u32::try_from(position).unwrap_or(u32::MAX);
+            self.pending.push_back(StreamEvent::Part {
+                index,
+                part: record.part.clone(),
+            });
+            self.pending.push_back(StreamEvent::PartEnd { index });
+        }
         self.pending.push_back(StreamEvent::Usage { usage });
         self.pending.push_back(StreamEvent::End {
             finish: crate::FinishReason::Stop,

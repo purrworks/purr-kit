@@ -436,7 +436,29 @@ impl Assembler {
             .at(format!("content[{index}]")));
         };
         let visible = match draft {
-            Draft::ToolUse { partial, input, .. } => {
+            Draft::ToolUse {
+                id,
+                name,
+                partial,
+                input,
+            } => {
+                if id.is_none() {
+                    return Err(Error::new(ErrorKind::Unusable, "a tool call carries no id")
+                        .at(format!("content[{index}]")));
+                }
+                let name = name.as_deref().ok_or_else(|| {
+                    Error::new(ErrorKind::Unusable, "a tool call carries no name")
+                        .at(format!("content[{index}]"))
+                })?;
+                crate::message::ToolName::new(name).map_err(|error| {
+                    Error::new(
+                        ErrorKind::Unusable,
+                        format!(
+                            "the model called a tool by a name this crate cannot carry: {error}"
+                        ),
+                    )
+                    .at(format!("content[{index}]"))
+                })?;
                 let arguments = if partial.trim().is_empty() {
                     // A tool with no parameters sends no fragment at all, and an empty object is the
                     // only thing an absent argument list can mean.
@@ -453,7 +475,31 @@ impl Assembler {
                 *input = Some(arguments);
                 true
             }
-            Draft::Text { .. } | Draft::Thinking { .. } | Draft::Redacted { .. } => true,
+            Draft::Thinking { signature, .. } => {
+                if !signature
+                    .as_deref()
+                    .is_some_and(|signature| !signature.is_empty())
+                {
+                    return Err(Error::new(
+                        ErrorKind::Unusable,
+                        "a thinking block carries no usable signature, and the answer is refused \
+                         because of it: a trace nobody can replay breaks the next turn",
+                    )
+                    .at(format!("content[{index}]")));
+                }
+                true
+            }
+            Draft::Redacted { data } => {
+                if data.is_none() {
+                    return Err(Error::new(
+                        ErrorKind::Unusable,
+                        "a redacted thinking block carries no data",
+                    )
+                    .at(format!("content[{index}]")));
+                }
+                true
+            }
+            Draft::Text { .. } => true,
             // Only a tool call has arguments to settle. Every other visible block is finished when
             // its fragments are, and a block this driver does not read produces no part.
             Draft::Other { .. } => false,
@@ -485,6 +531,17 @@ impl Assembler {
     /// The stream is assembled into the object a whole call answers with and read by that call's own
     /// mapping, so there is one reading of this wire rather than two that could disagree.
     fn message(&self) -> Result<Value> {
+        if let Some(index) = self
+            .blocks
+            .keys()
+            .find(|index| !self.closed.contains(index))
+        {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                "a content block ended before its content_block_stop arrived",
+            )
+            .at(format!("content[{index}]")));
+        }
         let content = self
             .blocks
             .iter()
