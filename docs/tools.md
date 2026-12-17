@@ -66,10 +66,12 @@ yet, so a tool running a command is deferred rather than ruled out — and an ap
 that decides otherwise writes that capability itself, which is now a thing it can do.
 
 Running tools is the application's job, and `Registry` is what it runs them with: `call` for one
-call, `call_batch` for the calls a model returned together. The batch is sequential and answers in
-the order it was given, because a model's tool messages correspond to its calls; a call that cannot
-run becomes a result with `is_error` set rather than an error for the batch, because failing the
-whole batch would hide the calls that worked.
+call, `call_batch` for the calls a model returned together, and `call_with_progress` /
+`call_batch_with_progress` when the caller wants the parts a tool reports while it runs (see
+[Streaming progress](#streaming-progress)). The batch is sequential and answers in the order it was
+given, because a model's tool messages correspond to its calls; a call that cannot run becomes a
+result with `is_error` set rather than an error for the batch, because failing the whole batch would
+hide the calls that worked.
 
 A registry is also where tools from elsewhere arrive. `Source` is that seam: it answers what it offers
 right now, and `Registry::refresh` asks every source, in the order they were added, and swaps in the
@@ -141,6 +143,34 @@ reranks it, because a description is half of what the index reads. Fitting a pro
 two sides. An empty description is allowed and costs a tool its half of a search: it is found by its
 name and by no term that says what it is for.
 
+## Streaming progress
+
+A tool can report what it is doing while it runs. The payload is the existing `message::Part` — no
+separate progress type — so prose is `Part::Text` and structured progress is `Part::Data`, for
+example `{"stage":"download","percent":40}`. A sink can read the kind and value without parsing
+prose.
+
+Inside `execute`, a tool reads `binding.progress()`. `Progress::enabled` says whether a sink is
+attached, and `Progress::emit(part)` hands one part to it. A binding without a sink — one built by
+`Binding::new` or `Binding::empty`, and the one `Registry::call` and `Registry::call_batch` hand to
+a tool — has `enabled()` false, and `emit` is a no-op. The handle borrows the binding, so it cannot
+outlive the call.
+
+A caller that wants progress implements `ToolProgressSink` and passes it to
+`Registry::call_with_progress` for a single call or `Registry::call_batch_with_progress` for a
+batch. `report(&self, tool, call_id, part)` receives the running tool's name, `call_id` as `Some`
+with the batch call's id only for a batch dispatch (`None` for a single call), and the part. The
+callback is synchronous and best-effort: it returns `()` and must return quickly, with no channel,
+runtime or background task created here — a sink that wants to deliver elsewhere owns that
+machinery. `Described` forwards the binding it was given, so wrapping a tool does not hide its
+progress.
+
+Progress is observational. It never enters a `Message`, `ToolResult.content` or a model request, is
+not merged into the returned `Content`, and nothing is sent automatically when a tool succeeds. An
+unknown tool or an unsatisfied capability is refused before the tool runs and produces no progress;
+progress emitted before a tool fails is kept, while the call's failure is still an `Err` from
+`call_with_progress` or a `ToolResult` with `is_error` set from `call_batch_with_progress`.
+
 ## An MCP server is a source
 
 The Model Context Protocol is a wire for asking a server what tools it has and for calling one of them.
@@ -180,9 +210,11 @@ an unknown variant is the compiler's price for a `non_exhaustive` enum, and the 
 lands with an answer.
 
 A tool a source lists declares no capability, and this source does not diverge from that: a capability
-is a handle into this process, and a tool answering from another one cannot be given it. The client
-answers no prompts, resources, sampling, roots or elicitation either — a client that answered those
-would be answering for the application.
+is a handle into this process, and a tool answering from another one cannot be given it. This source
+also reports no progress today: the protocol's progress notifications are not connected to
+`ToolProgressSink`, so a sink passed to `call_with_progress` receives nothing from its tools. The
+client answers no prompts, resources, sampling, roots or elicitation either — a client that answered
+those would be answering for the application.
 
 `rmcp` is therefore never in the core: it is a protocol client, so it is behind `dep:` and a feature,
 with its default feature set left off because that set includes `server`. A build that wants no MCP

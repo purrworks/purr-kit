@@ -22,6 +22,12 @@
 //! One part of a definition is the caller's rather than the tool's: the description a model reads.
 //! [`Described`] wraps a tool and replaces that text, which is how a prompt budget and a retrieval rank
 //! are adjusted without a second implementation of the tool.
+//!
+//! A tool reports progress while it runs through [`Binding::progress`]: [`Progress::emit`] hands a
+//! [`Part`](crate::message::Part) to the caller's [`ToolProgressSink`], and the record stays out of the
+//! conversation and the tool's result. [`Registry::call_with_progress`] and
+//! [`Registry::call_batch_with_progress`] attach a sink; [`Registry::call`] and [`Registry::call_batch`]
+//! attach none, so progress there is a no-op.
 
 mod binding;
 mod capability;
@@ -29,6 +35,7 @@ mod describe;
 mod index;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+mod progress;
 mod refresh;
 mod registry;
 mod source;
@@ -41,6 +48,7 @@ pub use describe::Described;
 pub use index::{Lexical, ToolIndex};
 #[cfg(feature = "mcp")]
 pub use mcp::Mcp;
+pub use progress::{Progress, ToolProgressSink};
 pub use refresh::{Listing, Refresh, SourceFailure, SourceStatus};
 pub use registry::{Registry, Tool, ToolMeta};
 pub use source::{Source, Static};

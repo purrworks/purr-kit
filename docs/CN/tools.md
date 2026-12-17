@@ -45,8 +45,10 @@
 是被推迟，而不是被否定——而决定自己动手的应用可以自己写这个能力，现在它做得到。
 
 执行工具是应用的事，而 `Registry` 就是应用拿来执行它的东西：单个调用用 `call`，模型一次返回的
-多个调用用 `call_batch`。批次是串行、按给定顺序作答的，因为模型的 tool 消息与它的调用一一对应；
-跑不起来的调用变成带 `is_error` 的结果，而不是让整批失败——整批失败会掩盖那些确实跑通了的调用。
+多个调用用 `call_batch`；调用方还想收到工具运行时上报的 part 时，用 `call_with_progress` /
+`call_batch_with_progress`（见下文“流式进度”）。批次是串行、按给定顺序作答的，因为模型的 tool
+消息与它的调用一一对应；跑不起来的调用变成带 `is_error` 的结果，而不是让整批失败——整批失败会
+掩盖那些确实跑通了的调用。
 
 工具也从别处来，而 `Source` 就是那个 seam：它回答“此刻我提供什么”，`Registry::refresh` 按添加顺序
 逐个去问，然后把它建好的整份快照换上去。这个 crate 带两个：`Static`，一个固定列表；以及 `Mcp`，
@@ -101,6 +103,28 @@ Schema 是实现拿来解析参数的，一份和它不一致的定义，会让�
 一次搜索会重新排序它，因为这个索引读的一半就是描述。把 prompt 塞进预算和调整检索，是同一件事的两面。空描述是允许的，代价是工具失
 去搜索里的那一半：它只能靠名字被找到，靠任何描述它用途的词都找不到。
 
+## 流式进度
+
+工具在运行期间可以上报自己正在做什么。载荷就是已有的 `message::Part`，没有单独的进度类型：散文用
+`Part::Text`，结构化进度用 `Part::Data`，例如 `{"stage":"download","percent":40}`。sink 读种类和值
+即可，不需要解析散文。
+
+工具在 `execute` 里读 `binding.progress()`。`Progress::enabled` 说明这次调用有没有接上 sink，
+`Progress::emit(part)` 把一个 part 交给它。没有 sink 的绑定——`Binding::new` 或 `Binding::empty`
+构造的绑定，以及 `Registry::call` 与 `Registry::call_batch` 交给工具的绑定——`enabled()` 为 false，
+`emit` 是 no-op。句柄借用绑定，所以不能活过这次调用。
+
+想要进度的调用方实现 `ToolProgressSink`，单次调用把它传给 `Registry::call_with_progress`，批次传给
+`Registry::call_batch_with_progress`。`report(&self, tool, call_id, part)` 收到正在运行的工具名、
+`call_id`（只有批次调度时为 `Some`，值为该调的 id；单次调用为 `None`）以及 part。回调是同步、尽力
+而为的：返回 `()` 且必须快速返回，这里不会创建 channel、runtime 或后台任务——需要送到别处的 sink
+自己拥有那套机制。`Described` 原样转交它收到的绑定，所以包装工具不会藏掉进度。
+
+进度是观测性的。它从不进入 `Message`、`ToolResult.content` 或模型请求，不会合并进返回的 `Content`，
+工具成功时也不会自动补发任何进度。未知工具或能力不满足时，工具在运行前就被拒绝，不产生进度；工具失败
+前已经发出的进度会保留，而调用本身的失败仍然是 `call_with_progress` 的 `Err` 或
+`call_batch_with_progress` 里 `is_error` 置位的 `ToolResult`。
+
 ## 一个 MCP 服务器就是一个来源
 
 Model Context Protocol 是一套线协议：问一个服务器它有哪些工具，然后调用其中一个。这正是 `Source`
@@ -132,8 +156,9 @@ URI 变按 `MediaSource::Url` 走的 `File`——而结果里的 `structuredCont
 枚举要付给编译器的价钱，也是将来新增的块类型落在一个有答案的地方。
 
 一个来源列举的工具不声明任何能力，这个来源也不例外：能力是通向本进程的把手，而一个从别的进程回答的
-工具拿不到它。这个客户端同样不回答 prompts、resources、sampling、roots 和 elicitation——回答那些就是
-替应用回答了。
+工具拿不到它。这个来源目前也不上报进度：协议里的 progress 通知还没有接入 `ToolProgressSink`，所以
+传给 `call_with_progress` 的 sink 不会收到它列出的工具发出的进度。这个客户端同样不回答 prompts、
+resources、sampling、roots 和 elicitation——回答那些就是替应用回答了。
 
 因此 `rmcp` 永远不在核心里：它是一个协议客户端，所以藏在 `dep:` 和一个 feature 后面，并且关掉默认
 feature，因为那组默认里有 `server`。不想要 MCP 客户端的构建不会背上任何 MCP 客户端，规则和驱动一样。

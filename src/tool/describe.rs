@@ -99,8 +99,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use super::*;
-    use crate::message::ToolName;
-    use crate::tool::{CapSet, Capability};
+    use crate::message::{Part, ToolName};
+    use crate::tool::{CapSet, Capability, Registry, ToolProgressSink};
 
     /// An inner tool that answers with a fixed text and records how it was called.
     ///
@@ -110,6 +110,7 @@ mod tests {
     struct Inner {
         needs: &'static [CapabilitySlot],
         meta: ToolMeta,
+        progress: Option<Part>,
         calls: AtomicU32,
         bound: AtomicBool,
     }
@@ -126,6 +127,7 @@ mod tests {
             Self {
                 needs: &[],
                 meta: ToolMeta::default(),
+                progress: None,
                 calls: AtomicU32::new(0),
                 bound: AtomicBool::new(false),
             }
@@ -161,6 +163,9 @@ mod tests {
         ) -> Result<Content> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.bound.store(binding.valid(), Ordering::SeqCst);
+            if let Some(part) = &self.progress {
+                binding.progress().emit(part.clone());
+            }
             Ok(Content::text("inner"))
         }
     }
@@ -258,6 +263,89 @@ mod tests {
         assert!(
             inner.bound.load(Ordering::SeqCst),
             "the inner tool was handed the binding this call granted"
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_reported_by_the_inner_tool_reaches_the_calls_sink() {
+        // A wrapper that rebuilt the binding would drop the sink along with anything else the call was
+        // granted. The inner tool emits one part and the sink records it, so a lost binding is visible.
+        struct Recording {
+            parts: std::sync::Mutex<Vec<Part>>,
+        }
+
+        impl ToolProgressSink for Recording {
+            fn report(&self, _tool: &ToolName, _call_id: Option<&str>, part: Part) {
+                self.parts.lock().unwrap().push(part);
+            }
+        }
+
+        let reported = Part::Text {
+            text: "working".to_owned(),
+        };
+        let inner = Arc::new(Inner {
+            progress: Some(reported.clone()),
+            ..Inner::new()
+        });
+        let sink = Recording {
+            parts: std::sync::Mutex::new(Vec::new()),
+        };
+        let set = CapSet::new();
+        let name = inner.definition().name;
+        let binding = Binding::with_progress(set.view(), &name, None, &sink);
+
+        wrapped(&inner)
+            .execute(binding, &ToolArguments::empty())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            sink.parts.lock().unwrap().clone(),
+            vec![reported],
+            "the wrapper hands over the binding, so the inner tool's progress reaches the call's sink"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_tool_reports_progress_through_the_registry_sink() {
+        struct Recording {
+            seen: std::sync::Mutex<Vec<(ToolName, Option<String>, Part)>>,
+        }
+
+        impl ToolProgressSink for Recording {
+            fn report(&self, tool: &ToolName, call_id: Option<&str>, part: Part) {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((tool.clone(), call_id.map(str::to_owned), part));
+            }
+        }
+
+        let reported = Part::Text {
+            text: "working".to_owned(),
+        };
+        let inner = Arc::new(Inner {
+            progress: Some(reported.clone()),
+            ..Inner::new()
+        });
+        let name = inner.definition().name;
+        let mut registry = Registry::new();
+        registry.register(Arc::new(wrapped(&inner)) as Arc<dyn Tool>);
+        let set = CapSet::new();
+        let sink = Recording {
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let content = registry
+            .call_with_progress(&name, &set.view(), &ToolArguments::empty(), &sink)
+            .await
+            .unwrap();
+
+        assert_eq!(content, Content::text("inner"));
+        assert_eq!(
+            sink.seen.lock().unwrap().clone(),
+            vec![(name, None, reported)],
+            "the registry's sink receives the wrapped tool's progress under the dispatched name"
         );
     }
 }

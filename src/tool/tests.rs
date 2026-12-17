@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use super::*;
-use crate::message::{Content, ToolArguments, ToolName};
+use crate::message::{Content, MediaSource, Part, ToolArguments, ToolName};
 use crate::search::Query;
 use crate::{Error, ErrorKind};
 
@@ -191,6 +191,105 @@ impl Tool for Arrived {
     ) -> crate::error::Result<Content> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Content::text(self.name))
+    }
+}
+
+/// A tool that reports the parts it was given while it runs, optionally failing afterwards.
+///
+/// `enabled` records what the binding told it about the call, so a test can tell an inert binding
+/// from one attached to a sink.
+struct Reporting {
+    name: &'static str,
+    needs: &'static [CapabilitySlot],
+    parts: Vec<Part>,
+    fails: bool,
+    enabled: AtomicBool,
+    calls: AtomicU32,
+}
+
+impl Reporting {
+    fn new(name: &'static str, parts: Vec<Part>) -> Self {
+        Self {
+            name,
+            needs: &[],
+            parts,
+            fails: false,
+            enabled: AtomicBool::new(false),
+            calls: AtomicU32::new(0),
+        }
+    }
+
+    fn failing(name: &'static str, parts: Vec<Part>) -> Self {
+        Self {
+            fails: true,
+            ..Self::new(name, parts)
+        }
+    }
+
+    fn needing(mut self, needs: &'static [CapabilitySlot]) -> Self {
+        self.needs = needs;
+        self
+    }
+}
+
+#[async_trait]
+impl Tool for Reporting {
+    fn definition(&self) -> crate::message::ToolDefinition {
+        definition(self.name)
+    }
+
+    fn needs(&self) -> &'static [CapabilitySlot] {
+        self.needs
+    }
+
+    async fn execute(
+        &self,
+        binding: Binding<'_>,
+        _arguments: &ToolArguments,
+    ) -> crate::error::Result<Content> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.enabled
+            .store(binding.progress().enabled(), Ordering::SeqCst);
+        for part in &self.parts {
+            binding.progress().emit(part.clone());
+        }
+        if self.fails {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                format!("{} failed after progress", self.name),
+            ));
+        }
+        Ok(Content::text(format!("{} finished", self.name)))
+    }
+}
+
+/// One progress event a [`Recorder`] received, exactly as the sink saw it.
+#[derive(Debug, Clone, PartialEq)]
+struct Reported {
+    tool: ToolName,
+    call_id: Option<String>,
+    part: Part,
+}
+
+/// A sink that keeps every reported event in order.
+#[derive(Default)]
+struct Recorder {
+    reported: Mutex<Vec<Reported>>,
+}
+
+impl Recorder {
+    fn reported(&self) -> Vec<Reported> {
+        self.reported.lock().unwrap().clone()
+    }
+}
+
+impl ToolProgressSink for Recorder {
+    fn report(&self, tool: &ToolName, call_id: Option<&str>, part: Part) {
+        self.reported.lock().unwrap().push(Reported {
+            tool: tool.clone(),
+            call_id: call_id.map(str::to_owned),
+            part,
+        });
     }
 }
 
@@ -919,6 +1018,325 @@ async fn a_batch_of_nothing_is_answered_with_nothing() {
     let registry = Registry::new();
     let set = CapSet::new();
     assert!(registry.call_batch(&[], &set.view()).await.is_empty());
+}
+
+#[test]
+fn progress_without_a_sink_is_disabled_and_emitting_does_nothing() {
+    let mut set = CapSet::new();
+    set.provide::<dyn Ledger>(Arc::new(Notebook(1)));
+
+    let assembled = Binding::new(set.view());
+    assert!(!assembled.progress().enabled());
+    assembled.progress().emit(Part::Text {
+        text: "ignored".to_owned(),
+    });
+
+    let empty = Binding::empty();
+    assert!(!empty.progress().enabled());
+    empty.progress().emit(Part::Text {
+        text: "ignored".to_owned(),
+    });
+}
+
+#[tokio::test]
+async fn calls_without_a_sink_ignore_reported_progress_and_keep_their_result() {
+    let reporter = Arc::new(Reporting::new(
+        "reporting",
+        vec![Part::Text {
+            text: "working".to_owned(),
+        }],
+    ));
+    let mut registry = Registry::new();
+    registry.register(Arc::clone(&reporter) as Arc<dyn Tool>);
+    let set = CapSet::new();
+
+    let content = registry
+        .call(&tool_name("reporting"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(content, Content::text("reporting finished"));
+    assert!(
+        !reporter.enabled.load(Ordering::SeqCst),
+        "a call without a sink attaches no progress"
+    );
+
+    let results = registry
+        .call_batch(&[call("c1", "reporting")], &set.view())
+        .await;
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error);
+    assert_eq!(results[0].content, Content::text("reporting finished"));
+    assert!(
+        !reporter.enabled.load(Ordering::SeqCst),
+        "a batch without a sink attaches no progress either"
+    );
+    assert_eq!(reporter.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_tool_reports_each_part_in_order_and_only_what_it_emits() {
+    let parts = vec![
+        Part::Text {
+            text: "reading".to_owned(),
+        },
+        Part::Data {
+            media_type: Some("application/json".to_owned()),
+            value: serde_json::json!({"progress": 1}),
+        },
+        Part::Image {
+            source: MediaSource::Inline {
+                media_type: "image/png".to_owned(),
+                bytes: vec![1, 2, 3],
+            },
+        },
+    ];
+    let reporter = Arc::new(Reporting::new("reporting", parts.clone()));
+    let mut registry = Registry::new();
+    registry.register(Arc::clone(&reporter) as Arc<dyn Tool>);
+    let recorder = Recorder::default();
+    let set = CapSet::new();
+    let name = tool_name("reporting");
+
+    let content = registry
+        .call_with_progress(&name, &set.view(), &empty_args(), &recorder)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        content,
+        Content::text("reporting finished"),
+        "progress parts are not merged into the returned content"
+    );
+    assert!(
+        reporter.enabled.load(Ordering::SeqCst),
+        "a call made with a sink has progress enabled"
+    );
+    let reported = recorder.reported();
+    assert_eq!(
+        reported.len(),
+        parts.len(),
+        "no extra progress is sent when the tool succeeds"
+    );
+    assert!(
+        reported
+            .iter()
+            .all(|event| event.tool == name && event.call_id.is_none()),
+        "each part carries the tool name and no call id: {reported:?}"
+    );
+    let received: Vec<Part> = reported.into_iter().map(|event| event.part).collect();
+    assert_eq!(
+        received, parts,
+        "the sink receives every part unchanged and in order"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_reports_each_call_progress_with_its_own_id_in_order() {
+    let mut registry = Registry::new();
+    registry.extend([
+        Arc::new(Reporting::new(
+            "first",
+            vec![
+                Part::Text {
+                    text: "first-1".to_owned(),
+                },
+                Part::Text {
+                    text: "first-2".to_owned(),
+                },
+            ],
+        )) as Arc<dyn Tool>,
+        Arc::new(Reporting::new(
+            "second",
+            vec![Part::Text {
+                text: "second-1".to_owned(),
+            }],
+        )) as Arc<dyn Tool>,
+    ]);
+    let recorder = Recorder::default();
+    let set = CapSet::new();
+    let batch = [call("c1", "first"), call("c2", "second")];
+
+    let results = registry
+        .call_batch_with_progress(&batch, &set.view(), &recorder)
+        .await;
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].call_id, "c1");
+    assert_eq!(results[0].content, Content::text("first finished"));
+    assert!(!results[0].is_error);
+    assert_eq!(results[1].call_id, "c2");
+    assert_eq!(results[1].content, Content::text("second finished"));
+    assert!(!results[1].is_error);
+
+    let seen: Vec<(String, Option<String>, String)> = recorder
+        .reported()
+        .into_iter()
+        .map(|event| {
+            let text = match event.part {
+                Part::Text { text } => text,
+                other => panic!("unexpected progress part: {other:?}"),
+            };
+            (event.tool.as_str().to_owned(), event.call_id, text)
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (
+                "first".to_owned(),
+                Some("c1".to_owned()),
+                "first-1".to_owned(),
+            ),
+            (
+                "first".to_owned(),
+                Some("c1".to_owned()),
+                "first-2".to_owned(),
+            ),
+            (
+                "second".to_owned(),
+                Some("c2".to_owned()),
+                "second-1".to_owned(),
+            ),
+        ],
+        "progress follows sequential execution and names each call"
+    );
+}
+
+#[tokio::test]
+async fn progress_reported_before_a_single_call_fails_is_kept() {
+    let parts = vec![
+        Part::Text {
+            text: "starting".to_owned(),
+        },
+        Part::Data {
+            media_type: None,
+            value: serde_json::json!({"attempt": 1}),
+        },
+    ];
+    let reporter = Arc::new(Reporting::failing("reporting", parts.clone()));
+    let mut registry = Registry::new();
+    registry.register(Arc::clone(&reporter) as Arc<dyn Tool>);
+    let recorder = Recorder::default();
+    let set = CapSet::new();
+
+    let error = registry
+        .call_with_progress(
+            &tool_name("reporting"),
+            &set.view(),
+            &empty_args(),
+            &recorder,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert!(error.message.contains("failed after progress"), "{error:?}");
+    let received: Vec<Part> = recorder
+        .reported()
+        .into_iter()
+        .map(|event| event.part)
+        .collect();
+    assert_eq!(
+        received, parts,
+        "progress emitted before the failure still arrives"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_keeps_progress_from_a_call_that_then_fails() {
+    let parts = vec![Part::Text {
+        text: "almost".to_owned(),
+    }];
+    let mut registry = Registry::new();
+    registry.register(Arc::new(Reporting::failing("reporting", parts.clone())) as Arc<dyn Tool>);
+    let recorder = Recorder::default();
+    let set = CapSet::new();
+
+    let results = registry
+        .call_batch_with_progress(&[call("c1", "reporting")], &set.view(), &recorder)
+        .await;
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].call_id, "c1");
+    assert!(
+        results[0].is_error,
+        "a failed tool is still a readable result"
+    );
+    assert!(
+        results[0]
+            .content
+            .as_text()
+            .contains("failed after progress"),
+        "{:?}",
+        results[0].content
+    );
+    let reported = recorder.reported();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].tool, tool_name("reporting"));
+    assert_eq!(reported[0].call_id.as_deref(), Some("c1"));
+    assert_eq!(reported[0].part, parts[0]);
+}
+
+#[tokio::test]
+async fn an_unknown_tool_or_an_unsatisfied_capability_reports_no_progress() {
+    let reporter = Arc::new(
+        Reporting::new(
+            "reporting",
+            vec![Part::Text {
+                text: "should not arrive".to_owned(),
+            }],
+        )
+        .needing(&[<dyn Ledger as Capability>::SLOT]),
+    );
+    let mut registry = Registry::new();
+    registry.register(Arc::clone(&reporter) as Arc<dyn Tool>);
+    let recorder = Recorder::default();
+    let set = CapSet::new();
+
+    let error = registry
+        .call_with_progress(&tool_name("ghost"), &set.view(), &empty_args(), &recorder)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    assert!(
+        recorder.reported().is_empty(),
+        "an unknown tool never runs, so it reports nothing"
+    );
+
+    let error = registry
+        .call_with_progress(
+            &tool_name("reporting"),
+            &set.view(),
+            &empty_args(),
+            &recorder,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(
+        reporter.calls.load(Ordering::SeqCst),
+        0,
+        "an unsatisfied capability is refused before the tool runs"
+    );
+    assert!(
+        recorder.reported().is_empty(),
+        "a refused call reports no progress"
+    );
+
+    let results = registry
+        .call_batch_with_progress(
+            &[call("c1", "ghost"), call("c2", "reporting")],
+            &set.view(),
+            &recorder,
+        )
+        .await;
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|result| result.is_error));
+    assert_eq!(reporter.calls.load(Ordering::SeqCst), 0);
+    assert!(
+        recorder.reported().is_empty(),
+        "a batch reports nothing for calls that never ran"
+    );
 }
 
 /// A tool that answers under a name the test chooses, and says which implementation answered.

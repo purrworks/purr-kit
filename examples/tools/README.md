@@ -37,3 +37,8 @@ calls, so the two cases sit side by side.
 One call in the batch asks for a path outside the workspace and one asks to send mail. Both answers
 are `is_error=true`, and neither is an `Err` at the registry boundary: an `Err` there would hide the
 results of the calls that did work and would not be something a model can read.
+
+**Progress is observational.** The read tool reports a `Part` through `binding.progress().emit`
+while it runs, and `PrintProgress` receives it through `Registry::call_with_progress`. The sink sees
+the part as the tool works; the returned `Content` and the tool results stay unchanged, and progress
+never becomes part of them.

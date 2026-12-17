@@ -37,8 +37,19 @@ use crate::tracing::{Marked, Span, event, span};
 
 use super::binding::Binding;
 use super::capability::{Allow, CapSet, CapView, CapabilitySlot};
+use super::progress::ToolProgressSink;
 use super::refresh::{Listing, Refresh, SourceFailure, SourceStatus};
 use super::source::Source;
+
+/// The optional progress observer one call carries: its sink, and the call's id when a batch
+/// dispatched it.
+///
+/// Keeping the two together makes the invariant structural: a call id cannot exist without a sink.
+#[derive(Clone, Copy)]
+struct Observer<'a> {
+    call_id: Option<&'a str>,
+    sink: &'a dyn ToolProgressSink,
+}
 
 /// Advisory, execution-relevant metadata.
 ///
@@ -337,15 +348,23 @@ impl Registry {
         calls: &[ToolCall],
         capabilities: &CapView<'_>,
     ) -> Vec<ToolResult> {
-        let mut results = Vec::with_capacity(calls.len());
-        for call in calls {
-            let result = match self.call(&call.name, capabilities, &call.arguments).await {
-                Ok(content) => ToolResult::ok(&call.id, content),
-                Err(error) => ToolResult::failed(&call.id, error.to_string()),
-            };
-            results.push(result);
-        }
-        results
+        self.dispatch_batch(calls, capabilities, None).await
+    }
+
+    /// Run a batch of calls, reporting each call's progress to a sink.
+    ///
+    /// Sequential and in the order received, exactly like [`call_batch`](Registry::call_batch). Each
+    /// call's binding carries `progress`, and every part it emits names the tool and the call's id as
+    /// `Some(call.id)`. A call that cannot run produces no progress; one that fails keeps the progress
+    /// it emitted before failing and becomes a [`ToolResult`] with `is_error` set.
+    pub async fn call_batch_with_progress(
+        &self,
+        calls: &[ToolCall],
+        capabilities: &CapView<'_>,
+        progress: &dyn ToolProgressSink,
+    ) -> Vec<ToolResult> {
+        self.dispatch_batch(calls, capabilities, Some(progress))
+            .await
     }
 
     /// What a tool claims about itself.
@@ -372,6 +391,50 @@ impl Registry {
         name: &ToolName,
         capabilities: &CapView<'_>,
         arguments: &ToolArguments,
+    ) -> Result<Content> {
+        self.dispatch(name, capabilities, arguments, None).await
+    }
+
+    /// Run one call by name, reporting the progress the tool emits to a sink.
+    ///
+    /// The same call as [`call`](Registry::call), except that the tool's [`Binding::progress`] carries
+    /// `progress`: every part it emits arrives with this tool's name and `call_id: None`. Progress is
+    /// observational, so it is never added to the returned [`Content`]; an unknown tool or an
+    /// unsatisfied capability is refused before the tool runs and reports no progress.
+    ///
+    /// # Errors
+    ///
+    /// No tool has that name, the tool declared a capability this caller does not carry, or the tool
+    /// itself failed. Progress emitted before a failure is kept.
+    pub async fn call_with_progress(
+        &self,
+        name: &ToolName,
+        capabilities: &CapView<'_>,
+        arguments: &ToolArguments,
+        progress: &dyn ToolProgressSink,
+    ) -> Result<Content> {
+        self.dispatch(
+            name,
+            capabilities,
+            arguments,
+            Some(Observer {
+                call_id: None,
+                sink: progress,
+            }),
+        )
+        .await
+    }
+
+    /// The shared path of every call: resolve, check the declared needs, narrow, and run.
+    ///
+    /// The capability check lives here once rather than in each public entry point, and resolving
+    /// before the check is what keeps a refused call from reaching the tool or reporting progress.
+    async fn dispatch(
+        &self,
+        name: &ToolName,
+        capabilities: &CapView<'_>,
+        arguments: &ToolArguments,
+        observer: Option<Observer<'_>>,
     ) -> Result<Content> {
         // The one thing a `ToolResult` cannot say: how long the tool ran. A call that answered in two
         // seconds and one that answered in two minutes both arrive as content the model reads.
@@ -408,7 +471,41 @@ impl Registry {
 
         let allow = Allow::of(needs);
         let narrowed = capabilities.narrowed(&allow);
-        tool.execute(Binding::new(narrowed), arguments).await
+        let binding = match observer {
+            Some(observer) => {
+                Binding::with_progress(narrowed, name, observer.call_id, observer.sink)
+            }
+            None => Binding::new(narrowed),
+        };
+        tool.execute(binding, arguments).await
+    }
+
+    /// Run a batch by the same path as [`call`](Registry::call), with an optional sink.
+    ///
+    /// A call's id is passed only when a sink is attached: an old `call_batch` has no observer for a
+    /// progress event, so its binding stays as inert as one assembled with [`Binding::new`].
+    async fn dispatch_batch(
+        &self,
+        calls: &[ToolCall],
+        capabilities: &CapView<'_>,
+        progress: Option<&dyn ToolProgressSink>,
+    ) -> Vec<ToolResult> {
+        let mut results = Vec::with_capacity(calls.len());
+        for call in calls {
+            let observer = progress.map(|sink| Observer {
+                call_id: Some(call.id.as_str()),
+                sink,
+            });
+            let result = match self
+                .dispatch(&call.name, capabilities, &call.arguments, observer)
+                .await
+            {
+                Ok(content) => ToolResult::ok(&call.id, content),
+                Err(error) => ToolResult::failed(&call.id, error.to_string()),
+            };
+            results.push(result);
+        }
+        results
     }
 
     /// The tool a name refers to, when something serves it.

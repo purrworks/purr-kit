@@ -94,6 +94,15 @@ caller has to act on is named with the shape it changed.
 
 ### Added
 
+- `tool::ToolProgressSink` and `tool::Progress` report observational progress from a running tool.
+  `Binding::progress()` returns a call-scoped handle whose `emit` passes an existing
+  `message::Part` to a synchronous, best-effort sink; `enabled()` is false and `emit` is a no-op
+  for `Binding::new`, `Binding::empty`, `Registry::call` and `Registry::call_batch`.
+  `Registry::call_with_progress` and `Registry::call_batch_with_progress` supply the sink, tagging
+  each event with the tool name and `Some(call.id)` for batch calls. Progress never enters
+  `Message`, `ToolResult.content` or a model request, is not merged into the final `Content`, and is
+  not sent automatically on completion; unknown tools and unsatisfied capabilities produce none,
+  while progress emitted before a failure is kept.
 - `StreamEvent::PartEnd { index }` closes each streamed content part at its zero-based part position.
   Exactly one is emitted per streamed part after its last content event and before
   `StreamEvent::End`, including a part with no content event of its own (a whole part or a redacted
