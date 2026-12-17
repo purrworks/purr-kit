@@ -83,11 +83,13 @@ async fn images_are_reordered_by_index_and_a_failure_is_a_warning() {
     ];
     let mut stream = stream(frames, Some(3), false);
     let mut part_indices = Vec::new();
+    let mut part_ends = Vec::new();
     let mut ended = false;
     let mut usage_seen = false;
     while let Some(event) = stream.next().await {
         match event.unwrap() {
             StreamEvent::Part { index, .. } => part_indices.push(index),
+            StreamEvent::PartEnd { index } => part_ends.push(index),
             StreamEvent::Usage { usage } => {
                 usage_seen = true;
                 assert_eq!(usage.work.get(&WorkKind::ImagesGenerated), Some(&2));
@@ -103,6 +105,11 @@ async fn images_are_reordered_by_index_and_a_failure_is_a_warning() {
         part_indices,
         vec![1, 0],
         "completion order is preserved in events"
+    );
+    assert_eq!(
+        part_ends,
+        vec![1, 0],
+        "each successful image closes at its own index, and none closes for the failed image"
     );
     assert!(usage_seen);
     assert!(ended);
@@ -173,8 +180,12 @@ async fn a_stream_without_completed_is_truncated() {
     ));
     assert!(matches!(
         stream.next().await.unwrap().unwrap(),
-        StreamEvent::Part { .. }
+        StreamEvent::Part { index: 0, .. }
     ));
+    assert_eq!(
+        stream.next().await.unwrap().unwrap(),
+        StreamEvent::PartEnd { index: 0 }
+    );
     assert_eq!(
         stream.next().await.unwrap().unwrap_err().kind,
         crate::ErrorKind::Truncated
@@ -299,6 +310,65 @@ async fn a_completed_event_without_a_success_is_the_failure_it_reported() {
         }
     }
     assert_eq!(failure.unwrap().kind, crate::ErrorKind::Denied);
+}
+
+#[tokio::test]
+async fn every_successful_image_part_ends_immediately_and_no_failed_image_does() {
+    let frames = vec![
+        json!({
+            "type": "image_generation.partial_succeeded",
+            "image_index": 2,
+            "url": "https://example.com/2.jpg"
+        }),
+        json!({
+            "type": "image_generation.partial_failed",
+            "image_index": 1,
+            "code": "1027",
+            "message": "withheld"
+        }),
+        json!({
+            "type": "image_generation.partial_succeeded",
+            "image_index": 0,
+            "url": "https://example.com/0.jpg"
+        }),
+        json!({
+            "type": "image_generation.completed",
+            "usage": {"generated_images": 2}
+        }),
+    ];
+    let mut stream = stream(frames, Some(3), false);
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.unwrap());
+    }
+    for (at, event) in events.iter().enumerate() {
+        if let StreamEvent::Part { index, .. } = event {
+            assert_eq!(
+                events.get(at + 1),
+                Some(&StreamEvent::PartEnd { index: *index }),
+                "Part({index}) closes immediately at its own index: {events:?}"
+            );
+        }
+    }
+    let ends: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::PartEnd { index } => Some(*index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, vec![2, 0], "{events:?}");
+    assert!(
+        !ends.contains(&1),
+        "the failed image index emits no PartEnd"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(StreamEvent::End {
+            finish: FinishReason::Stop
+        })
+    ));
+    assert!(stream.result().is_ok());
 }
 
 #[tokio::test]

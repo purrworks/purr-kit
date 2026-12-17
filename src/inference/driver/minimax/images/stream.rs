@@ -322,6 +322,7 @@ impl Assembler {
                 },
             },
         });
+        self.pending.push_back(StreamEvent::PartEnd { index });
         Ok(())
     }
 

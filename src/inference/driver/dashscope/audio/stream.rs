@@ -34,6 +34,8 @@ pub(crate) struct Assembler {
     answer: Option<Result<GenerateResponse>>,
     failure: Option<Error>,
     started: bool,
+    /// Whether a `Chunk` was emitted for the audio part, which is what earns its `PartEnd`.
+    chunked: bool,
 }
 
 impl Assembler {
@@ -62,6 +64,7 @@ impl Assembler {
             answer: None,
             failure: None,
             started: false,
+            chunked: false,
         }
     }
 
@@ -262,6 +265,7 @@ impl Assembler {
                 self.bytes.extend_from_slice(&bytes);
                 self.media_type = Some(media_type.clone());
                 self.format = format.clone();
+                self.chunked = true;
                 self.pending.push_back(StreamEvent::Chunk {
                     index: 0,
                     bytes,
@@ -310,6 +314,9 @@ impl Assembler {
         )?;
         let finish = answer.finish;
         self.answer = Some(Ok(answer));
+        if self.chunked {
+            self.pending.push_back(StreamEvent::PartEnd { index: 0 });
+        }
         self.pending.push_back(StreamEvent::End { finish });
         Ok(())
     }
@@ -422,12 +429,14 @@ mod tests {
             "usage": {"characters": 2}
         }));
         let event = assembler.apply(&finished).unwrap().unwrap();
+        assert_eq!(event, StreamEvent::PartEnd { index: 0 });
         assert!(matches!(
-            event,
+            assembler.drain().unwrap().unwrap(),
             StreamEvent::End {
                 finish: FinishReason::Stop
             }
         ));
+        assert!(assembler.drain().is_none());
         let answer = assembler.result().unwrap();
         assert!(matches!(
             &answer.message.content.0[0],
@@ -489,6 +498,70 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_audio_part_ends_once_after_its_last_chunk_and_before_end() {
+        let mut assembler = assembler(false);
+        let first = frame(json!({
+            "output": {"audio": {"data": "AQID", "format": "wav"}}
+        }));
+        assert!(matches!(
+            assembler.apply(&first).unwrap().unwrap(),
+            StreamEvent::Start { .. }
+        ));
+        assert!(matches!(
+            assembler.drain().unwrap().unwrap(),
+            StreamEvent::Chunk { index: 0, .. }
+        ));
+        let second = frame(json!({
+            "output": {"audio": {"data": "BAUG", "format": "wav"}}
+        }));
+        assert!(matches!(
+            assembler.apply(&second).unwrap().unwrap(),
+            StreamEvent::Chunk { index: 0, .. }
+        ));
+        let stop = frame(json!({
+            "output": {"audio": {"data": ""}, "finish_reason": "stop"}
+        }));
+        let event = assembler.apply(&stop).unwrap().unwrap();
+        assert_eq!(
+            event,
+            StreamEvent::PartEnd { index: 0 },
+            "the media part closes before End"
+        );
+        assert!(matches!(
+            assembler.drain().unwrap().unwrap(),
+            StreamEvent::End {
+                finish: FinishReason::Stop
+            }
+        ));
+        assert!(assembler.drain().is_none(), "exactly one PartEnd");
+    }
+
+    #[test]
+    fn a_url_only_speech_stream_has_no_chunk_part_to_end() {
+        let mut assembler = assembler(false);
+        let url = frame(json!({
+            "output": {"audio": {"url": "https://example.com/a.mp3", "format": "mp3"}}
+        }));
+        assert!(matches!(
+            assembler.apply(&url).unwrap().unwrap(),
+            StreamEvent::Start { .. }
+        ));
+        let finished = frame(json!({"output": {"type": "finished"}}));
+        let event = assembler.apply(&finished).unwrap().unwrap();
+        assert!(
+            matches!(
+                event,
+                StreamEvent::End {
+                    finish: FinishReason::Stop
+                }
+            ),
+            "no PartEnd for a part that never streamed a chunk: {event:?}"
+        );
+        assert!(assembler.drain().is_none());
+        assert!(assembler.result().is_ok());
+    }
+
+    #[test]
     fn an_empty_terminal_audio_payload_does_not_change_assembled_bytes() {
         let mut assembler = assembler(false);
         let chunk = frame(json!({"output": {"audio": {"data": "AQID", "format": "wav"}}}));
@@ -500,8 +573,12 @@ mod tests {
                 "finish_reason": "stop"
             }
         }));
-        assert!(matches!(
+        assert_eq!(
             assembler.apply(&stop).unwrap().unwrap(),
+            StreamEvent::PartEnd { index: 0 }
+        );
+        assert!(matches!(
+            assembler.drain().unwrap().unwrap(),
             StreamEvent::End {
                 finish: FinishReason::Stop
             }
@@ -556,8 +633,12 @@ mod tests {
         ));
         assert!(!assembler.settled(), "null is still generating");
         let stop = frame(json!({"output": {"finish_reason": "stop"}}));
-        assert!(matches!(
+        assert_eq!(
             assembler.apply(&stop).unwrap().unwrap(),
+            StreamEvent::PartEnd { index: 0 }
+        );
+        assert!(matches!(
+            assembler.drain().unwrap().unwrap(),
             StreamEvent::End {
                 finish: FinishReason::Stop
             }

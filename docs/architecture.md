@@ -377,6 +377,16 @@ request. There is no configured default model: a call names its model.
 messages use. It once had a narrower `Modality` enum — the same five variants with no
 link between them — and a kind added to one silently went uncounted by the other.
 
+## Streamed answers
+
+A streaming generation emits `StreamEvent` values on one part index space: `Text`, `Reasoning`,
+`ToolCall`, `Part` and `Chunk` each address a content part by its zero-based position, and `PartEnd`
+closes a part after its last content event and before `End`. Exactly one `PartEnd` is emitted for
+every part that was actually streamed; when a driver closes several at once it emits them in
+ascending index order, and a failed or truncated stream emits none for a part it could not finish.
+For a tool call, `PartEnd` means its arguments were assembled and validated internally, while the
+full `ToolArguments` still comes from `Stream::result` rather than from the increments.
+
 ## Dependencies
 
 Always present, and three is the whole list:

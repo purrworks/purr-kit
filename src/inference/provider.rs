@@ -712,6 +712,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_part_end_event_reaches_the_caller_unchanged() {
+        let provider = Provider::new(Arc::new(Streaming {
+            events: vec![Ok(StreamEvent::PartEnd { index: 2 })],
+            answer: Some(Ok(answer())),
+        }));
+
+        let mut stream = provider.generate_stream(&model(), request()).await.unwrap();
+        let event = stream.next().await.unwrap().unwrap();
+        assert_eq!(event, StreamEvent::PartEnd { index: 2 });
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
     async fn a_streamed_answer_that_contradicts_its_totals_is_refused_at_the_end() {
         // The only place a stream can be checked: until it ends there is no complete answer.
         let provider = Provider::new(Arc::new(Streaming {

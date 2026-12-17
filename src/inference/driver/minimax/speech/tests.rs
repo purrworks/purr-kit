@@ -67,6 +67,7 @@ async fn chunks_carry_one_template_and_the_final_payload_replaces_them() {
     ];
     let mut stream = stream(frames);
     let mut chunks = Vec::new();
+    let mut part_ends = Vec::new();
     let mut usage = None;
     let mut ended = false;
     while let Some(event) = stream.next().await {
@@ -74,6 +75,7 @@ async fn chunks_carry_one_template_and_the_final_payload_replaces_them() {
             StreamEvent::Chunk {
                 bytes, template, ..
             } => chunks.push((bytes, template)),
+            StreamEvent::PartEnd { index } => part_ends.push(index),
             StreamEvent::Usage { usage: measured } => usage = Some(measured),
             StreamEvent::End { finish } => {
                 assert_eq!(finish, FinishReason::Stop);
@@ -83,6 +85,7 @@ async fn chunks_carry_one_template_and_the_final_payload_replaces_them() {
         }
     }
     assert_eq!(chunks.len(), 2);
+    assert_eq!(part_ends, vec![0], "one closed media part");
     assert!(
         chunks[0].1.is_some(),
         "the first chunk carries the template"
@@ -303,6 +306,82 @@ async fn an_unknown_status_or_a_whole_only_field_is_refused() {
         }
         assert!(failed);
     }
+}
+
+#[tokio::test]
+async fn a_streamed_speech_part_ends_once_after_its_chunks_and_before_end() {
+    let frames = vec![
+        json!({
+            "data": {"audio": "0001", "status": 1},
+            "extra_info": {"audio_format": "mp3"},
+            "base_resp": {"status_code": 0, "status_msg": ""}
+        }),
+        json!({
+            "data": {"audio": "000102", "status": 2},
+            "extra_info": {"audio_format": "mp3"},
+            "base_resp": {"status_code": 0, "status_msg": "success"}
+        }),
+    ];
+    let mut stream = stream(frames);
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.unwrap());
+    }
+    let last_chunk = events
+        .iter()
+        .rposition(|event| matches!(event, StreamEvent::Chunk { index: 0, .. }))
+        .unwrap();
+    let end_at = events
+        .iter()
+        .rposition(|event| matches!(event, StreamEvent::End { .. }))
+        .unwrap();
+    let part_ends: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match event {
+            StreamEvent::PartEnd { index: 0 } => Some(at),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(part_ends.len(), 1, "exactly one PartEnd: {events:?}");
+    assert!(
+        last_chunk < part_ends[0] && part_ends[0] < end_at,
+        "PartEnd follows the last chunk and precedes End: {events:?}"
+    );
+    assert!(matches!(
+        events[end_at],
+        StreamEvent::End {
+            finish: FinishReason::Stop
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_stream_does_not_emit_part_end_for_a_streamed_chunk() {
+    let frames = vec![
+        json!({
+            "data": {"audio": "0001", "status": 1},
+            "extra_info": {"audio_format": "mp3"},
+            "base_resp": {"status_code": 0, "status_msg": ""}
+        }),
+        json!({
+            "data": {"audio": "00", "status": 3},
+            "base_resp": {"status_code": 0, "status_msg": ""}
+        }),
+    ];
+    let mut stream = stream(frames);
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        if let Ok(event) = event {
+            events.push(event);
+        }
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::PartEnd { .. })),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]

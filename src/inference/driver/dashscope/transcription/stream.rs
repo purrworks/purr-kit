@@ -195,6 +195,7 @@ impl Assembler {
             .at("output.choices[0].finish_reason"));
         }
         let finish = response::finish_reason(&choice["finish_reason"])?;
+        let has_text = !self.parts.text.is_empty();
         let parts = std::mem::take(&mut self.parts);
         let answer = response::assemble(
             parts,
@@ -204,12 +205,14 @@ impl Assembler {
             self.request_id.clone(),
             self.model.as_deref(),
         )?;
+        if has_text {
+            self.pending.push_back(StreamEvent::PartEnd { index: 0 });
+        }
         if let Some(part @ Part::Data { .. }) = answer.message.content.0.last().cloned() {
-            self.pending.push_back(StreamEvent::Part {
-                index: u32::try_from(answer.message.content.0.len().saturating_sub(1))
-                    .unwrap_or(u32::MAX),
-                part,
-            });
+            let index =
+                u32::try_from(answer.message.content.0.len().saturating_sub(1)).unwrap_or(u32::MAX);
+            self.pending.push_back(StreamEvent::Part { index, part });
+            self.pending.push_back(StreamEvent::PartEnd { index });
         }
         let finish = answer.finish;
         self.answer = Some(Ok(answer));
@@ -271,6 +274,18 @@ mod tests {
         value.to_string()
     }
 
+    /// Append the event `apply` returned and everything queued behind it.
+    fn push_events(
+        assembler: &mut Assembler,
+        event: Option<StreamEvent>,
+        events: &mut Vec<StreamEvent>,
+    ) {
+        events.extend(event);
+        while let Some(event) = assembler.drain() {
+            events.push(event.unwrap());
+        }
+    }
+
     #[test]
     fn text_fragments_and_annotations_become_one_answer_with_usage() {
         let mut assembler = assembler();
@@ -308,19 +323,29 @@ mod tests {
             "usage": {"seconds": 0.5}
         }));
         let event = assembler.apply(&terminal).unwrap().unwrap();
-        assert!(matches!(
+        assert_eq!(
             event,
+            StreamEvent::PartEnd { index: 0 },
+            "the streamed text closes first"
+        );
+        assert!(matches!(
+            assembler.drain().unwrap().unwrap(),
             StreamEvent::Part {
-                part: Part::Data { .. },
-                ..
+                index: 1,
+                part: Part::Data { .. }
             }
         ));
+        assert_eq!(
+            assembler.drain().unwrap().unwrap(),
+            StreamEvent::PartEnd { index: 1 }
+        );
         assert!(matches!(
             assembler.drain().unwrap().unwrap(),
             StreamEvent::End {
                 finish: FinishReason::Stop
             }
         ));
+        assert!(assembler.drain().is_none());
         let answer = assembler.result().unwrap();
         assert_eq!(answer.message.content.as_text(), "hello");
         assert!(answer.message.content.0.iter().any(|part| matches!(
@@ -366,12 +391,81 @@ mod tests {
     #[test]
     fn a_stream_without_a_terminal_frame_is_truncated() {
         let mut assembler = assembler();
-        assembler
+        let mut events = Vec::new();
+        let event = assembler
             .apply(&frame(json!({
                 "output": {"choices": [{"finish_reason": null, "message": {"content": "hi"}}]}
             })))
             .unwrap();
+        push_events(&mut assembler, event, &mut events);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::PartEnd { .. })),
+            "a truncated stream emits no PartEnd: {events:?}"
+        );
         assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Truncated);
+    }
+
+    #[test]
+    fn a_text_only_transcript_closes_its_part_before_end() {
+        let mut assembler = assembler();
+        let mut events = Vec::new();
+        for data in [
+            frame(json!({
+                "output": {"choices": [{"finish_reason": null, "message": {"content": "hel"}}]}
+            })),
+            frame(json!({
+                "output": {"choices": [{"finish_reason": null, "message": {"content": "lo"}}]}
+            })),
+            frame(json!({
+                "output": {"choices": [{"finish_reason": "stop", "message": {"content": ""}}]},
+                "usage": {"seconds": 0.5}
+            })),
+        ] {
+            let event = assembler.apply(&data).unwrap();
+            push_events(&mut assembler, event, &mut events);
+        }
+        let part_ends: Vec<u32> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::PartEnd { index } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(part_ends, vec![0], "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Part { .. })),
+            "text arrived as increments, not a whole Part: {events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(StreamEvent::End {
+                finish: FinishReason::Stop
+            })
+        ));
+    }
+
+    #[test]
+    fn a_data_only_transcript_emits_part_and_part_end_at_index_zero() {
+        let mut assembler = assembler();
+        let mut events = Vec::new();
+        let event = assembler
+            .apply(&frame(json!({
+                "output": {"choices": [{
+                    "finish_reason": "stop",
+                    "message": {"annotations": [{"text": "hi"}]}
+                }]},
+                "usage": {"seconds": 1.0}
+            })))
+            .unwrap();
+        push_events(&mut assembler, event, &mut events);
+        assert_eq!(events.len(), 4, "Start, Part, PartEnd, End: {events:?}");
+        assert!(matches!(events[1], StreamEvent::Part { index: 0, .. }));
+        assert_eq!(events[2], StreamEvent::PartEnd { index: 0 });
+        assert!(matches!(events[3], StreamEvent::End { .. }));
     }
 
     #[test]

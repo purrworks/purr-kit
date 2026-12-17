@@ -765,3 +765,161 @@ fn a_citations_delta_on_another_block_or_without_a_citation_is_refused() {
     assert_eq!(error.kind, ErrorKind::Unusable);
     assert_eq!(error.field.as_deref(), Some("content[0]"));
 }
+
+#[test]
+fn part_end_closes_each_streamed_block_once_after_its_last_event_and_before_end() {
+    let mut assembler = assembler();
+    let shown = feed(
+        &mut assembler,
+        [
+            message_start(),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""}
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "why"}
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig"}
+            }),
+            block_stop(0),
+            text_start(1),
+            text_delta(1, "hello"),
+            block_stop(1),
+            tool_start(2),
+            json_delta(2, "{\"path\":\"a\"}"),
+            block_stop(2),
+            message_delta("tool_use", json!({"output_tokens": 5})),
+            message_stop(),
+        ],
+    );
+
+    let ends: Vec<(usize, u32)> = shown
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match event {
+            StreamEvent::PartEnd { index } => Some((at, *index)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ends.iter().map(|(_, index)| *index).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "one PartEnd per streamed block, in stop order: {shown:?}"
+    );
+    let end_at = shown.len() - 1;
+    assert!(matches!(
+        shown[end_at],
+        StreamEvent::End {
+            finish: FinishReason::ToolCalls
+        }
+    ));
+    for (part_end_at, index) in ends {
+        let last_content = shown
+            .iter()
+            .enumerate()
+            .filter_map(|(at, event)| match event {
+                StreamEvent::Text { index: i, .. }
+                | StreamEvent::Reasoning { index: i, .. }
+                | StreamEvent::ToolCall { index: i, .. }
+                    if *i == index =>
+                {
+                    Some(at)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap();
+        assert!(
+            last_content < part_end_at && part_end_at < end_at,
+            "PartEnd({index}) must follow its content and precede End: {shown:?}"
+        );
+    }
+}
+
+#[test]
+fn a_tool_call_whose_arguments_fail_validation_emits_no_part_end() {
+    let mut assembler = assembler();
+    let mut shown = Vec::new();
+    for frame in [message_start(), tool_start(0), json_delta(0, "{oops")] {
+        if let Some(event) = assembler.apply(&frame.to_string()).unwrap() {
+            shown.push(event);
+        }
+    }
+    let error = assembler.apply(&block_stop(0).to_string()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+    assert!(
+        !shown
+            .iter()
+            .any(|event| matches!(event, StreamEvent::PartEnd { .. })),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_second_stop_for_one_block_is_refused_without_a_second_part_end() {
+    let mut assembler = assembler();
+    let shown = feed(
+        &mut assembler,
+        [
+            message_start(),
+            text_start(0),
+            text_delta(0, "hi"),
+            block_stop(0),
+        ],
+    );
+    assert!(
+        matches!(shown.last(), Some(StreamEvent::PartEnd { index: 0 })),
+        "{shown:?}"
+    );
+    let error = assembler.apply(&block_stop(0).to_string()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+    assert_eq!(
+        shown
+            .iter()
+            .filter(|event| matches!(event, StreamEvent::PartEnd { index: 0 }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_stop_for_a_block_that_never_opened_is_refused_without_a_part_end() {
+    let mut assembler = assembler();
+    feed(&mut assembler, [message_start()]);
+    let error = assembler.apply(&block_stop(1).to_string()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[1]"));
+}
+
+#[test]
+fn an_unknown_block_emits_no_part_end() {
+    let mut assembler = assembler();
+    let shown = feed(
+        &mut assembler,
+        [
+            message_start(),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "brand_new_block"}
+            }),
+        ],
+    );
+    let event = assembler.apply(&block_stop(0).to_string()).unwrap();
+    assert!(event.is_none(), "{event:?}");
+    assert!(
+        !shown
+            .iter()
+            .any(|event| matches!(event, StreamEvent::PartEnd { .. })),
+        "{shown:?}"
+    );
+}

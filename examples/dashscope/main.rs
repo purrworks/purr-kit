@@ -286,6 +286,7 @@ async fn streamed_turn(provider: &Provider, model: &str) -> ExampleResult {
                 println!("stream: tool call name={name:?} args={args:?}");
             }
             StreamEvent::Part { part, .. } => println!("stream: part={part:?}"),
+            StreamEvent::PartEnd { index } => println!("\nstream: part={index} ended"),
             StreamEvent::Chunk { bytes, .. } => println!("stream: {} audio bytes", bytes.len()),
             StreamEvent::Start { request_id, .. } => {
                 println!("stream: request_id={request_id:?}")
