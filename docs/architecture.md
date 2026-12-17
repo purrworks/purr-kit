@@ -16,12 +16,12 @@ make them usable.
 
 ## Where to read next
 
-| File                              | What it answers                                                                       |
-| --------------------------------- | ------------------------------------------------------------------------------------- |
-| [docs/sandbox.md](sandbox.md)     | A boundary, the hosts that keep one, the remote pair, and where serving one begins.   |
-| [docs/tools.md](tools.md)         | Capabilities, the registry, tool indices, `Described`, and an MCP server as a source. |
-| [docs/skills.md](skills.md)       | `SKILL.md`, the catalogue, ranking, refresh and warnings.                             |
-| [docs/telemetry.md](telemetry.md) | The events this crate emits, and the three rules that decide what may be one.         |
+| File                              | What it answers                                                                                      |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| [docs/sandbox.md](sandbox.md)     | A boundary, the hosts that keep one, the remote pair, and where serving one begins.                  |
+| [docs/tools.md](tools.md)         | Capabilities, the registry, tool progress, tool indices, `Described`, and an MCP server as a source. |
+| [docs/skills.md](skills.md)       | `SKILL.md`, the catalogue, ranking, refresh and warnings.                                            |
+| [docs/telemetry.md](telemetry.md) | The events this crate emits, and the three rules that decide what may be one.                        |
 
 ## One crate, opt-in implementations
 
@@ -134,6 +134,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
                       Seatbelt           a profile drawn by macOS Seatbelt
                       Remote             one boundary on the far side of a connection
 tool         Tool · ToolMeta · Registry · Binding
+             Progress · ToolProgressSink  Part payload reported during a call, not in a message
              ToolIndex · Lexical
              Capability · CapabilitySlot · CapSet · CapView · Allow · Unsatisfied
              Source · Static · Refresh · SourceStatus
@@ -144,6 +145,10 @@ skill        Skill · SkillName · SkillMeta · SkillIndex · Sources · Warning
                       Live · Refresh     the same, rebuilt and swapped while it is being read
 search       Query · Document · Bm25     a question, a thing to rank, and the ranker
 ```
+
+`tool::Progress` and `tool::ToolProgressSink` carry progress a tool reports while it runs: the
+payload is an existing `Part` delivered synchronously to a sink, and it never enters a message, a
+`ToolResult` or a model request.
 
 `Capabilities` keeps content shapes and tasks apart: `inputs` and `outputs` are `PartKind` lists
 naming what a call carries and produces, while `operations` (`Operation`) names the call kinds a

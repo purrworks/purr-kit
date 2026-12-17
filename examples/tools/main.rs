@@ -9,8 +9,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use purr_kit::error::{Error, ErrorKind, Result};
-use purr_kit::message::{Content, ToolArguments, ToolCall, ToolDefinition, ToolName};
-use purr_kit::tool::{Binding, CapSet, Capability, CapabilitySlot, Registry, Tool};
+use purr_kit::message::{Content, Part, ToolArguments, ToolCall, ToolDefinition, ToolName};
+use purr_kit::tool::{
+    Binding, CapSet, Capability, CapabilitySlot, Registry, Tool, ToolProgressSink,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -98,6 +100,11 @@ impl Tool for ReadFile {
             ))
             .at("path"));
         }
+        // Progress is observational: it is handed to the caller's sink while the work runs and never
+        // becomes part of the tool's result.
+        binding.progress().emit(Part::Text {
+            text: format!("reading {path}"),
+        });
         let text = std::fs::read_to_string(root.join(relative)).map_err(|error| {
             Error::new(
                 ErrorKind::NotFound,
@@ -164,6 +171,18 @@ impl Tool for SendEmail {
     }
 }
 
+/// A progress sink that prints each part as the tool reports it.
+struct PrintProgress;
+
+impl ToolProgressSink for PrintProgress {
+    fn report(&self, tool: &ToolName, call_id: Option<&str>, part: Part) {
+        match call_id {
+            Some(id) => println!("  progress {tool} [{id}]: {part:?}"),
+            None => println!("  progress {tool}: {part:?}"),
+        }
+    }
+}
+
 /// One call, as a model would produce it.
 fn call(id: &str, name: &str, arguments: &str) -> Result<ToolCall> {
     Ok(ToolCall {
@@ -216,6 +235,23 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         "unsatisfied with the workspace: {}",
         registry.unsatisfied(&capabilities).len()
     );
+
+    // A single call with a progress sink: the tool emits a Part while it runs and the sink prints
+    // it. The returned content is only the tool's result; progress never joins it.
+    println!("with progress:");
+    let observed = call("observed", "read_file", r#"{"path":"notes.txt"}"#)?;
+    match registry
+        .call_with_progress(
+            &observed.name,
+            &capabilities.view(),
+            &observed.arguments,
+            &PrintProgress,
+        )
+        .await
+    {
+        Ok(content) => println!("  result: {:?}", content.as_text()),
+        Err(error) => println!("  failed: {error}"),
+    }
 
     // Every call is answered, in order. The registry narrows each tool's binding to what it
     // declared, so `send_email` cannot reach the workspace even though this call view holds it.

@@ -14,12 +14,12 @@ seam 真的能用。
 
 ## 接下来读什么
 
-| 文件                                 | 回答什么问题                                                         |
-| ------------------------------------ | -------------------------------------------------------------------- |
-| [docs/CN/sandbox.md](sandbox.md)     | 边界、守住边界的宿主、远端这一对，以及把一个沙箱服务出去从哪里开始。 |
-| [docs/CN/tools.md](tools.md)         | 能力、注册表、工具索引、`Described`，以及作为来源的 MCP 服务器。     |
-| [docs/CN/skills.md](skills.md)       | `SKILL.md`、目录册、排序、重载与警告。                               |
-| [docs/CN/telemetry.md](telemetry.md) | 这个 crate 发出的事件，以及决定什么能成为一条事件的三条规则。        |
+| 文件                                 | 回答什么问题                                                               |
+| ------------------------------------ | -------------------------------------------------------------------------- |
+| [docs/CN/sandbox.md](sandbox.md)     | 边界、守住边界的宿主、远端这一对，以及把一个沙箱服务出去从哪里开始。       |
+| [docs/CN/tools.md](tools.md)         | 能力、注册表、工具进度、工具索引、`Described`，以及作为来源的 MCP 服务器。 |
+| [docs/CN/skills.md](skills.md)       | `SKILL.md`、目录册、排序、重载与警告。                                     |
+| [docs/CN/telemetry.md](telemetry.md) | 这个 crate 发出的事件，以及决定什么能成为一条事件的三条规则。              |
 
 ## 一个 crate，实现可选
 
@@ -127,6 +127,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
                       Seatbelt           由 sandbox-exec 与 Seatbelt 策略画边界的宿主
                       Remote             连接另一头的一个边界
 tool         Tool · ToolMeta · Registry · Binding
+             Progress · ToolProgressSink  工具运行期间上报的 Part 载荷，不进入消息
              ToolIndex · Lexical
              Capability · CapabilitySlot · CapSet · CapView · Allow · Unsatisfied
              Source · Static · Refresh · SourceStatus
@@ -164,6 +165,9 @@ tool/mcp/    transport  服务器在哪，以及这个来源与它保持的那�
              content    一次调用的结果，逐块映射，或者拒绝
              error      协议层的失败，翻成本 crate 的词汇
 ```
+
+`tool::Progress` 与 `tool::ToolProgressSink` 承载工具运行期间上报的进度：载荷是同步交给 sink 的已有
+`Part`，从不进入消息、`ToolResult` 或模型请求。
 
 `Capabilities` 把内容形状与任务分开：`inputs` 与 `outputs` 是 `PartKind` 列表，描述调用携带与产出的
 内容，`operations`（`Operation`）才是模型服务的调用种类。一个音频输入的对话模型与一个转写模型可以声明

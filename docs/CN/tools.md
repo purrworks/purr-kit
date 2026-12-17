@@ -101,6 +101,28 @@ Schema 是实现拿来解析参数的，一份和它不一致的定义，会让�
 一次搜索会重新排序它，因为这个索引读的一半就是描述。把 prompt 塞进预算和调整检索，是同一件事的两面。空描述是允许的，代价是工具失
 去搜索里的那一半：它只能靠名字被找到，靠任何描述它用途的词都找不到。
 
+## 流式进度
+
+工具在运行期间可以上报自己正在做什么。载荷就是已有的 `message::Part`，没有单独的进度类型：散文用
+`Part::Text`，结构化进度用 `Part::Data`，例如 `{"stage":"download","percent":40}`。sink 读种类和值
+即可，不需要解析散文。
+
+工具在 `execute` 里读 `binding.progress()`。`Progress::enabled` 说明这次调用有没有接上 sink，
+`Progress::emit(part)` 把一个 part 交给它。没有 sink 的绑定——`Binding::new` 或 `Binding::empty`
+构造的绑定，以及 `Registry::call` 与 `Registry::call_batch` 交给工具的绑定——`enabled()` 为 false，
+`emit` 是 no-op。句柄借用绑定，所以不能活过这次调用。
+
+想要进度的调用方实现 `ToolProgressSink`，单次调用把它传给 `Registry::call_with_progress`，批次传给
+`Registry::call_batch_with_progress`。`report(&self, tool, call_id, part)` 收到正在运行的工具名、
+`call_id`（只有批次调度时为 `Some`，值为该调的 id；单次调用为 `None`）以及 part。回调是同步、尽力
+而为的：返回 `()` 且必须快速返回，这里不会创建 channel、runtime 或后台任务——需要送到别处的 sink
+自己拥有那套机制。`Described` 原样转交它收到的绑定，所以包装工具不会藏掉进度。
+
+进度是观测性的。它从不进入 `Message`、`ToolResult.content` 或模型请求，不会合并进返回的 `Content`，
+工具成功时也不会自动补发任何进度。未知工具或能力不满足时，工具在运行前就被拒绝，不产生进度；工具失败
+前已经发出的进度会保留，而调用本身的失败仍然是 `call_with_progress` 的 `Err` 或
+`call_batch_with_progress` 里 `is_error` 置位的 `ToolResult`。
+
 ## 一个 MCP 服务器就是一个来源
 
 Model Context Protocol 是一套线协议：问一个服务器它有哪些工具，然后调用其中一个。这正是 `Source`

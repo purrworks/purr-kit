@@ -141,6 +141,34 @@ reranks it, because a description is half of what the index reads. Fitting a pro
 two sides. An empty description is allowed and costs a tool its half of a search: it is found by its
 name and by no term that says what it is for.
 
+## Streaming progress
+
+A tool can report what it is doing while it runs. The payload is the existing `message::Part` — no
+separate progress type — so prose is `Part::Text` and structured progress is `Part::Data`, for
+example `{"stage":"download","percent":40}`. A sink can read the kind and value without parsing
+prose.
+
+Inside `execute`, a tool reads `binding.progress()`. `Progress::enabled` says whether a sink is
+attached, and `Progress::emit(part)` hands one part to it. A binding without a sink — one built by
+`Binding::new` or `Binding::empty`, and the one `Registry::call` and `Registry::call_batch` hand to
+a tool — has `enabled()` false, and `emit` is a no-op. The handle borrows the binding, so it cannot
+outlive the call.
+
+A caller that wants progress implements `ToolProgressSink` and passes it to
+`Registry::call_with_progress` for a single call or `Registry::call_batch_with_progress` for a
+batch. `report(&self, tool, call_id, part)` receives the running tool's name, `call_id` as `Some`
+with the batch call's id only for a batch dispatch (`None` for a single call), and the part. The
+callback is synchronous and best-effort: it returns `()` and must return quickly, with no channel,
+runtime or background task created here — a sink that wants to deliver elsewhere owns that
+machinery. `Described` forwards the binding it was given, so wrapping a tool does not hide its
+progress.
+
+Progress is observational. It never enters a `Message`, `ToolResult.content` or a model request, is
+not merged into the returned `Content`, and nothing is sent automatically when a tool succeeds. An
+unknown tool or an unsatisfied capability is refused before the tool runs and produces no progress;
+progress emitted before a tool fails is kept, while the call's failure is still an `Err` from
+`call_with_progress` or a `ToolResult` with `is_error` set from `call_batch_with_progress`.
+
 ## An MCP server is a source
 
 The Model Context Protocol is a wire for asking a server what tools it has and for calling one of them.

@@ -7,12 +7,18 @@
 //! The binding **borrows** its capabilities rather than owning them. A tool that needs one across
 //! calls clones the `Arc` explicitly, which makes the lifetime visible at the line where it happens;
 //! a tool cannot keep the binding itself, so authority ends with the call that granted it.
+//!
+//! The binding also borrows the call's progress sink, when one was supplied. Progress is
+//! observational and best-effort, and the handle [`Binding::progress`] returns borrows the binding
+//! for the same reason capabilities do: a tool cannot keep it past the call that granted it.
 
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
+use crate::message::ToolName;
 
 use super::capability::{CapView, Capability};
+use super::progress::{Progress, ToolProgressSink};
 
 /// What one call may reach.
 ///
@@ -21,19 +27,57 @@ use super::capability::{CapView, Capability};
 #[derive(Clone)]
 pub struct Binding<'a> {
     caps: Option<CapView<'a>>,
+    progress: Option<(&'a ToolName, Option<&'a str>, &'a dyn ToolProgressSink)>,
 }
 
 impl<'a> Binding<'a> {
     /// Assemble the authority for one call.
     #[must_use]
     pub fn new(caps: CapView<'a>) -> Self {
-        Self { caps: Some(caps) }
+        Self {
+            caps: Some(caps),
+            progress: None,
+        }
     }
 
     /// A binding that carries nothing, which is what a tool gets when nothing was assembled.
     #[must_use]
     pub fn empty() -> Self {
-        Self { caps: None }
+        Self {
+            caps: None,
+            progress: None,
+        }
+    }
+
+    /// Assemble a binding that also carries progress for one call.
+    ///
+    /// Internal to the registry: a caller attaches a sink through
+    /// [`Registry::call_with_progress`](super::Registry::call_with_progress) or
+    /// [`Registry::call_batch_with_progress`](super::Registry::call_batch_with_progress), rather than
+    /// handing a tool a binding of its own.
+    #[must_use]
+    pub(super) fn with_progress(
+        caps: CapView<'a>,
+        tool: &'a ToolName,
+        call_id: Option<&'a str>,
+        sink: &'a dyn ToolProgressSink,
+    ) -> Self {
+        Self {
+            caps: Some(caps),
+            progress: Some((tool, call_id, sink)),
+        }
+    }
+
+    /// The progress handle for this call.
+    ///
+    /// A binding built with [`Binding::new`], [`Binding::empty`] or for a registry call without a
+    /// sink carries no progress, so the handle is disabled and [`Progress::emit`] is a no-op.
+    #[must_use]
+    pub fn progress(&self) -> Progress<'_> {
+        match &self.progress {
+            Some((tool, call_id, sink)) => Progress::attached(tool, *call_id, *sink),
+            None => Progress::disabled(),
+        }
     }
 
     /// Whether anything was assembled at all.
