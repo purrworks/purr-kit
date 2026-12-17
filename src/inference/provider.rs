@@ -9,8 +9,9 @@
 //! The traits are the door a driver implements. [`Provider`] is the door an application calls, and it
 //! exists because three checks have to happen somewhere and none belongs in every driver:
 //!
-//! - a generation request naming an operation — an embedding, a decision, a tool-call declaration —
-//!   is refused before dispatch, because no driver can honour it;
+//! - a generation request naming a part kind that is not an output shape — a file, structured data,
+//!   a tool call, a tool result or reasoning — is refused before dispatch, because no driver can
+//!   honour it;
 //! - a request carrying options the driver does not declare is refused before dispatch;
 //! - an answer whose accounting contradicts itself is refused after it, rather than being recorded
 //!   and added up later.
@@ -26,6 +27,7 @@ use super::{
     ModelRequest, StreamEvent, accept,
 };
 use crate::error::{Error, ErrorKind, Result};
+use crate::message::PartKind;
 
 /// One generation call, answered incrementally.
 ///
@@ -153,9 +155,9 @@ impl Provider {
 
     /// The generator, unchecked.
     ///
-    /// For a driver's own tests. An application calls [`Provider::generate`], which refuses an
-    /// operation in place of a shape, refuses options the driver does not declare, and checks the
-    /// accounting before returning it.
+    /// For a driver's own tests. An application calls [`Provider::generate`], which refuses a
+    /// non-shape part kind in place of an output shape, refuses options the driver does not declare,
+    /// and checks the accounting before returning it.
     #[must_use]
     pub fn generator(&self) -> &dyn Generator {
         self.generator.as_ref()
@@ -170,10 +172,9 @@ impl Provider {
     /// # Errors
     ///
     /// The conversation is not well formed (an unanswered tool call, a part under a role that cannot
-    /// say it), the request names an operation rather than a shape (see
-    /// [`crate::inference::Output::is_generation`]), carries an
-    /// option the driver does not declare, the provider failed, or the answer contradicts its own
-    /// totals.
+    /// say it), the request names a part kind other than [`PartKind::Text`], [`PartKind::Image`],
+    /// [`PartKind::Audio`] or [`PartKind::Video`], carries an option the driver does not declare, the
+    /// provider failed, or the answer contradicts its own totals.
     pub async fn generate(
         &self,
         model: &ModelRef,
@@ -192,8 +193,9 @@ impl Provider {
     ///
     /// # Errors
     ///
-    /// The conversation is not well formed, the request names an operation rather than a shape, carries
-    /// an unknown option, or the provider refused to start. The returned stream validates every usage
+    /// The conversation is not well formed, the request names a part kind other than the four
+    /// generation shapes, carries an unknown option, or the provider refused to start. The returned
+    /// stream validates every usage
     /// event and its assembled answer when [`Stream::result`] is called, so a contradictory interim
     /// account or final answer is refused there.
     pub async fn generate_stream(
@@ -285,19 +287,20 @@ impl std::fmt::Debug for Provider {
     }
 }
 
-/// Refuse a generation request that asks for an operation.
+/// Refuse a generation request whose `output` names a part kind a request cannot ask for.
 ///
-/// `Output` names both shapes and operations, so a `ModelRequest` can say `Embed`. It cannot mean
-/// anything: an embedding call has its own request type, and a driver that received this one would
-/// have to guess whether the caller wanted vectors or an answer. Guessing is what a type would have
-/// prevented, so the check is here, once, at the door.
+/// `ModelRequest::output` is a [`PartKind`], so a caller can write a file, structured data, a tool
+/// call, a tool result or reasoning into it. Those are message content kinds, not output shapes a
+/// generation request can ask for: tool calls ride on an assistant turn, and the others are parts a
+/// response may carry rather than shapes to request. The check is here, once, at the door rather
+/// than in each driver.
 fn generation_output(request: &ModelRequest) -> Result<()> {
     match request.output {
-        Some(output) if !output.is_generation() => Err(Error::invalid(format!(
-            "{output:?} is not something a generation call produces"
+        None | Some(PartKind::Text | PartKind::Image | PartKind::Audio | PartKind::Video) => Ok(()),
+        Some(kind) => Err(Error::invalid(format!(
+            "{kind:?} is not an output shape a generation request can ask for"
         ))
         .at("output")),
-        _ => Ok(()),
     }
 }
 
@@ -346,11 +349,11 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::Message;
     use crate::inference::{
-        FinishReason, ModelRef, Options, Outcome, Output, Probability, ProviderOptions, Question,
+        FinishReason, ModelRef, Options, Outcome, Probability, ProviderOptions, Question,
         QuestionKind, Usage, Verdict,
     };
+    use crate::{Message, message::PartKind};
 
     #[derive(Debug, Clone, PartialEq)]
     struct Temperature(f32);
@@ -601,7 +604,7 @@ mod tests {
         // A malformed conversation is refused before the shape or options are looked at.
         let mut malformed = request();
         malformed.messages = unanswered_call();
-        malformed.output = Some(Output::Embed);
+        malformed.output = Some(PartKind::ToolCall);
         malformed.options.insert(Size(1));
         let error = provider.generate(&model(), malformed).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
@@ -609,7 +612,7 @@ mod tests {
 
         // A valid conversation but a non-shape output is refused before unknown options.
         let mut bad_output = request();
-        bad_output.output = Some(Output::Embed);
+        bad_output.output = Some(PartKind::ToolCall);
         bad_output.options.insert(Size(1));
         let error = provider.generate(&model(), bad_output).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
@@ -932,36 +935,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_generation_call_cannot_ask_for_an_operation() {
-        // `Output` names both shapes and operations, so this request is writable and meaningless.
-        // The door refuses it rather than leaving a driver to guess. Driven by `Output::all()`: a
-        // hand-written list would stop testing the variant someone adds next year.
-        let provider = Provider::new(Arc::new(Quiet));
-        let mut refused = 0;
-        for operation in Output::all()
-            .iter()
-            .filter(|output| !output.is_generation())
-        {
-            let mut request = request();
-            request.output = Some(*operation);
-            let error = provider.generate(&model(), request).await.unwrap_err();
-            assert_eq!(error.kind, ErrorKind::Invalid, "{operation:?}");
-            assert_eq!(error.field.as_deref(), Some("output"), "{operation:?}");
-            refused += 1;
+    async fn a_generation_call_cannot_ask_for_a_non_shape_part_kind() {
+        // `PartKind` names every content kind a message can carry, so a request can name a file or a
+        // tool call as its output. None of them is a generation shape; the door refuses them rather
+        // than leaving a driver to guess.
+        const SHAPES: [PartKind; 4] = [
+            PartKind::Text,
+            PartKind::Image,
+            PartKind::Audio,
+            PartKind::Video,
+        ];
+        const REFUSED: [PartKind; 5] = [
+            PartKind::File,
+            PartKind::Data,
+            PartKind::ToolCall,
+            PartKind::ToolResult,
+            PartKind::Reasoning,
+        ];
+        for kind in PartKind::all() {
+            assert!(
+                SHAPES.contains(kind) ^ REFUSED.contains(kind),
+                "{kind:?} must be classified as either a generation shape or a refused kind"
+            );
         }
-        assert_eq!(refused, 3, "the operations are ToolCall, Embed and Decide");
+
+        let provider = Provider::new(Arc::new(Quiet));
+        for kind in REFUSED {
+            let mut generate_request = request();
+            generate_request.output = Some(kind);
+            let error = provider
+                .generate(&model(), generate_request)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Invalid, "{kind:?}");
+            assert_eq!(error.field.as_deref(), Some("output"), "{kind:?}");
+
+            let mut stream_request = request();
+            stream_request.output = Some(kind);
+            let error = provider
+                .generate_stream(&model(), stream_request)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.kind, ErrorKind::Invalid, "{kind:?} stream");
+            assert_eq!(error.field.as_deref(), Some("output"), "{kind:?} stream");
+        }
     }
 
     #[tokio::test]
-    async fn a_generation_call_may_ask_for_any_shape() {
+    async fn a_generation_call_may_ask_for_any_output_shape() {
         let provider = Provider::new(Arc::new(Quiet));
-        let mut admitted = 0;
-        for shape in Output::all().iter().filter(|output| output.is_generation()) {
+        for shape in [
+            PartKind::Text,
+            PartKind::Image,
+            PartKind::Audio,
+            PartKind::Video,
+        ] {
             let mut request = request();
-            request.output = Some(*shape);
+            request.output = Some(shape);
             provider.generate(&model(), request).await.unwrap();
-            admitted += 1;
         }
-        assert_eq!(admitted, 4, "the shapes are Text, Image, Audio and Video");
     }
 }

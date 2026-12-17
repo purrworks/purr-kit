@@ -17,8 +17,8 @@ use std::thread::JoinHandle;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::inference::{DecisionRequest, EmbedRequest, ModelRef, Output, StreamEvent, WorkKind};
-use crate::message::{Content, MediaSource, Message, Part};
+use crate::inference::{DecisionRequest, EmbedRequest, ModelRef, StreamEvent, WorkKind};
+use crate::message::{Content, MediaSource, Message, Part, PartKind};
 
 fn model() -> ModelRef {
     ModelRef::new("minimax/MiniMax-H3-Image").unwrap()
@@ -42,7 +42,7 @@ fn driver(base_url: &str) -> MiniMax {
 fn image_request() -> ModelRequest {
     let mut request = ModelRequest {
         messages: std::sync::Arc::from([Message::user("an orange cat")]),
-        output: Some(Output::Image),
+        output: Some(PartKind::Image),
         ..ModelRequest::default()
     };
     request.options.insert(ImagesOptions {
@@ -68,7 +68,7 @@ fn speech_request() -> ModelRequest {
     });
     let mut request = ModelRequest {
         messages: std::sync::Arc::from([Message::user("say this")]),
-        output: Some(Output::Audio),
+        output: Some(PartKind::Audio),
         ..ModelRequest::default()
     };
     request.options.insert(options);
@@ -250,7 +250,7 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     assert_eq!(error.field.as_deref(), Some("options"));
 
     let mut text = image_request();
-    text.output = Some(Output::Text);
+    text.output = Some(PartKind::Text);
     let error = driver
         .provider()
         .generate(&model(), text)
@@ -260,7 +260,7 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     assert_eq!(error.field.as_deref(), Some("output"));
 
     let mut video = image_request();
-    video.output = Some(Output::Video);
+    video.output = Some(PartKind::Video);
     let error = driver
         .provider()
         .generate(&model(), video)
@@ -270,7 +270,7 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     assert_eq!(error.field.as_deref(), Some("output"));
 
     let mut video_speech = speech_request();
-    video_speech.output = Some(Output::Video);
+    video_speech.output = Some(PartKind::Video);
     assert_eq!(
         driver
             .provider()
@@ -281,9 +281,9 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
         ErrorKind::Unsupported
     );
 
-    let mut image_without_options = ModelRequest {
+    let image_without_options = ModelRequest {
         messages: std::sync::Arc::from([Message::user("a cat")]),
-        output: Some(Output::Image),
+        output: Some(PartKind::Image),
         ..ModelRequest::default()
     };
     assert_eq!(
@@ -307,7 +307,7 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     assert_eq!(error.field.as_deref(), Some("options"));
 
     let mut image_as_audio = image_request();
-    image_as_audio.output = Some(Output::Audio);
+    image_as_audio.output = Some(PartKind::Audio);
     let error = driver
         .provider()
         .generate(&model(), image_as_audio)
@@ -317,7 +317,7 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     assert_eq!(error.field.as_deref(), Some("output"));
 
     let mut speech_as_image = speech_request();
-    speech_as_image.output = Some(Output::Image);
+    speech_as_image.output = Some(PartKind::Image);
     let error = driver
         .provider()
         .generate(&speech_model(), speech_as_image)
@@ -326,13 +326,19 @@ async fn no_default_route_and_the_two_media_shapes_this_driver_cannot_answer() {
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("output"));
 
-    image_without_options.output = Some(Output::ToolCall);
-    let error = driver
-        .provider()
-        .generate(&model(), image_without_options)
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Invalid);
+    for kind in [
+        PartKind::File,
+        PartKind::Data,
+        PartKind::ToolCall,
+        PartKind::ToolResult,
+        PartKind::Reasoning,
+    ] {
+        let mut request = image_without_options.clone();
+        request.output = Some(kind);
+        let error = route(&request).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{kind:?}");
+        assert_eq!(error.field.as_deref(), Some("output"), "{kind:?}");
+    }
 
     let wrong_vendor = image_request();
     let error = driver
@@ -475,7 +481,7 @@ async fn an_edit_posts_reference_data_uris_to_the_edits_resource() {
             ]),
             metadata: None,
         }]),
-        output: Some(Output::Image),
+        output: Some(PartKind::Image),
         ..ModelRequest::default()
     };
     request.options.insert(ImagesOptions {
@@ -777,7 +783,7 @@ async fn a_streamed_edit_posts_references_and_uses_image_edit_events() {
             ]),
             metadata: None,
         }]),
-        output: Some(Output::Image),
+        output: Some(PartKind::Image),
         ..ModelRequest::default()
     };
     request.options.insert(ImagesOptions {
@@ -839,7 +845,7 @@ async fn generate_stream_refuses_text_video_and_no_options_before_the_socket() {
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert_eq!(error.field.as_deref(), Some("options"));
 
-    for output in [Output::Text, Output::Video] {
+    for output in [PartKind::Text, PartKind::Video] {
         let mut request = image_request();
         request.output = Some(output);
         let error = driver
@@ -853,7 +859,7 @@ async fn generate_stream_refuses_text_video_and_no_options_before_the_socket() {
     }
 
     let mut speech_video = speech_request();
-    speech_video.output = Some(Output::Video);
+    speech_video.output = Some(PartKind::Video);
     let error = driver
         .provider()
         .generate_stream(&speech_model(), speech_video)

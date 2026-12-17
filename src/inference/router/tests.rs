@@ -470,7 +470,7 @@ async fn candidates_are_ranked_every_target_is_present_and_unmatched_scores_zero
         .unwrap();
     let capabilities = Capabilities {
         inputs: vec![crate::message::PartKind::Text],
-        outputs: vec![crate::inference::Output::Text],
+        outputs: vec![crate::message::PartKind::Text],
         operations: vec![Operation::Chat, Operation::Embed],
         embedding_dimensions: Some(8),
         hosted_web_search: true,

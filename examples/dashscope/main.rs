@@ -38,9 +38,9 @@ use purr_kit::inference::driver::dashscope::{
     Auth, Config, DashScope, EmbeddingOutput, Endpoint, Extra, GenerationOptions, ImageSize,
     ImagesOptions, Region, SpeechOptions, TextEmbeddingOptions, TranscriptionOptions, WorkspaceId,
 };
-use purr_kit::inference::{EmbedRequest, ModelRef, ModelRequest, Output, Provider, StreamEvent};
+use purr_kit::inference::{EmbedRequest, ModelRef, ModelRequest, Provider, StreamEvent};
 use purr_kit::message::{
-    Content, MediaSource, Message, Part, ToolDefinition, ToolName, ToolResult,
+    Content, MediaSource, Message, Part, PartKind, ToolDefinition, ToolName, ToolResult,
 };
 use serde_json::json;
 
@@ -413,7 +413,7 @@ async fn image_turn(provider: &Provider, model: &str) -> ExampleResult {
             "A small silver robot cat sitting on a windowsill, soft morning light.",
         )]
         .into(),
-        output: Some(Output::Image),
+        output: Some(PartKind::Image),
         ..ModelRequest::default()
     };
     request.options.insert(ImagesOptions {
@@ -453,7 +453,7 @@ async fn tts_turn(provider: &Provider, model: &str) -> ExampleResult {
             "Purr-kit speaks through the application, not for it.",
         )]
         .into(),
-        output: Some(Output::Audio),
+        output: Some(PartKind::Audio),
         ..ModelRequest::default()
     };
     request.options.insert(SpeechOptions::qwen_tts(voice));

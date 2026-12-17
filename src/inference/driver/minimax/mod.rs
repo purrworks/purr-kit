@@ -17,7 +17,7 @@
 //! implementations of one thing, and the media operations would be buried under a chat surface.
 //!
 //! Video is absent for a different reason. H3 V2 is a task submission plus a query, not one
-//! `ModelRequest -> GenerateResponse` call, so [`Output::Video`] returns `Unsupported` here. This driver does not poll inside `generate`, does not hide a task id in
+//! `ModelRequest -> GenerateResponse` call, so [`PartKind::Video`] returns `Unsupported` here. This driver does not poll inside `generate`, does not hide a task id in
 //! a part, and does not grow a loop to make a task look unary.
 //!
 //! Voice Clone, Files, voice management, music, rerank, asynchronous tasks, WebSocket sessions and
@@ -84,9 +84,9 @@ use crate::inference::driver::transport::{
     Client, answered, header, insert, now, request_id, request_span, retry_after_millis, transport,
 };
 use crate::inference::{
-    GenerateResponse, Generator, ModelRef, ModelRequest, Output, Provider, ProviderOptions, Stream,
-    accept,
+    GenerateResponse, Generator, ModelRef, ModelRequest, Provider, ProviderOptions, Stream, accept,
 };
+use crate::message::PartKind;
 use crate::tracing::{Marked, event};
 
 pub use crate::inference::driver::Auth;
@@ -261,28 +261,33 @@ enum Route {
 /// Read the operation out of a request, and refuse a call whose shape contradicts it.
 fn route(request: &ModelRequest) -> Result<Route> {
     match request.output {
-        Some(Output::Text) => {
+        Some(PartKind::Text) => {
             return Err(Error::unsupported(
                 "this driver does not answer with text: MiniMax conversations use the anthropic \
                  driver, and this one serves images and speech",
             )
             .at("output"));
         }
-        Some(Output::Video) => {
+        Some(PartKind::Video) => {
             return Err(Error::unsupported(
                 "this driver does not answer with video: H3 video is a submitted task plus a \
                  query, not one generation call",
             )
             .at("output"));
         }
-        Some(Output::ToolCall | Output::Embed | Output::Decide) => {
+        Some(
+            kind @ (PartKind::File
+            | PartKind::Data
+            | PartKind::ToolCall
+            | PartKind::ToolResult
+            | PartKind::Reasoning),
+        ) => {
             return Err(Error::invalid(format!(
-                "{:?} is not something a generation call produces",
-                request.output
+                "{kind:?} is not an output shape a generation request can ask for"
             ))
             .at("output"));
         }
-        Some(Output::Image | Output::Audio) | None => {}
+        Some(PartKind::Image | PartKind::Audio) | None => {}
     }
 
     let images = request.options.contains(ImagesOptions::ID);
@@ -296,14 +301,14 @@ fn route(request: &ModelRequest) -> Result<Route> {
     }
     match (images, speech) {
         (true, false) => match request.output {
-            None | Some(Output::Image) => Ok(Route::Images),
+            None | Some(PartKind::Image) => Ok(Route::Images),
             Some(named) => Err(Error::invalid(format!(
                 "{named:?} is not what the image options produce"
             ))
             .at("output")),
         },
         (false, true) => match request.output {
-            None | Some(Output::Audio) => Ok(Route::Speech),
+            None | Some(PartKind::Audio) => Ok(Route::Speech),
             Some(named) => Err(Error::invalid(format!(
                 "{named:?} is not what the speech options produce"
             ))

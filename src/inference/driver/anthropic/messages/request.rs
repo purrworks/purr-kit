@@ -14,8 +14,8 @@ use super::options::{
 };
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::anthropic::config::Config;
-use crate::inference::{CacheTtl, Field, ModelRef, ModelRequest, Output, ProviderOptions, Warning};
-use crate::message::{MediaSource, Message, Part, Role, ToolCall, ToolDefinition};
+use crate::inference::{CacheTtl, Field, ModelRef, ModelRequest, ProviderOptions, Warning};
+use crate::message::{MediaSource, Message, Part, PartKind, Role, ToolCall, ToolDefinition};
 
 /// What `max_tokens` becomes when the caller set no ceiling.
 ///
@@ -67,13 +67,26 @@ pub(crate) fn build(
     crate::inference::driver::model::check_model(model, config.vendor())?;
     // This route answers with prose and tool calls, so a shape it does not produce is refused before
     // the call is spent: the alternative is a caller paying for an image and receiving a paragraph.
-    if let Some(output) = request.output
-        && output != Output::Text
-    {
-        return Err(Error::unsupported(format!(
-            "this driver answers with prose and tool calls, not with {output:?}"
-        ))
-        .at("output"));
+    if let Some(output) = request.output {
+        match output {
+            PartKind::Text => {}
+            PartKind::File
+            | PartKind::Data
+            | PartKind::ToolCall
+            | PartKind::ToolResult
+            | PartKind::Reasoning => {
+                return Err(Error::invalid(format!(
+                    "{output:?} is not an output shape a generation request can ask for"
+                ))
+                .at("output"));
+            }
+            PartKind::Image | PartKind::Audio | PartKind::Video => {
+                return Err(Error::unsupported(format!(
+                    "this driver answers with prose and tool calls, not with {output:?}"
+                ))
+                .at("output"));
+            }
+        }
     }
     if request.messages.is_empty() {
         return Err(Error::invalid("a message request needs at least one message").at("messages"));

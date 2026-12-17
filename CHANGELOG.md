@@ -7,6 +7,14 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- **Breaking:** `Output` is removed. `Capabilities.outputs` and `ModelRequest.output` now use
+  `PartKind`, and `Output::all`, `Output::is_generation` and `Output::part_kind` are gone. No output
+  kind is inferred: an empty `Capabilities::outputs` declares no output (not even `Text`), and
+  `embedding_dimensions` declares neither an output kind nor an operation. `Operation` is the sole
+  task declaration, and `ModelRequest::output` accepts only `PartKind::{Text, Image, Audio, Video}`
+  (or `None`, meaning text); `Provider` refuses every other `PartKind` before dispatch as
+  `ErrorKind::Invalid` at `output`. Persisted capability JSON whose `outputs` contains `"embed"` or
+  `"decide"` no longer decodes: declare those in `operations` instead.
 - **Breaking:** `Capabilities` gains `operations: Vec<Operation>` and `Capabilities::supports`, and
   the new `Operation` enum (`Chat`, `Transcribe`, `Speech`, `Image`, `Embed`, `Decide`) names the
   call kind separately from the modalities. `inputs` and `outputs` no longer imply an operation: a
@@ -119,7 +127,7 @@ caller has to act on is named with the shape it changed.
   `POST /v1/images/generations` and `POST /v1/images/edits` with `ImagesOptions`, and T2A speech over
   `POST /v1/t2a_v2` with `SpeechOptions`, each whole or streamed. `MiniMax::provider` serves only a
   `Generator`; no embedder and no decider. The options select the operation, never a model name, and
-  `Output::Text`, `Output::Video` and a call naming neither option set are `Unsupported` before any
+  `PartKind::Text`, `PartKind::Video` and a call naming neither option set are `Unsupported` before any
   socket is opened. The vendor's conversations belong to the Anthropic-compatible driver; video is a
   task API this crate does not model, so it is not polled inside `generate`.
 - Image answers keep a partial success: every successful image is a part of one assistant turn, a

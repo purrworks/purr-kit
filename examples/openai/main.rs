@@ -11,12 +11,12 @@ use purr_kit::inference::driver::openai::{
     ToolChoice, Voice,
 };
 use purr_kit::inference::{
-    DecisionRequest, EmbedRequest, ModelRef, ModelRequest, Output, Provider, Question,
-    QuestionKind, StreamEvent, Verdict, WorkKind,
+    DecisionRequest, EmbedRequest, ModelRef, ModelRequest, Provider, Question, QuestionKind,
+    StreamEvent, Verdict, WorkKind,
 };
 use purr_kit::{
-    Content, Error, ErrorKind, MediaSource, Message, Part, Role, ToolDefinition, ToolName,
-    ToolResult,
+    Content, Error, ErrorKind, MediaSource, Message, Part, PartKind, Role, ToolDefinition,
+    ToolName, ToolResult,
 };
 use serde_json::json;
 
@@ -259,7 +259,7 @@ async fn image(provider: &Provider) -> ExampleResult {
             "A small orange cat sitting beside a mechanical keyboard, flat illustration.",
         )]
         .into(),
-        output: Some(Output::Image),
+        output: Some(PartKind::Image),
         ..ModelRequest::default()
     };
     request.options.insert(ImagesOptions {
@@ -308,7 +308,7 @@ async fn speech(provider: &Provider) -> ExampleResult {
             "A small toolkit can still give an agent very sharp claws.",
         )]
         .into(),
-        output: Some(Output::Audio),
+        output: Some(PartKind::Audio),
         ..ModelRequest::default()
     };
     request.options.insert(options);

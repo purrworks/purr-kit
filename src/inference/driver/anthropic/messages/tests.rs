@@ -19,9 +19,10 @@ use super::super::{
 use super::request::build;
 use super::response::parse;
 use crate::error::ErrorKind;
-use crate::inference::{CacheTtl, FinishReason, ModelRef, ModelRequest, Output, ProviderOptions};
+use crate::inference::{CacheTtl, FinishReason, ModelRef, ModelRequest, ProviderOptions};
 use crate::message::{
-    Content, MediaSource, Message, Part, Role, ToolArguments, ToolCall, ToolName, ToolResult,
+    Content, MediaSource, Message, Part, PartKind, Role, ToolArguments, ToolCall, ToolName,
+    ToolResult,
 };
 
 fn config() -> Config {
@@ -660,12 +661,9 @@ fn a_shape_this_driver_does_not_answer_is_refused_by_field() {
     // This route answers with prose and tool calls and has no field for an image. A call asking for
     // one would otherwise be built, spent, and come back as prose with nothing said about it.
     let mut refused = 0;
-    for shape in Output::all()
-        .iter()
-        .filter(|output| output.is_generation() && **output != Output::Text)
-    {
+    for shape in [PartKind::Image, PartKind::Audio, PartKind::Video] {
         let mut request = request(vec![Message::user("a cat")]);
-        request.output = Some(*shape);
+        request.output = Some(shape);
         let error = build(&requested(), &request, &config(), false).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported, "{shape:?}");
         assert_eq!(error.field.as_deref(), Some("output"), "{shape:?}");
@@ -673,8 +671,22 @@ fn a_shape_this_driver_does_not_answer_is_refused_by_field() {
     }
     assert_eq!(refused, 3, "the shapes are Image, Audio and Video");
 
+    for kind in [
+        PartKind::File,
+        PartKind::Data,
+        PartKind::ToolCall,
+        PartKind::ToolResult,
+        PartKind::Reasoning,
+    ] {
+        let mut request = request(vec![Message::user("a cat")]);
+        request.output = Some(kind);
+        let error = build(&requested(), &request, &config(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{kind:?}");
+        assert_eq!(error.field.as_deref(), Some("output"), "{kind:?}");
+    }
+
     // Saying nothing and saying text are the same request here, so neither is refused.
-    for accepted in [None, Some(Output::Text)] {
+    for accepted in [None, Some(PartKind::Text)] {
         let mut request = request(vec![Message::user("hi")]);
         request.output = accepted;
         assert!(

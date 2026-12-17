@@ -930,9 +930,9 @@ mod tests {
 
     use super::*;
     use crate::ErrorKind;
+    use crate::inference::ModelRef;
     use crate::inference::driver::dashscope::ImageDetail;
-    use crate::inference::{ModelRef, Output};
-    use crate::message::{Content, MediaSource, ToolArguments, ToolCall, ToolName};
+    use crate::message::{Content, MediaSource, PartKind, ToolArguments, ToolCall, ToolName};
 
     fn model() -> ModelRef {
         ModelRef::new("dashscope/qwen3-vl-plus").unwrap()
@@ -1692,7 +1692,7 @@ mod tests {
         // There is one endpoint, so `output` cannot select one; `route::check` is where a shape the
         // endpoint does not produce is refused.
         let request = ModelRequest {
-            output: Some(Output::Text),
+            output: Some(PartKind::Text),
             ..request(vec![Message::user("hi")])
         };
         assert!(body(&request)["input"]["messages"][0]["content"] == "hi");

@@ -24,7 +24,8 @@ pub(crate) use request::{speech_request, transcription_request};
 pub(crate) use response::{speech, transcription};
 
 use crate::error::{Error, Result};
-use crate::inference::{ModelRequest, Output};
+use crate::inference::ModelRequest;
+use crate::message::PartKind;
 
 /// Which audio route a call names, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,10 +38,10 @@ pub(crate) enum Named {
 
 impl Named {
     /// The shape this route produces, which the call's `output` has to agree with.
-    pub(crate) const fn output(self) -> Output {
+    pub(crate) const fn output(self) -> PartKind {
         match self {
-            Self::Speech => Output::Audio,
-            Self::Transcription => Output::Text,
+            Self::Speech => PartKind::Audio,
+            Self::Transcription => PartKind::Text,
         }
     }
 }

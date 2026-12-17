@@ -9,7 +9,8 @@ use super::{
     ImageEditOptions, ImagesOptions, ResponsesOptions, audio, images,
 };
 use crate::error::{Error, Result};
-use crate::inference::{ModelRequest, Output, ProviderOptions};
+use crate::inference::{ModelRequest, ProviderOptions};
+use crate::message::PartKind;
 
 /// Which of this driver's routes a call names.
 ///
@@ -30,7 +31,7 @@ pub(super) fn route(request: &ModelRequest) -> Result<Route> {
     }
     match (image, audio) {
         (Some(image), _) => {
-            produces(request.output, Output::Image)?;
+            produces(request.output, PartKind::Image)?;
             Ok(match image {
                 images::Named::Generate => Route::Images,
                 images::Named::Edit => Route::Edits,
@@ -44,23 +45,27 @@ pub(super) fn route(request: &ModelRequest) -> Result<Route> {
             })
         }
         (None, None) if text => {
-            produces(request.output, Output::Text)?;
+            produces(request.output, PartKind::Text)?;
             Ok(Route::Text)
         }
         // Options alone name the route: `output: None` is "the caller did not say", not "text".
         (None, None) => match request.output {
-            Some(Output::Image) => Err(Error::invalid(
+            Some(PartKind::Image) => Err(Error::invalid(
                 "an image output needs image options: this driver does not pick a model for you",
             )
             .at("output")),
-            Some(Output::Audio) => Err(Error::invalid(
+            Some(PartKind::Audio) => Err(Error::invalid(
                 "an audio output needs speech options: this driver does not pick a voice for you",
             )
             .at("output")),
-            Some(Output::Video) => {
+            Some(PartKind::Video) => {
                 Err(Error::unsupported("this driver does not answer with video").at("output"))
             }
-            Some(_) | None => Ok(Route::Text),
+            Some(PartKind::Text) | None => Ok(Route::Text),
+            Some(kind) => Err(Error::invalid(format!(
+                "{kind:?} is not an output shape a generation request can ask for"
+            ))
+            .at("output")),
         },
     }
 }
@@ -69,7 +74,7 @@ pub(super) fn route(request: &ModelRequest) -> Result<Route> {
 ///
 /// `None` agrees with everything: saying nothing about the shape is not saying `Text`, and the
 /// options already said what the call is.
-fn produces(output: Option<Output>, shape: Output) -> Result<()> {
+fn produces(output: Option<PartKind>, shape: PartKind) -> Result<()> {
     match output {
         Some(named) if named != shape => Err(Error::invalid(format!(
             "{named:?} is not what these options produce: they name the {shape:?} route"

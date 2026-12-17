@@ -109,9 +109,9 @@ Two rules keep the feature set from drifting:
 
 ```text
 error        one error shape, with a coordinate in the request
-message      Message · Content · Part · ToolCall · ToolResult · ToolArguments
-             ToolName · ToolDefinition
-inference    ModelRef · Capabilities · Limits · Output · Operation
+message      Message · Content · Part · PartKind · ToolCall · ToolResult
+             ToolArguments · ToolName · ToolDefinition
+inference    ModelRef · Capabilities · Limits · Operation
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
              Question · Candidate · Verdict · DecisionRequest · DecisionResponse
@@ -145,10 +145,12 @@ skill        Skill · SkillName · SkillMeta · SkillIndex · Sources · Warning
 search       Query · Document · Bm25     a question, a thing to rank, and the ranker
 ```
 
-`Capabilities` keeps modalities and tasks apart: `inputs` and `outputs` name the modalities a call
-carries, while `operations` (`Operation`) names the call kinds a model serves. An audio-input chat
-model and a transcription model can declare the same `inputs` and `outputs` and differ only in
-`Operation`; nothing is inferred from one to the other.
+`Capabilities` keeps content shapes and tasks apart: `inputs` and `outputs` are `PartKind` lists
+naming what a call carries and produces, while `operations` (`Operation`) names the call kinds a
+model serves. An audio-input chat model and a transcription model can declare the same `inputs` and
+`outputs` and differ only in `Operation`; nothing is inferred from one to the other. An empty
+`outputs` list declares no output shape and `embedding_dimensions` declares neither an output kind
+nor an operation.
 
 `inference::router` is a per-call selector and dispatcher rather than a loop or a store: it ranks
 the registered targets with `search::Bm25`, optionally classifies the call and asks a
@@ -249,7 +251,7 @@ text-to-image and image edits over `POST /v1/images/generations` and `POST /v1/i
 speech over `POST /v1/t2a_v2`, each whole or streamed. `MiniMax::provider` serves only a `Generator`,
 because this host has no media embedding or typed judgment operation in scope. The vendor's
 conversations belong to the `anthropic` compatibility driver; video belongs to a task API this crate
-does not model, so `Output::Video` is `Unsupported` rather than a poll inside `generate`. Voice clone,
+does not model, so `PartKind::Video` is `Unsupported` rather than a poll inside `generate`. Voice clone,
 Files, voice management, music, rerank, asynchronous tasks and WebSocket sessions are absent, and a
 URL an answer returned is never downloaded.
 `remote` binds a connection instead of a platform: it reports what the endpoint reports and every
@@ -344,19 +346,26 @@ hatch for a gateway or a region-specific TTS host.
 belong in it, so nothing could be kept out. Small helpers stay with the type they
 serve.
 
-## One vocabulary, and the check that replaces a type
+## Content shapes and task kinds, and the check at the door
 
-`Output` names both what a request asks for and what a model declares it can do. The
-four shapes — text, image, audio, video — are the first kind. The three operations —
-tool calls, embeddings, decisions — are the second: a tool call rides on a shape
-rather than replacing it, and the other two have their own request types.
+`PartKind` names content shapes: the parts a message carries, the `Capabilities::inputs` and
+`Capabilities::outputs` a model declares, and `ModelRequest::output` for a generation call. The four
+generation shapes — text, image, audio and video — are what a request may ask for. The other kinds —
+file, data, tool call, tool result and reasoning — are parts a message can carry, not output shapes a
+`ModelRequest::output` can ask for. `PartKind::ToolCall` still appears in `Capabilities::outputs` as
+the declaration-only tool-calling capability: it describes content an assistant turn can carry, not a
+shape a request can demand.
 
-One enum rather than two because the two would need a hand-written table between
-them, and a table that no compiler checks is a table that drifts. The cost is that
-`ModelRequest::output` can now name an operation, which a generation call cannot
-honour, so `Provider` refuses it before dispatch. The check lives in `Provider` and
-not in each driver for the reason it lives in `sandbox` rather than in each backend: a
-driver that forgot to ask is indistinguishable from one that asked and passed.
+`Operation` names the task a model serves: a conversation turn, transcription, speech, image
+generation, embeddings or a typed decision. It is declared only in `Capabilities::operations`; no
+operation is inferred from `inputs`, `outputs` or `embedding_dimensions`, and an audio-input chat
+model and a transcription model can declare the same content shapes and differ only by `Operation`.
+
+Because `ModelRequest::output` is a `PartKind`, it can name a kind that is not a generation shape, so
+`Provider` refuses every kind other than text, image, audio or video before dispatch (`None` still
+means text). The check lives in `Provider` and not in each driver for the reason it lives in `sandbox`
+rather than in each backend: a driver that forgot to ask is indistinguishable from one that asked and
+passed.
 
 The model a call names is an argument of the call, not a field of the request: `Provider::generate`,
 `generate_stream`, `embed` and `decide` — and the traits behind them — take a `&ModelRef` beside the
