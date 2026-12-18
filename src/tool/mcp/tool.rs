@@ -8,15 +8,20 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::{FutureExt, StreamExt};
 use rmcp::RoleClient;
-use rmcp::model::{CallToolRequestParams, JsonObject};
-use rmcp::service::Peer;
+use rmcp::handler::client::progress::ProgressDispatcher;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ClientRequest, JsonObject, ProgressNotificationParam,
+    Request, ServerResult,
+};
+use rmcp::service::{Peer, PeerRequestOptions, ServiceError};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::message::{Content, ToolArguments, ToolDefinition, ToolName};
+use crate::message::{Content, Part, ToolArguments, ToolDefinition, ToolName};
 use crate::tracing::event;
 
-use crate::tool::{Binding, Tool};
+use crate::tool::{Binding, Progress, Tool};
 
 use super::content;
 use super::error;
@@ -25,6 +30,7 @@ use super::error;
 pub(super) struct Remote {
     definition: ToolDefinition,
     peer: Peer<RoleClient>,
+    progress: ProgressDispatcher,
     timeout: Duration,
 }
 
@@ -33,10 +39,13 @@ impl Remote {
     ///
     /// The description and the schema travel as the server wrote them: `input_schema` is the server's
     /// JSON Schema object, copied rather than reinterpreted, because a model reads the schema the tool
-    /// will actually be called with. A tool whose name is not one this crate can hand a provider is
-    /// refused by name instead of being skipped — a listing is mapped whole or it is an `Err`.
+    /// will actually be called with. The dispatcher comes from the connection that listed the tool so
+    /// its progress tokens stay scoped to that connection. A tool whose name is not one this crate can
+    /// hand a provider is refused by name instead of being skipped — a listing is mapped whole or it is
+    /// an `Err`.
     pub(super) fn new(
         peer: &Peer<RoleClient>,
+        progress: &ProgressDispatcher,
         listed: rmcp::model::Tool,
         timeout: Duration,
     ) -> Result<Self> {
@@ -53,8 +62,85 @@ impl Remote {
                 input_schema: serde_json::Value::Object(listed.input_schema.as_ref().clone()),
             },
             peer: peer.clone(),
+            progress: progress.clone(),
             timeout,
         })
+    }
+
+    /// Map a failure of the progress-aware call path to this crate's vocabulary.
+    fn failure(&self, error: ServiceError) -> Error {
+        match error {
+            ServiceError::Timeout { .. } => {
+                error::call_timeout(self.definition.name.as_str(), self.timeout)
+            }
+            other => error::call(self.definition.name.as_str(), &other),
+        }
+    }
+
+    /// Send `tools/call` and consume progress notifications for its token until the response arrives.
+    ///
+    /// The request's own timeout sends the protocol's cancellation when it fires, and dropping the
+    /// subscriber unregisters the token once no response is still owed.
+    async fn call_with_progress(
+        &self,
+        request: CallToolRequestParams,
+        progress: &Progress<'_>,
+    ) -> Result<CallToolResult> {
+        let handle = self
+            .peer
+            .send_cancellable_request(
+                ClientRequest::CallToolRequest(Request::new(request)),
+                PeerRequestOptions::with_timeout(self.timeout),
+            )
+            .await
+            .map_err(|error| self.failure(error))?;
+        let mut subscriber = self.progress.subscribe(handle.progress_token.clone()).await;
+        let response = handle.await_response();
+        tokio::pin!(response);
+        let mut progress_open = true;
+        let response = loop {
+            tokio::select! {
+                result = &mut response => break result,
+                notification = subscriber.next(), if progress_open => match notification {
+                    Some(notification) => progress.emit(progress_part(notification)),
+                    None => progress_open = false,
+                },
+            }
+        };
+        // A notification sent before the response can already be queued when the response wins the
+        // select; drain what is buffered before unsubscribing so none is lost.
+        while let Some(Some(notification)) = subscriber.next().now_or_never() {
+            progress.emit(progress_part(notification));
+        }
+        drop(subscriber);
+        let result = response.map_err(|error| self.failure(error))?;
+        match result {
+            ServerResult::CallToolResult(result) => Ok(result),
+            _ => Err(self.failure(ServiceError::UnexpectedResponse)),
+        }
+    }
+}
+
+/// Map one progress notification to the structured part a sink receives.
+///
+/// `progress` is always present; `total` and `message` are added only when the server sent them.
+/// `serde_json::Value::from` turns a non-finite float into `null` because JSON has no such number;
+/// the wire decoder only accepts finite JSON numbers, so that path cannot panic.
+pub(super) fn progress_part(notification: ProgressNotificationParam) -> Part {
+    let mut value = serde_json::Map::new();
+    value.insert(
+        "progress".to_owned(),
+        serde_json::Value::from(notification.progress),
+    );
+    if let Some(total) = notification.total {
+        value.insert("total".to_owned(), serde_json::Value::from(total));
+    }
+    if let Some(message) = notification.message {
+        value.insert("message".to_owned(), serde_json::Value::String(message));
+    }
+    Part::Data {
+        media_type: Some("application/json".to_owned()),
+        value: serde_json::Value::Object(value),
     }
 }
 
@@ -67,18 +153,24 @@ impl Tool for Remote {
     /// No capability, for the reason a listing may declare none: a capability is a handle into this
     /// process, and this tool answers from another one.
     ///
-    /// MCP progress notifications are not connected to the binding's sink yet, so this tool reports no
-    /// progress even when the call carries one.
-    async fn execute(&self, _binding: Binding<'_>, arguments: &ToolArguments) -> Result<Content> {
+    /// When the binding carries a progress sink, each `notifications/progress` received while
+    /// `tools/call` runs is emitted as a `Part::Data` through `binding.progress()`. A call without a
+    /// sink takes the direct `call_tool` path and subscribes to nothing.
+    async fn execute(&self, binding: Binding<'_>, arguments: &ToolArguments) -> Result<Content> {
         let arguments = arguments.decode::<JsonObject>()?;
         let request = CallToolRequestParams::new(self.definition.name.as_str().to_owned())
             .with_arguments(arguments);
-        // rmcp's high-level call helper takes no per-request timeout option; dropping its future
-        // sends the protocol's cancellation, so the bound wraps the whole call here.
-        let result = tokio::time::timeout(self.timeout, self.peer.call_tool(request))
-            .await
-            .map_err(|_| error::call_timeout(self.definition.name.as_str(), self.timeout))?
-            .map_err(|error| error::call(self.definition.name.as_str(), &error))?;
+        let progress = binding.progress();
+        let result = if progress.enabled() {
+            self.call_with_progress(request, &progress).await?
+        } else {
+            // rmcp's high-level call helper takes no per-request timeout option; dropping its future
+            // sends the protocol's cancellation, so the bound wraps the whole call here.
+            tokio::time::timeout(self.timeout, self.peer.call_tool(request))
+                .await
+                .map_err(|_| error::call_timeout(self.definition.name.as_str(), self.timeout))?
+                .map_err(|error| error::call(self.definition.name.as_str(), &error))?
+        };
 
         // A remote call's failure becomes prose inside a conversation: the model reads it, and the
         // operator sees neither the failure nor the fact that the call reached the server at all.

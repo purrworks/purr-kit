@@ -170,9 +170,18 @@ URI 变按 `MediaSource::Url` 走的 `File`——而结果里的 `structuredCont
 UTF-8 边界截断并加省略标记，媒体仍然只保留元数据而不是内联字节。
 
 一个来源列举的工具不声明任何能力，这个来源也不例外：能力是通向本进程的把手，而一个从别的进程回答的
-工具拿不到它。这个来源目前也不上报进度：协议里的 progress 通知还没有接入 `ToolProgressSink`，所以
-传给 `call_with_progress` 的 sink 不会收到它列出的工具发出的进度。这个客户端同样不回答 prompts、
-resources、sampling、roots 和 elicitation——回答那些就是替应用回答了。
+工具拿不到它。
+
+**进度是按需订阅且纯观测的。** 当一次调用携带启用的进度句柄时，适配器会在 `tools/call` 上带一个
+progress token，在调用期间订阅这条连接上该 token 的进度通知，并把每个 `notifications/progress` 映射
+成 `Part::Data`：媒体类型是 `application/json`，JSON 对象总有 `progress`，只在通知带有时才加
+`total` 和 `message`。每个 part 按顺序送到 sink，带上这次调用的工具名与 `call_id`，永不进入返回的
+`Content`、`ToolResult`、`Message` 或模型请求。没有 sink 的调用——`Registry::call`、
+`Registry::call_batch`，或没有接上 sink 的绑定——走直接的 `tools/call` 路径，不订阅任何 token，行为
+与之前一样。调用的请求超时与取消仍然约束这次等待并发送协议的取消；失败或超时之前已经发出的进度会
+保留，调用结束时会丢弃订阅。每条连接保有自己的 dispatcher，所以重连后的来源不会把上一条连接的进度
+送到新工具。这个客户端同样不回答 prompts、resources、sampling、roots 和 elicitation——回答那些就是
+替应用回答了。
 
 因此 `rmcp` 永远不在核心里：它是一个协议客户端，所以藏在 `dep:` 和一个 feature 后面，并且关掉默认
 feature，因为那组默认里有 `server`。不想要 MCP 客户端的构建不会背上任何 MCP 客户端，规则和驱动一样。

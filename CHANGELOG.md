@@ -62,6 +62,10 @@ caller has to act on is named with the shape it changed.
 - `Mcp::with_connect_timeout` and `Mcp::with_request_timeout` configure the 30-second connect and
   60-second request bounds; MCP stream sources now consume their stream pair on the first connection
   attempt, including a cancelled, timed-out or failed handshake, and refuse to reuse it.
+- MCP `tools/call` progress notifications now reach `ToolProgressSink`: when a call carries a sink,
+  each `notifications/progress` is emitted in order as a `Part::Data` with `progress`, plus `total`
+  and `message` when present, under the call's tool name and id, and never enters the returned
+  content. Calls without a sink keep the direct path and subscribe to nothing.
 
 ### Fixed
 
