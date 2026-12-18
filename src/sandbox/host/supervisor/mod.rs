@@ -19,6 +19,8 @@ mod log;
 mod manager;
 mod process;
 mod session;
+#[cfg(test)]
+mod tests;
 // The manager whose lifetime is also its egress transport's is used by the two hosts that have one;
 // `local` has none, so it is gated on the hosts that do rather than carried dead in every build.
 #[cfg(any(
@@ -74,6 +76,12 @@ impl Backend for Supervisor {
     }
 
     async fn open(&self, confine: &Confine) -> Result<Arc<dyn SessionManager>> {
+        // `Sandbox::open` makes this check too, but a caller may hold a concrete host and call
+        // `Backend::open` directly; repeating it here keeps that path from silently downgrading a
+        // boundary the host cannot keep. `can_enforce` reports the same kind and field the central
+        // gate would, so the two entry points agree.
+        confine.validate()?;
+        self.spawn.capabilities().enforcement.can_enforce(confine)?;
         // A session is tasks on a runtime, and `tokio::spawn` outside one panics rather than failing.
         // Checked here so the answer is an error a caller can handle, at the point it can still choose
         // what to do about it, instead of a panic inside `start`.

@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use eventsource_stream::{Event, Eventsource};
+use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::StreamExt;
 use tokio::time::timeout;
 
@@ -82,15 +82,105 @@ impl Source for Ended {
     }
 }
 
+/// The largest raw bytes of one SSE event before it is parsed.
+const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The largest raw bytes of one streamed response in total.
+const MAX_SSE_STREAM_BYTES: usize = 64 * 1024 * 1024;
+
+/// A stream failure from the byte limit or the HTTP body under it.
+#[derive(Debug)]
+enum SseFailure {
+    /// The body stream itself failed.
+    Request(reqwest::Error),
+    /// One event or the whole stream crossed its byte limit.
+    Limit(&'static str, usize),
+}
+
+impl std::fmt::Display for SseFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Request(error) => error.fmt(formatter),
+            Self::Limit(what, limit) => {
+                write!(
+                    formatter,
+                    "the {what} byte limit of {limit} bytes was exceeded"
+                )
+            }
+        }
+    }
+}
+
+/// Counts raw SSE bytes before the event parser can accumulate an unbounded frame.
+struct StreamBudget {
+    max_event: usize,
+    max_total: usize,
+    total: usize,
+    event: usize,
+    line_has_content: bool,
+    after_cr: bool,
+}
+
+impl StreamBudget {
+    fn new(max_event: usize, max_total: usize) -> Self {
+        Self {
+            max_event,
+            max_total,
+            total: 0,
+            event: 0,
+            line_has_content: false,
+            after_cr: false,
+        }
+    }
+
+    fn observe(&mut self, bytes: &[u8]) -> std::result::Result<(), SseFailure> {
+        if bytes.len() > self.max_total.saturating_sub(self.total) {
+            return Err(SseFailure::Limit("total stream", self.max_total));
+        }
+        self.total += bytes.len();
+        for &byte in bytes {
+            self.event = self.event.saturating_add(1);
+            if self.after_cr {
+                self.after_cr = false;
+                if byte == b'\n' {
+                    if self.event > self.max_event {
+                        return Err(SseFailure::Limit("event", self.max_event));
+                    }
+                    continue;
+                }
+            }
+            match byte {
+                b'\r' => {
+                    self.after_cr = true;
+                    if self.line_has_content {
+                        self.line_has_content = false;
+                    } else {
+                        self.event = 0;
+                    }
+                }
+                b'\n' => {
+                    if self.line_has_content {
+                        self.line_has_content = false;
+                    } else {
+                        self.event = 0;
+                    }
+                }
+                _ => self.line_has_content = true,
+            }
+            if self.event > self.max_event {
+                return Err(SseFailure::Limit("event", self.max_event));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The network's frame source.
 pub(crate) struct Network {
     stream: Pin<
         Box<
             dyn futures_util::Stream<
-                    Item = std::result::Result<
-                        Event,
-                        eventsource_stream::EventStreamError<reqwest::Error>,
-                    >,
+                    Item = std::result::Result<Event, EventStreamError<SseFailure>>,
                 > + Send,
         >,
     >,
@@ -99,8 +189,28 @@ pub(crate) struct Network {
 impl Network {
     /// Wrap a response body.
     pub(crate) fn new(response: reqwest::Response) -> Self {
+        Self::with_limits(response, MAX_SSE_EVENT_BYTES, MAX_SSE_STREAM_BYTES)
+    }
+
+    fn with_limits(response: reqwest::Response, max_event: usize, max_total: usize) -> Self {
+        let stream = response
+            .bytes_stream()
+            .scan(StreamBudget::new(max_event, max_total), |budget, item| {
+                let checked = match item {
+                    Ok(chunk) => {
+                        let bytes: &[u8] = chunk.as_ref();
+                        match budget.observe(bytes) {
+                            Ok(()) => Ok(chunk),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(SseFailure::Request(error)),
+                };
+                std::future::ready(Some(checked))
+            })
+            .eventsource();
         Self {
-            stream: Box::pin(response.bytes_stream().eventsource()),
+            stream: Box::pin(stream),
         }
     }
 }
@@ -110,6 +220,13 @@ impl Source for Network {
         Box::pin(async move {
             match self.stream.next().await {
                 Some(Ok(event)) => Ok(event),
+                Some(Err(EventStreamError::Transport(SseFailure::Limit(what, limit)))) => {
+                    Err(Error::new(
+                        ErrorKind::Unusable,
+                        format!("the event stream exceeded its {what} limit of {limit} bytes"),
+                    )
+                    .at("stream"))
+                }
                 Some(Err(error)) => Err(Error::new(
                     ErrorKind::Unusable,
                     format!("the event stream broke: {error}"),
@@ -479,6 +596,98 @@ mod tests {
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unavailable);
         assert_eq!(Box::new(stream).result().unwrap_err(), error);
+    }
+
+    #[test]
+    fn the_sse_budget_resets_at_an_event_boundary_and_bounds_both_sizes() {
+        let mut budget = StreamBudget::new(32, 128);
+        budget.observe(b"data: ok\n\n").unwrap();
+        budget.observe(b"data: still ok\n\n").unwrap();
+        match budget
+            .observe(b"data: 0123456789012345678901234567890123456789\n")
+            .unwrap_err()
+        {
+            SseFailure::Limit("event", 32) => {}
+            other => panic!("expected the event limit, got {other:?}"),
+        }
+
+        let mut total = StreamBudget::new(32, 16);
+        total.observe(b"data: a\n\n").unwrap();
+        match total.observe(b"data: b\n\n").unwrap_err() {
+            SseFailure::Limit("total stream", 16) => {}
+            other => panic!("expected the stream limit, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_sse_event_is_refused_before_it_is_parsed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let mut answer = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: ".to_vec();
+            answer.extend_from_slice(&[b'x'; 256]);
+            let _ = stream.write_all(&answer).await;
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+
+        let mut network = Network::with_limits(response, 64, 1024);
+        let error = network.next().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{error}");
+        assert_eq!(error.field.as_deref(), Some("stream"));
+        assert!(
+            error.message.contains("event") && error.message.contains("64"),
+            "{error:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_oversized_sse_stream_is_refused_by_its_total_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: xxxxxxxxxx\n\n",
+                )
+                .await;
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+
+        let mut network = Network::with_limits(response, 64, 16);
+        let error = network.next().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{error}");
+        assert!(
+            error.message.contains("total stream") && error.message.contains("16"),
+            "{error:?}"
+        );
+        server.abort();
     }
 
     #[tokio::test]

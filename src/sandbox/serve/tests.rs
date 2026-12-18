@@ -903,6 +903,54 @@ async fn a_session_that_asks_for_a_wider_resource_is_refused_for_every_resource(
 }
 
 #[tokio::test]
+async fn a_session_cannot_raise_the_default_output_cap_over_the_wire() {
+    let (endpoint, calls) = endpoint();
+    open(&endpoint, "default-cap").await;
+    let body = serde_json::to_string(&crate::sandbox::proto::SessionRequest {
+        boundary: "default-cap".to_owned(),
+        spec: SessionSpec {
+            id: "greedy".to_owned(),
+            argv: vec!["echo".to_owned()],
+            options: ExecOptions {
+                resources: Resources {
+                    max_output_bytes: Some(u64::MAX),
+                    ..Resources::default()
+                },
+                ..ExecOptions::default()
+            },
+            ..SessionSpec::default()
+        },
+    })
+    .unwrap();
+    let refused = call(&endpoint, &request("POST", "/v1/sessions", &body)).await;
+    assert_eq!(status(&refused), 409, "{refused}");
+    assert_eq!(failure(&refused).field.as_deref(), Some("spec.options"));
+    assert!(
+        calls.started.lock().unwrap().is_empty(),
+        "a session raising the undeclared default cap must not start"
+    );
+
+    let smaller = serde_json::to_string(&crate::sandbox::proto::SessionRequest {
+        boundary: "default-cap".to_owned(),
+        spec: SessionSpec {
+            id: "bounded".to_owned(),
+            argv: vec!["echo".to_owned()],
+            options: ExecOptions {
+                resources: Resources {
+                    max_output_bytes: Some(4096),
+                    ..Resources::default()
+                },
+                ..ExecOptions::default()
+            },
+            ..SessionSpec::default()
+        },
+    })
+    .unwrap();
+    let admitted = call(&endpoint, &request("POST", "/v1/sessions", &smaller)).await;
+    assert_eq!(status(&admitted), 200, "{admitted}");
+}
+
+#[tokio::test]
 async fn a_close_does_not_remove_the_session_that_replaced_it() {
     let (endpoint, calls) = endpoint();
     calls.hold_close.store(true, Ordering::Relaxed);

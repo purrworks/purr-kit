@@ -207,8 +207,13 @@ impl Wire {
 async fn body(mut response: Response) -> Result<Vec<u8>> {
     let mut held = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
+        let kind = if error.is_timeout() {
+            ErrorKind::Timeout
+        } else {
+            ErrorKind::Unavailable
+        };
         Error::new(
-            ErrorKind::Unavailable,
+            kind,
             format!("the answer to a request ended before it was read: {error}"),
         )
         .at("endpoint")
@@ -345,5 +350,59 @@ mod tests {
         let error = wire.state("sess").await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Timeout);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_answer_body_is_a_timeout() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\ncontent-length: 10\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let base = Url::parse(&format!("http://{address}/")).unwrap();
+        let wire = Wire::new(
+            client(),
+            base,
+            Credential::None,
+            Some(Duration::from_millis(50)),
+        );
+        let error = wire.capabilities().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("endpoint"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_truncated_answer_body_is_unavailable() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\ncontent-length: 10\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(b"abc").await;
+        });
+        let base = Url::parse(&format!("http://{address}/")).unwrap();
+        let wire = Wire::new(
+            client(),
+            base,
+            Credential::None,
+            Some(Duration::from_secs(5)),
+        );
+        let error = wire.capabilities().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("endpoint"));
+        server.await.unwrap();
     }
 }

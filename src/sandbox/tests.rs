@@ -41,8 +41,27 @@ fn a_relative_root_is_refused() {
 }
 
 #[test]
+fn every_root_is_checked_before_the_root_folds_the_list() {
+    for (read, write) in [
+        (&["/", "relative"][..], &[][..]),
+        (&["/"][..], &["/", "relative"][..]),
+    ] {
+        let err = files(read, write, false).normalized().unwrap_err();
+        assert!(err.message.contains("must be absolute"), "{err:?}");
+    }
+}
+
+#[test]
 fn read_only_and_write_are_mutually_exclusive() {
     let err = files(&["/srv"], &["/srv"], true).normalized().unwrap_err();
+    assert!(err.message.contains("mutually exclusive"), "{err:?}");
+}
+
+#[test]
+fn read_only_and_a_root_write_are_still_mutually_exclusive() {
+    // `/` folds the write list to the empty "all" spelling, so the contradiction is checked on the
+    // write list the caller wrote rather than after folding.
+    let err = files(&["/srv"], &["/"], true).normalized().unwrap_err();
     assert!(err.message.contains("mutually exclusive"), "{err:?}");
 }
 
@@ -351,6 +370,40 @@ fn an_environment_list_may_shrink_but_not_grow() {
 }
 
 #[test]
+fn dropping_an_injected_override_while_keeping_the_allow_exposes_the_host() {
+    let wide = EnvPolicy {
+        allow: vec!["PATH".to_owned(), "TOKEN".to_owned()],
+        inject: BTreeMap::from([("TOKEN".to_owned(), "boundary".to_owned())]),
+    };
+    let leak = EnvPolicy {
+        allow: vec!["PATH".to_owned(), "TOKEN".to_owned()],
+        inject: BTreeMap::new(),
+    };
+    assert!(
+        !wide.narrows_to(&leak),
+        "removing the injection while TOKEN stays allowed exposes the host's TOKEN"
+    );
+
+    let dropped = EnvPolicy {
+        allow: vec!["PATH".to_owned()],
+        inject: BTreeMap::new(),
+    };
+    assert!(
+        wide.narrows_to(&dropped),
+        "dropping both the allow and the injection exposes no host variable"
+    );
+
+    let changed = EnvPolicy {
+        allow: vec!["PATH".to_owned(), "TOKEN".to_owned()],
+        inject: BTreeMap::from([("TOKEN".to_owned(), "other".to_owned())]),
+    };
+    assert!(
+        !wide.narrows_to(&changed),
+        "a different value is a widening"
+    );
+}
+
+#[test]
 fn a_call_may_ask_for_less_and_gets_the_ceiling_when_it_asks_for_more() {
     let ceiling = Resources {
         cpu_millicores: 500,
@@ -376,6 +429,82 @@ fn a_call_may_ask_for_less_and_gets_the_ceiling_when_it_asks_for_more() {
         "the ceiling was unbounded"
     );
     assert_eq!(effective.max_output_bytes, Some(1 << 20));
+}
+
+#[test]
+fn an_undeclared_output_cap_is_the_default_ceiling_not_unbounded() {
+    let default = Resources::default();
+    let huge = Resources {
+        max_output_bytes: Some(u64::MAX),
+        ..Resources::default()
+    };
+    let effective = default.narrowed_to(&huge);
+    assert_eq!(
+        effective.max_output_bytes,
+        Some(super::exec::DEFAULT_MAX_OUTPUT_BYTES),
+        "an undeclared boundary ceiling is the host default, not a licence to raise it"
+    );
+    assert_eq!(
+        default.narrowed_to(&default).max_output_bytes,
+        Some(super::exec::DEFAULT_MAX_OUTPUT_BYTES),
+        "the effective cap is explicit even when neither side declares one"
+    );
+    let smaller = Resources {
+        max_output_bytes: Some(4096),
+        ..Resources::default()
+    };
+    assert_eq!(
+        default.narrowed_to(&smaller).max_output_bytes,
+        Some(4096),
+        "a call may still ask below the default ceiling"
+    );
+}
+
+#[test]
+fn a_default_boundary_cannot_be_widened_by_an_enormous_output_cap() {
+    let default = Confine::default();
+    let huge = Confine {
+        resources: Resources {
+            max_output_bytes: Some(u64::MAX),
+            ..Resources::default()
+        },
+        ..Confine::default()
+    };
+    assert!(
+        !default.narrows_to(&huge),
+        "u64::MAX must not widen the default output ceiling"
+    );
+    let same_explicit = Confine {
+        resources: Resources {
+            max_output_bytes: Some(super::exec::DEFAULT_MAX_OUTPUT_BYTES),
+            ..Resources::default()
+        },
+        ..Confine::default()
+    };
+    assert!(
+        default.narrows_to(&same_explicit),
+        "naming the default ceiling explicitly is not a widening"
+    );
+    let smaller = Confine {
+        resources: Resources {
+            max_output_bytes: Some(super::exec::DEFAULT_MAX_OUTPUT_BYTES / 2),
+            ..Resources::default()
+        },
+        ..Confine::default()
+    };
+    assert!(default.narrows_to(&smaller), "a smaller cap narrows");
+
+    let bounded = Confine {
+        resources: Resources {
+            max_output_bytes: Some(4096),
+            ..Resources::default()
+        },
+        ..Confine::default()
+    };
+    assert!(
+        !bounded.narrows_to(&default),
+        "leaving max_output_bytes undeclared means the default ceiling, which is wider than 4096"
+    );
 }
 
 #[test]

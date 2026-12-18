@@ -105,8 +105,9 @@ impl SessionManager for Manager {
     /// one would run past it, and ending a process early is the caller's own `terminate`.
     ///
     /// `Resources.max_output_bytes` is the exception, because the supervisor does keep a log: the bound
-    /// is the narrower of the boundary's ceiling and the call's request, or one mebibyte — the
-    /// supervisor's own default — when neither says one.
+    /// is the narrower of the boundary's effective ceiling and the call's request. A boundary that
+    /// leaves the cap unset has the supervisor's one-mebibyte default ceiling, so a call cannot raise
+    /// it past that default with a larger number.
     ///
     /// Starting is also where a boundary forgets: a session in the table that has ended is dropped
     /// here, so the manager holds the sessions that could still produce something to read rather than
@@ -128,8 +129,8 @@ impl SessionManager for Manager {
             ))
             .at(field));
         }
-        let argv = self.spawn.argv(&spec, &self.confine)?;
-        let Some((program, arguments)) = argv.split_first() else {
+        let launch = self.spawn.argv(&spec, &self.confine)?;
+        let Some((program, arguments)) = launch.split_first() else {
             return Err(Error::invalid("a session needs a command").at("argv"));
         };
 
@@ -204,15 +205,15 @@ impl SessionManager for Manager {
             return Err(Error::internal("a spawned process has no process id").at("argv"));
         };
 
-        // The cap is the narrower of this boundary's ceiling and what the call asked for, and the
-        // host's default stands in when neither declares one: a log with no cap is a log whose size is
-        // decided by whatever the command prints.
+        // The cap is the narrower of this boundary's ceiling and what the call asked for, with the
+        // host's default standing in when the boundary declares none: a log with no cap is a log whose
+        // size is decided by whatever the command prints. The same effective cap feeds every comparison
+        // in `Resources`, so a huge session value cannot raise an undeclared boundary past the default.
         let cap = self
             .confine
             .resources
             .narrowed_to(&spec.options.resources)
-            .max_output_bytes
-            .unwrap_or(super::log::DEFAULT_CAP);
+            .effective_max_output_bytes();
         let (run, killed) = Run::new(stdin, cap, spec.id.clone());
         // Spawned rather than joined: a grandchild that inherited a pipe keeps it open after this
         // process ends, and a `close` that waited for a pump would wait for the grandchild.
@@ -223,7 +224,9 @@ impl SessionManager for Manager {
         // The one task that holds the child, so the only one that ends or reaps it.
         tokio::spawn(reap(child, killed, Arc::clone(&run)));
 
-        let session = session::Session::new(spec.id, argv, pid, run);
+        // A listing shows the command the caller asked for, never the host's wrapper: for bwrap's
+        // proxy modes the wrapper carries the boundary token, which must not leak through `list`.
+        let session = session::Session::new(spec.id, spec.argv, pid, run);
         sessions.insert(session.key().to_owned(), session.clone());
         // The pid is the fact `SessionInfo` carries and a log line cannot guess, and the moment a
         // session started is what lets a process on the host be joined to the session that asked for it.

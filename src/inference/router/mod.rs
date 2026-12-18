@@ -19,8 +19,9 @@
 //! 3. the optional [`RoutingPolicy`] sees the same candidates and that classification, and returns a
 //!    [`RouteDecision`] or `None`;
 //! 4. `None` — or no policy — uses the default selection: the first registered target whose name,
-//!    model reference or model id equals the hint (trimmed, case-insensitively), otherwise the best
-//!    BM25 candidate;
+//!    model reference or model id equals the hint (trimmed, case-insensitively) and serves the call's
+//!    operation when one is fixed, otherwise the best BM25 candidate that serves it; a hint whose
+//!    matches are all filtered out by operation is `Unsupported` at `capabilities`;
 //! 5. the selected pair is checked against the registered providers and targets, an embedding or
 //!    decision call checks the target's declared operation, and the provider's own public call runs
 //!    all of its checks before reaching the driver.
@@ -31,8 +32,8 @@
 //! error and nothing is dispatched.
 //!
 //! Behind `router-lua`, `LuaPolicy` implements the policy seam with a sandboxed Lua 5.4 VM: pure
-//! libraries only, no `os`, `io`, `package`, `debug`, file loading or network, and strict validation of
-//! the table a script returns.
+//! libraries only, no `os`, `io`, `package`, `debug`, file loading, network, protected calls or
+//! native pattern matching, and strict validation of the table a script returns.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -133,7 +134,8 @@ impl Router {
     /// The provider named by the target must already be registered. Two targets cannot share a
     /// `(provider, model)` pair or a name compared case-insensitively, so an exact hint that names a
     /// target never has two identical aliases to choose between; a model id or model reference shared
-    /// across different providers is allowed and an exact hint picks the first registered target.
+    /// across different providers is allowed and an exact hint picks the first registered target that
+    /// serves the call's operation.
     ///
     /// # Errors
     ///
@@ -270,8 +272,7 @@ impl Router {
             Some(decision) => decision,
             None => self
                 .routes
-                .default_decision(model_hint, &candidates, operation)
-                .ok_or_else(|| no_match(model_hint))?,
+                .default_decision(model_hint, &candidates, operation)?,
         };
         self.validate_decision(decision, operation)
     }
@@ -331,13 +332,4 @@ impl std::fmt::Debug for Router {
             .field("classifier", &self.classifier.is_some())
             .finish()
     }
-}
-
-/// The error a hint gets when nothing matched and no policy chose.
-fn no_match(model_hint: &str) -> Error {
-    Error::new(
-        ErrorKind::UnknownModel,
-        format!("no registered route matches model hint {model_hint:?}"),
-    )
-    .at("model_hint")
 }

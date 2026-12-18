@@ -595,6 +595,82 @@ async fn an_unmatched_hint_is_refused_at_model_hint_without_dispatching() {
 }
 
 #[tokio::test]
+async fn an_exact_hint_shared_across_providers_picks_the_first_target_serving_the_operation() {
+    let first_calls = Arc::new(Mutex::new(Vec::new()));
+    let second_calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("first", provider(&first_calls))
+        .unwrap();
+    router
+        .register_provider("second", provider(&second_calls))
+        .unwrap();
+    router
+        .register_target(target("first", "vendor/shared", "one", "first copy"))
+        .unwrap();
+    router
+        .register_target(target_with(
+            "second",
+            "vendor/shared",
+            "two",
+            "second copy",
+            Capabilities {
+                operations: vec![Operation::Embed],
+                embedding_dimensions: Some(4),
+                ..Capabilities::default()
+            },
+        ))
+        .unwrap();
+
+    let response = router.embed("shared", embed_request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/shared").unwrap());
+    assert!(
+        calls_of(&first_calls).is_empty(),
+        "the first registered target does not embed, so it must be skipped"
+    );
+    assert_eq!(
+        calls_of(&second_calls),
+        vec![Call::Embed(ModelRef::new("vendor/shared").unwrap())]
+    );
+
+    router.generate("shared", request()).await.unwrap();
+    assert_eq!(
+        calls_of(&first_calls),
+        vec![Call::Generate(ModelRef::new("vendor/shared").unwrap())],
+        "without an operation the first registered target still wins"
+    );
+}
+
+#[tokio::test]
+async fn a_fuzzy_embed_or_decide_with_no_capable_match_is_unsupported_not_unknown() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    router
+        .register_target(target(
+            "primary",
+            "vendor/chat",
+            "model chat",
+            "model answers questions",
+        ))
+        .unwrap();
+
+    let error = router.embed("model", embed_request()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("capabilities"), "{error:?}");
+
+    let error = router
+        .decide("model", decision_request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("capabilities"), "{error:?}");
+    assert!(calls_of(&calls).is_empty(), "nothing may be dispatched");
+}
+
+#[tokio::test]
 async fn a_shared_model_reference_across_providers_resolves_to_the_first_registered_target() {
     let first_calls = Arc::new(Mutex::new(Vec::new()));
     let second_calls = Arc::new(Mutex::new(Vec::new()));

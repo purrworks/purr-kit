@@ -185,11 +185,11 @@ impl crate::inference::driver::config::Vendor for Extra {
                         && !project.chars().any(|character| {
                             character.is_whitespace()
                                 || character.is_control()
-                                || matches!(character, '/' | '\\' | '?' | '#')
+                                || matches!(character, '/' | '\\' | '?' | '#' | '%')
                         });
                     if !safe {
                         return Err(Error::invalid(
-                            "an Azure project name is one path segment, without slashes, whitespace or control characters",
+                            "an Azure project name is one literal path segment, without escapes, slashes, whitespace or control characters",
                         )
                         .at("endpoint.project"));
                     }
@@ -396,7 +396,17 @@ mod tests {
     #[test]
     fn an_azure_project_and_api_version_are_validated_before_interpolation() {
         for project in [
-            "", ".", "..", "team/one", "team one", "team?one", "team#one",
+            "",
+            ".",
+            "..",
+            "%2e%2e",
+            ".%2e",
+            "%2e.",
+            "team%2fone",
+            "team/one",
+            "team one",
+            "team?one",
+            "team#one",
         ] {
             let config = Config {
                 endpoint: azure("https://mine.openai.azure.com", Some(project)),
@@ -424,12 +434,14 @@ mod tests {
                 "version {version:?}"
             );
         }
-        let good = Config {
-            endpoint: azure("https://mine.openai.azure.com", Some("project_1")),
-            auth: Auth::Bearer("k".to_owned()),
-            ..Config::default()
-        };
-        assert!(good.validate().is_ok());
+        for project in ["project_1", "my-project.v1"] {
+            let good = Config {
+                endpoint: azure("https://mine.openai.azure.com", Some(project)),
+                auth: Auth::Bearer("k".to_owned()),
+                ..Config::default()
+            };
+            assert!(good.validate().is_ok(), "{project:?}");
+        }
     }
 
     #[test]

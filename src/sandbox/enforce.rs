@@ -54,9 +54,9 @@ pub struct Enforcement {
 impl Enforcement {
     /// The construction-time gate: can this backend honour what it was built for?
     ///
-    /// Called once, before anything is opened, so a posture the backend cannot
-    /// keep is an error where an operator sees it rather than a failure on the
-    /// first command that needs it.
+    /// Called before anything is opened, by `Sandbox::open` and by each shipped host's own
+    /// `Backend::open`, so a posture the backend cannot keep is an error where an operator sees it
+    /// rather than a failure on the first command that needs it or a silently weaker boundary.
     pub fn can_enforce(&self, confine: &Confine) -> Result<()> {
         // A policy that contradicts itself is refused before a backend is asked to enforce it, so a
         // mode that ignores rules cannot pass them through as if they had been kept.

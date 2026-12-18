@@ -194,8 +194,19 @@ there, and nowhere else. A call does not: a tool may have mutated state, so whet
 the caller's decision and not a transport's. A tool is bound to the connection that listed it, so a
 call through a connection that has since died is `Err` — which a dispatcher turns into a
 `ToolResult` with `is_error` — and the next refresh is what puts live tools in front of the model. A
-source built from a pair of streams says so instead of pretending: those streams were consumed by the
-first connection, and a second one is impossible.
+source built from a pair of streams gets both streams back when a connect attempt is cancelled or
+fails before the handshake completes, so a later listing may retry; once a connection is established
+the streams are consumed for good and a second one reports that it is impossible.
+
+**Connections and requests are bounded.** Every connect and handshake, every listing and every tool
+call has an internal timeout, so a server that never answers becomes `Timeout` rather than a refresh
+that hangs forever. The state lock is not held across a network wait, and a second listing waits
+behind the same bounded connect attempt. The HTTP transport does not replay an expired session
+automatically: a call reports the failure, a listing drops the old connection so the next refresh
+opens a new one, and responses are not cached, so every listing asks the server again and a failure
+is an `Err` rather than a stale catalogue. An HTTP 401 or 403, with or without an authentication
+challenge, is `Denied`; a URL carrying a token is redacted from transport error messages while a
+JSON-RPC error keeps the server's own prose.
 
 **Content is mapped, or the call is refused.** A result's blocks become `Part`s — text as `Text`, an
 inlined image or recording as `Image`/`Audio` with `MediaSource::Inline`, a resource's text as `Text`,
@@ -207,7 +218,8 @@ a model as "the tool returned nothing" and "nothing" is an answer the server did
 the protocol has not defined yet fails the result's own decoding before the adapter sees it, so the
 refusal a caller reads in that case is `Unusable` rather than `Unsupported`; the adapter's own arm for
 an unknown variant is the compiler's price for a `non_exhaustive` enum, and the place a new block kind
-lands with an answer.
+lands with an answer. A failed call's summary is bounded to 1 KiB, cut on a UTF-8 boundary with an
+ellipsis, while media stays metadata rather than inline bytes.
 
 A tool a source lists declares no capability, and this source does not diverge from that: a capability
 is a handle into this process, and a tool answering from another one cannot be given it. This source

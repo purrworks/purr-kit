@@ -21,7 +21,7 @@
 | Feature            | 绑定什么                                          | 增加什么                                                                                                                                                                        |
 | ------------------ | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `skill-directory`  | 一个装着 `SKILL.md` 的目录                        | `skill::index::Directory`：从 frontmatter 解析、用 BM25 排序的目录册；以及 `Live`，同一份目录册在锁外重建、整体换掉                                                             |
-| `router-lua`       | 一段 Lua 脚本，跑在自带的 Lua 5.4 VM 上           | `inference::router::LuaPolicy`：用 Lua 写的 `RoutingPolicy`，只带纯标准库——没有 `os`、`io`、`package`、`debug`、文件加载或网络                                                  |
+| `router-lua`       | 一段 Lua 脚本，跑在自带的 Lua 5.4 VM 上           | `inference::router::LuaPolicy`：用 Lua 写的 `RoutingPolicy`，只带纯标准库——没有 `os`、`io`、`package`、`debug`、受保护调用、字符串模式匹配、文件加载或网络                      |
 | `openai`           | 某个供应商的 HTTP 端点                            | `inference::driver::openai`：responses 面上的一个文本回合（整段或流式）、图像、语音与转写、向量、判定                                                                           |
 | `anthropic`        | 某个供应商的对话端点                              | `inference::driver::anthropic`：`POST /v1/messages`，整段或流式，带工具调用和回放所需的思考                                                                                     |
 | `dashscope`        | 某个供应商的原生 `/api/v1` 接口                   | `inference::driver::dashscope`：原生对话（文本或媒体，整段或流式，带工具、思考、搜索和逐内容项媒体参数）、同步图片、Qwen-TTS 与 Qwen-Audio-TTS、短音频转写，以及文本/多模态向量 |

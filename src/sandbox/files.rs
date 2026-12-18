@@ -47,7 +47,9 @@ impl Files {
     pub fn normalized(&self) -> Result<Self> {
         let read = normalize_roots(&self.read)?;
         let write = normalize_roots(&self.write)?;
-        if self.read_only && !write.is_empty() {
+        // Checked before the list is folded: a write list of `/` is non-empty even though
+        // normalisation folds it to the empty "all" spelling.
+        if self.read_only && !self.write.is_empty() {
             return Err(Error::invalid(
                 "files: read_only and write are mutually exclusive",
             ));
@@ -95,28 +97,37 @@ impl Files {
 }
 
 fn normalize_roots(roots: &[String]) -> Result<Vec<String>> {
-    let mut out: Vec<String> = Vec::with_capacity(roots.len());
+    // Every root is validated and cleaned before `/` folds the list, so a malformed root after it
+    // is still refused rather than hidden by the early return.
+    let mut cleaned: Vec<String> = Vec::with_capacity(roots.len());
+    let mut everything = false;
     for root in roots {
         if !root.starts_with('/') {
             return Err(Error::invalid(format!(
                 "a root must be absolute, got {root:?}"
             )));
         }
-        let cleaned = clean(root);
-        if cleaned == "/" {
-            // A filesystem root folds the whole list: everything is covered.
-            return Ok(Vec::new());
-        }
-        if !out.iter().any(|parent| covers(parent, &cleaned)) {
-            out.retain(|existing| !covers(&cleaned, existing));
-            out.push(cleaned);
+        let path = clean(root);
+        everything |= path == "/";
+        cleaned.push(path);
+    }
+    if everything {
+        // A filesystem root folds the whole list: everything is covered.
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<String> = Vec::with_capacity(cleaned.len());
+    for path in cleaned {
+        if !out.iter().any(|parent| covers(parent, &path)) {
+            out.retain(|existing| !covers(&path, existing));
+            out.push(path);
         }
     }
     out.sort();
     Ok(out)
 }
 
-fn clean(path: &str) -> String {
+/// Lexically clean an absolute path, resolving `.` and `..` components.
+pub(in crate::sandbox) fn clean(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for segment in path.split('/') {
         match segment {

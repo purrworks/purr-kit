@@ -209,7 +209,10 @@ impl dyn Session {
 pub struct SessionInfo {
     /// Which session.
     pub id: String,
-    /// The command line.
+    /// The command line the caller asked for.
+    ///
+    /// A host's own wrapper — mounts, a profile or a proxy bridge — is not shown here, so a
+    /// listing cannot expose a token the wrapper carries.
     pub argv: Vec<String>,
     /// Its process id.
     pub pid: Option<u32>,

@@ -91,7 +91,7 @@ use reqwest::header::HeaderMap;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::transport::{
-    Client, answered, header, insert, now, request_id, request_span, retry_after_millis, transport,
+    Client, answered, body_text, header, insert, now, request_id, request_span, retry_after_millis,
 };
 use crate::inference::{
     GenerateResponse, Generator, ModelRef, ModelRequest, Provider, Stream, accept,
@@ -240,7 +240,7 @@ impl DashScope {
         let retry_after = header(response.headers(), "retry-after");
         answered(&span, status.as_u16(), None, request_id.as_deref(), marked);
         if !status.is_success() {
-            let text = response.text().await.map_err(transport)?;
+            let text = body_text(response).await?;
             let mut error = error::status_error(status.as_u16(), &text);
             if let Some(delay) = retry_after
                 .as_deref()
@@ -274,7 +274,7 @@ impl DashScope {
         // are facts a caller acts on.
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
-        let text = response.text().await.map_err(transport)?;
+        let text = body_text(response).await?;
         answered(
             &span,
             status.as_u16(),

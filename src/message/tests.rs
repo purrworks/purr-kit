@@ -492,6 +492,50 @@ fn arguments_must_be_a_json_object() {
 }
 
 #[test]
+fn an_object_check_accepts_whitespace_and_numbers_outside_f64_range() {
+    for json in [r#"{"x":1e400}"#, "  {\"x\":1e400}", "\n\t{\"x\":1e400}\r\n"] {
+        let arguments =
+            ToolArguments::new(json).unwrap_or_else(|error| panic!("{json:?}: {error}"));
+        assert!(
+            arguments.raw().starts_with('{') && arguments.raw().contains("1e400"),
+            "{json:?} was kept as {:?}",
+            arguments.raw()
+        );
+    }
+    for json in ["[1,2]", "\"text\"", " 3", "null", " true "] {
+        let error = ToolArguments::new(json).unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Invalid, "{json:?}");
+        assert_eq!(error.field.as_deref(), Some("arguments"), "{json:?}");
+    }
+}
+
+#[test]
+fn a_decode_failure_keeps_the_coordinate_but_not_the_unexpected_value() {
+    const SECRET: &str = "sk-test-DO-NOT-LEAK";
+    const VALUE: &str = "not-a-number";
+    for (json, leaked) in [
+        (format!(r#"{{"token":"{SECRET}"}}"#), SECRET),
+        (format!(r#"{{"count":"{VALUE}"}}"#), VALUE),
+    ] {
+        let arguments = ToolArguments::new(&json).unwrap();
+        let error = arguments
+            .decode::<std::collections::BTreeMap<String, u64>>()
+            .unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("arguments"));
+        assert!(!error.message.contains(leaked), "{error:?}");
+        assert!(
+            error.message.contains("expected shape"),
+            "the refusal names the kind of failure: {error:?}"
+        );
+        assert!(
+            error.message.contains("line") && error.message.contains("column"),
+            "the refusal keeps the coordinate: {error:?}"
+        );
+    }
+}
+
+#[test]
 fn deserializing_arguments_requires_a_json_object() {
     for json in ["[1, 2]", r#""text""#, "3", "null", "true"] {
         let error = serde_json::from_str::<ToolArguments>(json).unwrap_err();

@@ -13,6 +13,12 @@ use serde_json::Value;
 
 use crate::error::{Error, ErrorKind, Result};
 
+/// How much of a non-JSON error body is kept in an error message.
+const BODY_LIMIT: usize = 512;
+
+/// The suffix that marks a body shortened to [`BODY_LIMIT`].
+const ELLIPSIS: &str = "...";
+
 /// One refusal from a status and the body that came with it.
 pub(crate) fn status_error(status: u16, body: &str) -> Error {
     let parsed = serde_json::from_str::<Value>(body).ok();
@@ -38,10 +44,23 @@ pub(crate) fn status_error(status: u16, body: &str) -> Error {
     } else {
         format!(
             "the provider refused the request with HTTP {status}: {}",
-            body.trim()
+            bounded_body(body)
         )
     };
     Error::new(kind_of_status(status), message)
+}
+
+/// A trimmed refusal body, bounded on a UTF-8 boundary with a marker when shortened.
+fn bounded_body(body: &str) -> String {
+    let body = body.trim();
+    if body.len() <= BODY_LIMIT {
+        return body.to_owned();
+    }
+    let mut end = BODY_LIMIT.saturating_sub(ELLIPSIS.len());
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ELLIPSIS}", &body[..end])
 }
 
 /// An error carried by a successful status, when it is one.
@@ -320,6 +339,31 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Unavailable);
         assert!(error.message.contains("502"), "{error:?}");
         assert_eq!(error.field, None);
+    }
+
+    #[test]
+    fn a_large_non_json_body_is_truncated_on_a_character_boundary() {
+        let ascii = "x".repeat(4_000);
+        let error = status_error(502, &ascii);
+        assert_eq!(error.kind, ErrorKind::Unavailable);
+        assert!(error.message.ends_with("..."), "{error:?}");
+        assert!(
+            error.message.len() < 600,
+            "the refusal body is bounded: {} bytes",
+            error.message.len()
+        );
+        assert!(!error.message.contains(&ascii), "the whole body leaked");
+
+        let multibyte = "\u{732b}".repeat(1_000);
+        let error = status_error(502, &multibyte);
+        assert_eq!(error.kind, ErrorKind::Unavailable);
+        assert!(error.message.ends_with("..."), "{error:?}");
+        assert!(error.message.is_char_boundary(error.message.len()));
+        assert!(
+            error.message.len() < 600,
+            "the UTF-8 body is bounded: {} bytes",
+            error.message.len()
+        );
     }
 
     #[test]

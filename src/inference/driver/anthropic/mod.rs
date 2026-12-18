@@ -57,7 +57,7 @@ use reqwest::header::HeaderMap;
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::anthropic::config::Resource;
 use crate::inference::driver::transport::{
-    Client, header, insert, now, request_id, retry_after_millis, transport,
+    Client, body_text, header, insert, now, request_id, retry_after_millis,
 };
 use crate::inference::{
     GenerateResponse, Generator, ModelRef, ModelRequest, Provider, ProviderOptions, Stream,
@@ -130,7 +130,7 @@ impl Anthropic {
         // of them are facts a caller acts on.
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
-        let text = response.text().await.map_err(transport)?;
+        let text = body_text(response).await?;
 
         if !status.is_success() {
             let mut error = status_error(status.as_u16(), &text);
@@ -184,7 +184,7 @@ impl Anthropic {
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
         if !status.is_success() {
-            let text = response.text().await.map_err(transport)?;
+            let text = body_text(response).await?;
             let mut error = status_error(status.as_u16(), &text);
             if let Some(delay) = retry_after
                 .as_deref()

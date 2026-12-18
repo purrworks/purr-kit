@@ -4,7 +4,8 @@
 //! allocation on a master device, not a flag on a pipe, so [`Local`] reports `tty: false` and refuses
 //! a session that asks for one instead of handing back a pipe and calling it a terminal. A file, a
 //! network, or a resource boundary is the operating system's to draw, and this host draws none:
-//! `Sandbox::open` reads that from `capabilities` and refuses the confinement at construction.
+//! `Sandbox::open` reads that from `capabilities` and refuses the confinement at construction, and
+//! `Local`'s own `Backend::open` repeats the same gate so a direct call cannot bypass it.
 //!
 //! A session here is driven by a tokio runtime: the two pipes are drained by tasks, the child is owned
 //! by a third, and a `read` is woken by a chunk rather than by a clock. A handle is therefore at home on

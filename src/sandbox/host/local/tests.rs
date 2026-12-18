@@ -11,8 +11,8 @@ use super::super::supervisor::boundary;
 use super::*;
 use crate::error::ErrorKind;
 use crate::sandbox::{
-    ExecOptions, ExecPolicy, ExitReason, Files, NetMode, NetPolicy, OutputChunk, Resources,
-    Sandbox, Session, SessionExit, SessionSpec, SessionStream,
+    Backend, ExecOptions, ExecPolicy, ExitReason, Files, NetMode, NetPolicy, OutputChunk,
+    Resources, Sandbox, Session, SessionExit, SessionSpec, SessionStream,
 };
 
 /// The manager most tests start from: a confine that asks for no boundary at all.
@@ -254,6 +254,39 @@ async fn a_local_backend_refuses_rules_without_a_network_mode() {
         assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
         assert_eq!(error.field.as_deref(), Some("net"), "{error:?}");
     }
+}
+
+#[tokio::test]
+async fn a_direct_local_open_refuses_a_boundary_it_cannot_enforce() {
+    // Calling `Backend::open` directly skips `Sandbox::open`; the host itself must still refuse a
+    // boundary it cannot keep instead of handing out a weaker one.
+    let host = Local::new();
+    let Err(error) = host
+        .open(&Confine {
+            files: Files::read_only(),
+            ..Confine::default()
+        })
+        .await
+    else {
+        panic!("a direct open must refuse a file boundary this host cannot enforce");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert!(error.message.contains("file boundary"), "{error}");
+
+    let Err(error) = host
+        .open(&Confine {
+            exec: ExecPolicy {
+                timeout_millis: Some(1_000),
+                ..ExecPolicy::default()
+            },
+            ..Confine::default()
+        })
+        .await
+    else {
+        panic!("a direct open must refuse a deadline this host cannot enforce");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("exec.timeout_millis"));
 }
 
 #[tokio::test]
@@ -1123,6 +1156,76 @@ mod processes {
         assert!(
             page.next_seq > dropped,
             "the drop is observable only if the cursor is past chunks that are gone: {page:?}"
+        );
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_cannot_raise_the_default_output_cap_to_unbounded() {
+        // The failure this guards: a boundary that leaves `max_output_bytes` unset has the host's
+        // one-mebibyte default, not an unlimited log; a session naming `u64::MAX` must be kept at the
+        // default rather than turning the host's memory into a property of the session.
+        let manager = open().await;
+        let session = manager
+            .start(SessionSpec {
+                options: ExecOptions {
+                    resources: Resources {
+                        max_output_bytes: Some(u64::MAX),
+                        ..Resources::default()
+                    },
+                    ..ExecOptions::default()
+                },
+                ..spec_argv(
+                    "huge-cap",
+                    vec![
+                        "/bin/sh".to_owned(),
+                        "-c".to_owned(),
+                        "i=0; while [ $i -lt 30000 ]; do echo 0123456789012345678901234567890123456789; \
+                         i=$((i+1)); done"
+                            .to_owned(),
+                    ],
+                )
+            })
+            .await
+            .unwrap();
+
+        let exit = session.wait().await.unwrap();
+        assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
+        assert_eq!(exit.code, Some(0), "{exit:?}");
+        let mut cursor = 0;
+        loop {
+            let page = session.read(cursor, 1 << 20).await.unwrap();
+            cursor = page.next_seq;
+            if page.eof {
+                break;
+            }
+        }
+        let mut cursor = 0;
+        let mut dropped_before = None;
+        let mut held = 0usize;
+        loop {
+            let page = session.read(cursor, 1 << 20).await.unwrap();
+            if dropped_before.is_none() {
+                dropped_before = page.dropped_before;
+            }
+            held += page
+                .chunks
+                .iter()
+                .map(|chunk| chunk.bytes.len())
+                .sum::<usize>();
+            cursor = page.next_seq;
+            if page.eof {
+                break;
+            }
+            assert!(cursor > 0, "a page that is not the end moves the cursor");
+        }
+        let Some(dropped) = dropped_before else {
+            panic!("the default cap dropped nothing from more than a mebibyte");
+        };
+        assert!(dropped > 0, "{dropped}");
+        assert!(
+            held <= 1024 * 1024,
+            "the log kept {held} bytes under the default one-mebibyte cap"
         );
         manager.close().await.unwrap();
     }

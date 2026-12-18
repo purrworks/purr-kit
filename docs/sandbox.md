@@ -39,9 +39,11 @@ A backend serves one confinement at a time and reports what it can enforce.
 `Sandbox::open` checks the confinement against that report before it opens
 anything, so a boundary the mechanism cannot keep is refused up front rather than
 downgraded behind the caller's back: a policy that is quietly ignored looks exactly
-like one that is enforced. The check lives in the sandbox rather than in each
-backend, because a mechanism that forgot to ask would be indistinguishable from one
-that asked and passed.
+like one that is enforced. Each shipped host repeats the same `can_enforce` check
+inside its own `Backend::open` before it probes a binary or creates a manager, so a
+caller holding a concrete host and calling `open` directly cannot bypass the gate
+either; a mechanism that forgot to ask would be indistinguishable from one that
+asked and passed.
 
 Four hosts ship, and what each declares is the point of it. The table below has three rows because
 the fourth, `remote`, declares nothing of its own: its column is whatever the endpoint it connected
@@ -104,12 +106,16 @@ only for macOS, because `sandbox-exec` is the platform's.
 endpoint answered, and `Sandbox::open` refuses a boundary that answer does not cover.
 
 The output cap is the one ceiling `local` keeps, because a log is a thing the host owns rather than
-a thing the OS must enforce. The room is fixed when the session starts — the narrower of the
-boundary's ceiling and the call's request, or a mebibyte by default — and past it the oldest chunk is
-dropped, because a command that prints without limit must not decide how much memory the host holds.
-The page a caller reads says where the output it can still read begins, so a reader whose cursor fell
-behind is told what it missed rather than handed a gap that looks like the whole story; a reader that
-keeps up is never told about a gap it does not have. `bwrap` keeps the same log for the same reason.
+a thing the OS must enforce. `Resources::max_output_bytes = None` means the host's one-mebibyte default
+cap, not unbounded: the effective boundary ceiling is that default when the boundary leaves it unset,
+and the room is fixed when the session starts as the narrower of that effective ceiling and the call's
+request. A call naming a huge value such as `u64::MAX` is therefore refused as a widening by the
+remote endpoint or capped at the default ceiling by a session manager, never allowed to raise an
+undeclared boundary. Past the cap the oldest chunk is dropped, because a command that prints without
+limit must not decide how much memory the host holds. The page a caller reads says where the output
+it can still read begins, so a reader whose cursor fell behind is told what it missed rather than
+handed a gap that looks like the whole story; a reader that keeps up is never told about a gap it
+does not have. `bwrap` keeps the same log for the same reason.
 
 ### The remote pair
 

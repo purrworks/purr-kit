@@ -15,6 +15,21 @@ pub(super) struct ModelTable {
     index: Bm25,
 }
 
+/// The refusal for a hint that matched targets, none of which serve the call's operation.
+fn operation_refusal(model_hint: &str, operation: Option<Operation>) -> Error {
+    match operation {
+        Some(operation) => Error::unsupported(format!(
+            "no route candidate for model hint {model_hint:?} serves operation {operation:?}"
+        ))
+        .at("capabilities"),
+        None => Error::new(
+            ErrorKind::UnknownModel,
+            format!("no registered route matches model hint {model_hint:?}"),
+        )
+        .at("model_hint"),
+    }
+}
+
 impl ModelTable {
     /// An empty table with an empty index.
     pub(super) fn new() -> Self {
@@ -93,34 +108,53 @@ impl ModelTable {
         candidates
     }
 
-    /// The first target whose name, model reference or model id equals the hint, otherwise the best
-    /// BM25 candidate. `None` means nothing matched at all.
+    /// The first target whose name, model reference or model id equals the hint and serves the
+    /// operation when one is fixed, otherwise the best-scoring BM25 candidate that serves it.
+    ///
+    /// A matched hint whose targets all lack the operation is `Unsupported` at `capabilities`, not a
+    /// hint that matched nothing: the failure is the target's capability rather than an unknown name.
     pub(super) fn default_decision(
         &self,
         model_hint: &str,
         candidates: &[RouteCandidate],
         operation: Option<Operation>,
-    ) -> Option<RouteDecision> {
-        if let Some(target) = self
+    ) -> Result<RouteDecision> {
+        let exact = self
             .targets
             .iter()
-            .find(|target| target.matches_hint(model_hint))
-        {
-            return Some(RouteDecision {
-                provider: target.provider.clone(),
-                model: target.model.clone(),
-            });
+            .filter(|target| target.matches_hint(model_hint));
+        let mut matched_exact = false;
+        for target in exact {
+            matched_exact = true;
+            if operation.is_none_or(|operation| target.capabilities.supports(operation)) {
+                return Ok(RouteDecision {
+                    provider: target.provider.clone(),
+                    model: target.model.clone(),
+                });
+            }
         }
-        candidates
-            .iter()
-            .find(|candidate| {
-                candidate.score > 0.0
-                    && operation.is_none_or(|operation| candidate.capabilities.supports(operation))
-            })
-            .map(|candidate| RouteDecision {
-                provider: candidate.provider.clone(),
-                model: candidate.model.clone(),
-            })
+        if matched_exact {
+            return Err(operation_refusal(model_hint, operation));
+        }
+
+        let mut matched = false;
+        for candidate in candidates.iter().filter(|candidate| candidate.score > 0.0) {
+            matched = true;
+            if operation.is_none_or(|operation| candidate.capabilities.supports(operation)) {
+                return Ok(RouteDecision {
+                    provider: candidate.provider.clone(),
+                    model: candidate.model.clone(),
+                });
+            }
+        }
+        if matched {
+            return Err(operation_refusal(model_hint, operation));
+        }
+        Err(Error::new(
+            ErrorKind::UnknownModel,
+            format!("no registered route matches model hint {model_hint:?}"),
+        )
+        .at("model_hint"))
     }
 
     /// The registered target for one provider and model pair.

@@ -81,7 +81,8 @@ use reqwest::header::HeaderMap;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::transport::{
-    Client, answered, header, insert, now, request_id, request_span, retry_after_millis, transport,
+    Client, answered, body_bytes, body_text, header, insert, now, request_id, request_span,
+    retry_after_millis,
 };
 use crate::inference::{
     Decider, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, Embedder,
@@ -173,7 +174,7 @@ impl Driver {
         let status = response.status();
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
-        let text = response.text().await.map_err(transport)?;
+        let text = body_text(response).await?;
         answered(
             &span,
             status.as_u16(),
@@ -232,7 +233,7 @@ impl Driver {
         let status = response.status();
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
-        let text = response.text().await.map_err(transport)?;
+        let text = body_text(response).await?;
         answered(
             &span,
             status.as_u16(),
@@ -286,7 +287,7 @@ impl Driver {
         let status = response.status();
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
-        let text = response.text().await.map_err(transport)?;
+        let text = body_text(response).await?;
         answered(
             &span,
             status.as_u16(),
@@ -343,7 +344,7 @@ impl Driver {
         let retry_after = header(response.headers(), "retry-after");
         // Read as bytes rather than text, because a success is audio and `text()` would refuse
         // bytes that are not UTF-8. A refusal is still JSON, so the status path lossily decodes.
-        let bytes = response.bytes().await.map_err(transport)?;
+        let bytes = body_bytes(response).await?;
         answered(
             &span,
             status.as_u16(),
@@ -401,7 +402,7 @@ impl Driver {
         let status = response.status();
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
-        let text = response.text().await.map_err(transport)?;
+        let text = body_text(response).await?;
         answered(
             &span,
             status.as_u16(),
@@ -450,7 +451,7 @@ impl Driver {
         // of them are facts a caller acts on.
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
-        let text = response.text().await.map_err(transport)?;
+        let text = body_text(response).await?;
         answered(
             &span,
             status.as_u16(),
@@ -506,7 +507,7 @@ impl Driver {
         let retry_after = header(response.headers(), "retry-after");
         answered(&span, status.as_u16(), None, request_id.as_deref(), marked);
         if !status.is_success() {
-            let text = response.text().await.map_err(transport)?;
+            let text = body_text(response).await?;
             let mut error = http::status_error(status.as_u16(), &text);
             if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
                 error = error.retry_after(delay);

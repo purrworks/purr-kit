@@ -1,12 +1,13 @@
 //! The far side's sessions, as one boundary the client holds open.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 
 use super::session::ClientSession;
 use super::wire::Wire;
-use crate::error::{ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::proto::SessionRequest;
 use crate::sandbox::{Session, SessionInfo, SessionManager, SessionSpec};
 
@@ -18,11 +19,22 @@ use crate::sandbox::{Session, SessionInfo, SessionManager, SessionSpec};
 pub(super) struct Manager {
     wire: Arc<Wire>,
     boundary: String,
+    /// The session ids this manager started, so `terminate` cannot name a session that belongs to
+    /// another boundary the same identity opened.
+    started: Mutex<BTreeSet<String>>,
 }
 
 impl Manager {
     pub(super) fn new(wire: Arc<Wire>, boundary: String) -> Self {
-        Self { wire, boundary }
+        Self {
+            wire,
+            boundary,
+            started: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    fn started(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.started.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -36,6 +48,7 @@ impl SessionManager for Manager {
                 spec,
             })
             .await?;
+        self.started().insert(answer.id.clone());
         Ok(Box::new(ClientSession::new(Arc::clone(&self.wire), answer)))
     }
 
@@ -48,6 +61,11 @@ impl SessionManager for Manager {
     }
 
     async fn terminate(&self, id: &str) -> Result<()> {
+        if !self.started().contains(id) {
+            return Err(
+                Error::not_found(format!("no session named {id:?} in this boundary")).at("id"),
+            );
+        }
         self.wire.terminate(id).await
     }
 
@@ -55,10 +73,14 @@ impl SessionManager for Manager {
     /// this call exists to reach, whether the caller is closing twice or retrying after a dropped
     /// answer.
     async fn close(&self) -> Result<()> {
-        match self.wire.close_boundary(&self.boundary).await {
+        let result = match self.wire.close_boundary(&self.boundary).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
+        };
+        if result.is_ok() {
+            self.started().clear();
         }
+        result
     }
 }

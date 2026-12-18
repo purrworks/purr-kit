@@ -38,14 +38,15 @@ impl Confine {
 
     /// Whether `next` confines at least as tightly as `self`.
     ///
-    /// The only direction a configuration change may move.
+    /// The only direction a configuration change may move. An output cap left unset is the host's
+    /// default ceiling, so a larger explicit cap widens rather than narrows.
     #[must_use]
     pub fn narrows_to(&self, next: &Self) -> bool {
         self.files.narrows_to(&next.files)
             && self.net.narrows_to(&next.net)
             && self.env.narrows_to(&next.env)
             && self.exec.narrows_to(&next.exec)
-            && next.resources.narrowed_to(&self.resources) == next.resources
+            && self.resources.narrows_to(&next.resources)
     }
 }
 

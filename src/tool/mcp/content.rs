@@ -19,6 +19,15 @@ use crate::message::{Content, MediaSource, Part};
 /// nothing.
 const UNKNOWN_MEDIA_TYPE: &str = "application/octet-stream";
 
+/// The most bytes one summarized error message may carry.
+const SUMMARY_LIMIT: usize = 1024;
+
+/// The suffix that marks a summary shortened to fit the budget.
+const ELLIPSIS: &str = "...";
+
+/// The content budget, leaving room for [`ELLIPSIS`] inside [`SUMMARY_LIMIT`].
+const SUMMARY_CONTENT_LIMIT: usize = SUMMARY_LIMIT - ELLIPSIS.len();
+
 /// Every block of one result, in the order the server wrote them.
 ///
 /// `structured_content` is appended rather than ignored: it is a second answer to the same call, and a
@@ -44,30 +53,153 @@ pub(super) fn parts(result: &CallToolResult) -> Result<Content> {
 /// present, every part is serialized so an image-only or structured-only failure says what it
 /// carried instead of reading as silence.
 pub(super) fn summary(content: &Content) -> String {
+    let mut summary = Summary::new();
     if content
         .0
         .iter()
         .all(|part| matches!(part, Part::Text { .. }))
     {
-        return content.as_text();
+        for part in &content.0 {
+            if let Part::Text { text } = part {
+                summary.push_text(text);
+            }
+        }
+        return summary.finish();
     }
-    content
-        .0
-        .iter()
-        .map(|part| match part {
-            Part::Text { text } => text.clone(),
-            Part::Data { value, .. } => value.to_string(),
-            Part::Image { source } => describe_media("image", source),
-            Part::Audio { source, .. } => describe_media("audio", source),
-            Part::Video { source } => describe_media("video", source),
+    for (index, part) in content.0.iter().enumerate() {
+        if index > 0 {
+            summary.push_text("\n");
+        }
+        match part {
+            Part::Text { text } => summary.push_text(text),
+            Part::Data { value, .. } => summary.push_json(value),
+            Part::Image { source } => summary.push_text(&describe_media("image", source)),
+            Part::Audio { source, .. } => summary.push_text(&describe_media("audio", source)),
+            Part::Video { source } => summary.push_text(&describe_media("video", source)),
             Part::File { source, name } => match name {
-                Some(name) => format!("{name}: {}", describe_media("file", source)),
-                None => describe_media("file", source),
+                Some(name) => {
+                    summary.push_text(&format!("{name}: {}", describe_media("file", source)));
+                }
+                None => summary.push_text(&describe_media("file", source)),
             },
-            other => format!("{:?}", other.kind()),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+            other => summary.push_text(&format!("{:?}", other.kind())),
+        }
+    }
+    summary.finish()
+}
+
+/// A bounded builder for one failed result's prose.
+struct Summary {
+    text: String,
+    truncated: bool,
+}
+
+impl Summary {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            truncated: false,
+        }
+    }
+
+    fn finish(self) -> String {
+        self.text
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if self.truncated {
+            return;
+        }
+        if self.text.len().saturating_add(text.len()) <= SUMMARY_CONTENT_LIMIT {
+            self.text.push_str(text);
+            return;
+        }
+        let room = SUMMARY_CONTENT_LIMIT.saturating_sub(self.text.len());
+        let end = char_boundary(text, room);
+        self.text.push_str(&text[..end]);
+        self.text.push_str(ELLIPSIS);
+        self.truncated = true;
+    }
+
+    fn push_json(&mut self, value: &serde_json::Value) {
+        if self.truncated {
+            return;
+        }
+        let remaining = SUMMARY_CONTENT_LIMIT.saturating_sub(self.text.len());
+        if remaining == 0 {
+            self.text.push_str(ELLIPSIS);
+            self.truncated = true;
+            return;
+        }
+        let mut writer = BoundedJson::new(remaining);
+        let result = serde_json::to_writer(&mut writer, value);
+        if result.is_ok()
+            && !writer.truncated
+            && let Ok(text) = std::str::from_utf8(&writer.bytes)
+        {
+            self.text.push_str(text);
+            return;
+        }
+        let prefix = String::from_utf8_lossy(&writer.bytes);
+        let room = remaining.saturating_sub(ELLIPSIS.len());
+        let end = char_boundary(&prefix, room);
+        self.text.push_str(&prefix[..end]);
+        self.text.push_str(ELLIPSIS);
+        self.truncated = true;
+    }
+}
+
+/// The largest UTF-8 boundary no greater than `max`.
+fn char_boundary(text: &str, max: usize) -> usize {
+    let mut end = max.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// A JSON writer that stops at a byte budget instead of allocating the whole value.
+struct BoundedJson {
+    bytes: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedJson {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            truncated: false,
+        }
+    }
+}
+
+impl std::io::Write for BoundedJson {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let room = self.limit.saturating_sub(self.bytes.len());
+        if room == 0 {
+            self.truncated = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "the summary budget was reached",
+            ));
+        }
+        let take = room.min(buf.len());
+        self.bytes.extend_from_slice(&buf[..take]);
+        if take < buf.len() {
+            self.truncated = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "the summary budget was reached",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// One media part as metadata rather than as its inline bytes.

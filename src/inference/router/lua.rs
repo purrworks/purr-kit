@@ -2,14 +2,16 @@
 //!
 //! The script runs in a sandboxed Lua 5.4 state that loads only the pure standard libraries
 //! (`string`, `table`, `math` and `utf8` plus the base functions) and removes the base library's
-//! file and loader entry points. There is no `os`, `io`, `package`, `debug` or network surface, and
-//! no Rust callback, credential or store crosses into Lua: the script sees one table of plain data
-//! and returns `nil` or `{ provider = "...", model = "..." }`.
+//! file, loader and protected-call entry points (`pcall`, `xpcall`). The `string` pattern-matching
+//! functions (`find`, `match`, `gmatch`, `gsub`) are removed because they run natively in C, where
+//! the instruction hook cannot preempt their backtracking. There is no `os`, `io`, `package`,
+//! `debug` or network surface, and no Rust callback, credential or store crosses into Lua: the
+//! script sees one table of plain data and returns `nil` or `{ provider = "...", model = "..." }`.
 //!
 //! Script errors, invalid returns and selections naming an unregistered provider or target are
 //! errors, so a broken script fails the call closed rather than letting a weaker default answer it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mlua::chunk::ChunkMode;
@@ -19,7 +21,7 @@ use serde::Serialize;
 use super::policy::{RouteContext, RoutingPolicy};
 use super::route::{RouteCandidate, RouteDecision};
 use crate::error::{Error, ErrorKind, Result};
-use crate::inference::{Capabilities, ModelRef};
+use crate::inference::{Capabilities, ModelRef, Operation};
 
 /// Default memory ceiling for the Lua VM, in bytes.
 const DEFAULT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -27,17 +29,39 @@ const DEFAULT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_INSTRUCTION_LIMIT: u64 = 1_000_000;
 /// How many VM instructions execute between hook checks.
 const HOOK_INTERVAL: u32 = 100;
+/// How deeply a classification value may nest before conversion into Lua refuses it.
+///
+/// A fixed ceiling keeps a deeply nested JSON value from exhausting the Rust stack while the
+/// classification is translated.
+const MAX_JSON_DEPTH: usize = 128;
 
 /// Resource limits applied to a [`LuaPolicy`]'s VM.
 ///
 /// Both limits are required to be positive: zero would make execution either unbounded or
 /// impossible, which is not a usable configuration. A policy's own default is
 /// [`LuaLimits::default`]; pass another value to [`LuaPolicy::with_limits`] to tune it.
+///
+/// # What the instruction budget bounds
+///
+/// The instruction hook counts Lua bytecode instructions. A call into the C standard library is a
+/// single Lua call from the VM's point of view: its implementation runs natively and the hook
+/// cannot interrupt it. The pattern-matching functions (`string.find`, `string.match`,
+/// `string.gmatch`, `string.gsub`) are removed from the VM because their matcher can backtrack for
+/// a long time without returning to Lua. Other library calls (`string.rep`, `string.format`,
+/// `table.*`, `utf8.*`) still execute natively; the memory ceiling and the size of their inputs
+/// bound them, not the instruction hook. Treat a policy script as trusted configuration, keep both
+/// limits conservative, and do not feed unbounded caller-controlled strings into the context a
+/// script processes.
+///
+/// Exhausting the budget also marks the VM exhausted: even an error caught by a protected call
+/// cannot resume execution, and every later call to the policy fails closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LuaLimits {
     /// Maximum memory the VM may allocate, in bytes.
     pub memory_bytes: usize,
     /// Maximum VM instructions one script load or `route` call may execute.
+    ///
+    /// Counts Lua bytecode only; see the type documentation for native library calls.
     pub instructions: u64,
 }
 
@@ -82,8 +106,8 @@ impl LuaLimits {
 }
 
 /// Globals removed from the VM even though the loaded library set does not install them, and the base
-/// functions that reach files, load code, print or run the collector.
-const DENIED_GLOBALS: [&str; 12] = [
+/// functions that reach files, load code, print, run the collector or catch errors around the hook.
+const DENIED_GLOBALS: [&str; 14] = [
     "os",
     "io",
     "package",
@@ -96,21 +120,32 @@ const DENIED_GLOBALS: [&str; 12] = [
     "print",
     "warn",
     "collectgarbage",
+    "pcall",
+    "xpcall",
 ];
+
+/// `string` library functions removed because their native pattern matcher can run unboundedly
+/// between two Lua instructions, so the instruction hook cannot stop a pathological pattern.
+const DENIED_STRING_FUNCTIONS: [&str; 4] = ["find", "match", "gmatch", "gsub"];
 
 /// A [`RoutingPolicy`] implemented by a Lua script defining `route(ctx)`.
 ///
 /// The script is compiled and its top-level chunk runs once in [`LuaPolicy::new`], so a syntax error
 /// or a missing `route` function is refused where the policy is built. Each call builds the context
 /// table, invokes `route`, and validates the returned table strictly; no hot reload or watcher
-/// exists, so changing the policy means building another one. The VM has a configurable memory
-/// ceiling and an instruction budget per script run ([`LuaLimits`]), so a looping or allocation-heavy
-/// script fails closed instead of blocking the caller. The `send` feature makes the VM and its
-/// function handles `Send + Sync`; the policy keeps them behind a mutex so the per-call budget cannot
-/// race.
+/// exists, so changing the policy means building another one. The VM loads only the pure libraries
+/// and removes file, loader, protected-call (`pcall`, `xpcall`) and native pattern-matching entry
+/// points. It has a configurable memory ceiling and an instruction budget per script run
+/// ([`LuaLimits`]), so a looping or allocation-heavy script fails closed instead of blocking the
+/// caller; once the budget is exhausted the VM stays exhausted and every later call fails closed.
+/// The instruction budget covers Lua bytecode only — native C library calls are not preempted by
+/// the hook; see [`LuaLimits`] for those limits and what a policy script should avoid. The `send`
+/// feature makes the VM and its function handles `Send + Sync`; the policy keeps them behind a mutex
+/// so the per-call budget cannot race.
 pub struct LuaPolicy {
     inner: Mutex<LuaState>,
     budget: Arc<AtomicU64>,
+    exhausted: Arc<AtomicBool>,
     budget_steps: u64,
 }
 
@@ -152,15 +187,19 @@ impl LuaPolicy {
             Error::invalid(format!("could not set the Lua memory limit: {error}")).at("limits")
         })?;
         let budget = Arc::new(AtomicU64::new(budget_steps));
+        let exhausted = Arc::new(AtomicBool::new(false));
         let hook_budget = Arc::clone(&budget);
+        let hook_exhausted = Arc::clone(&exhausted);
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
             move |_lua, _debug| {
+                if hook_exhausted.load(Ordering::Relaxed) {
+                    return Err(instruction_limit_error());
+                }
                 let remaining = hook_budget.load(Ordering::Relaxed);
                 if remaining <= 1 {
-                    return Err(mlua::Error::RuntimeError(
-                        "the Lua routing script exceeded its instruction limit".to_owned(),
-                    ));
+                    hook_exhausted.store(true, Ordering::Relaxed);
+                    return Err(instruction_limit_error());
                 }
                 hook_budget.store(remaining - 1, Ordering::Relaxed);
                 Ok(VmState::Continue)
@@ -180,15 +219,29 @@ impl LuaPolicy {
                     .at("script")
             })?;
         }
+        let string: Table = globals.get("string").map_err(|error| {
+            Error::invalid(format!("could not read the Lua string library: {error}")).at("script")
+        })?;
+        for name in DENIED_STRING_FUNCTIONS {
+            string.set(name, Value::Nil).map_err(|error| {
+                Error::invalid(format!(
+                    "could not remove Lua string function {name:?}: {error}"
+                ))
+                .at("script")
+            })?;
+        }
 
-        lua.load(&script)
+        let loaded = lua
+            .load(&script)
             .set_mode(ChunkMode::Text)
             .set_name("router-policy")
-            .exec()
-            .map_err(|error| {
-                Error::invalid(format!("the Lua routing script failed to load: {error}"))
-                    .at("script")
-            })?;
+            .exec();
+        if exhausted.load(Ordering::Relaxed) {
+            return Err(instruction_limit_failure());
+        }
+        loaded.map_err(|error| {
+            Error::invalid(format!("the Lua routing script failed to load: {error}")).at("script")
+        })?;
 
         let route: Value = globals.get("route").map_err(|error| {
             Error::invalid(format!("could not read the Lua route function: {error}")).at("script")
@@ -204,6 +257,7 @@ impl LuaPolicy {
         Ok(Self {
             inner: Mutex::new(LuaState { route, lua }),
             budget,
+            exhausted,
             budget_steps,
         })
     }
@@ -221,9 +275,16 @@ impl RoutingPolicy for LuaPolicy {
             .inner
             .lock()
             .map_err(|_| Error::internal("the Lua routing state lock is poisoned").at("script"))?;
+        if self.exhausted.load(Ordering::Relaxed) {
+            return Err(instruction_limit_failure());
+        }
         self.budget.store(self.budget_steps, Ordering::Relaxed);
         let argument = context_table(&state.lua, context)?;
-        let returned: MultiValue = state.route.call(argument).map_err(policy_failure)?;
+        let returned = state.route.call(argument);
+        if self.exhausted.load(Ordering::Relaxed) {
+            return Err(instruction_limit_failure());
+        }
+        let returned: MultiValue = returned.map_err(policy_failure)?;
         if returned.len() > 1 {
             return Err(Error::new(
                 ErrorKind::Unusable,
@@ -235,7 +296,7 @@ impl RoutingPolicy for LuaPolicy {
             None | Some(Value::Nil) => Ok(None),
             Some(Value::Table(table)) => {
                 let decision = decision_from_table(table)?;
-                validate_against_candidates(&decision, context.candidates)?;
+                validate_against_candidates(&decision, context.candidates, context.operation)?;
                 Ok(Some(decision))
             }
             Some(other) => Err(Error::new(
@@ -253,6 +314,16 @@ impl RoutingPolicy for LuaPolicy {
 /// Convert one runtime or context-building failure into the crate's error vocabulary.
 fn policy_failure(error: mlua::Error) -> Error {
     Error::internal(format!("the Lua routing policy failed: {error}")).at("script")
+}
+
+/// The Lua error a hook raises once the instruction budget is spent or the state is exhausted.
+fn instruction_limit_error() -> mlua::Error {
+    mlua::Error::RuntimeError("the Lua routing script exceeded its instruction limit".to_owned())
+}
+
+/// The crate error an exhausted VM reports, whether or not the Lua error was caught.
+fn instruction_limit_failure() -> Error {
+    Error::internal("the Lua routing script exceeded its instruction limit").at("script")
 }
 
 /// Build the table a Lua policy's `route(ctx)` receives.
@@ -364,6 +435,18 @@ fn wire_names<T: Serialize>(lua: &Lua, values: &[T], field: &str) -> Result<Tabl
 
 /// Convert a classification value into the Lua data its policy inspects.
 fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> Result<Value> {
+    json_to_lua_at(lua, value, 0)
+}
+
+/// Convert one value at its nesting depth, refusing past [`MAX_JSON_DEPTH`].
+fn json_to_lua_at(lua: &Lua, value: &serde_json::Value, depth: usize) -> Result<Value> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(Error::new(
+            ErrorKind::Unusable,
+            format!("a JSON classification is nested deeper than {MAX_JSON_DEPTH} levels"),
+        )
+        .at("classification"));
+    }
     match value {
         serde_json::Value::Null => Ok(Value::Nil),
         serde_json::Value::Bool(boolean) => Ok(Value::Boolean(*boolean)),
@@ -389,7 +472,7 @@ fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> Result<Value> {
         serde_json::Value::Array(items) => {
             let table = lua.create_table().map_err(policy_failure)?;
             for (index, item) in items.iter().enumerate() {
-                let converted = json_to_lua(lua, item)?;
+                let converted = json_to_lua_at(lua, item, depth + 1)?;
                 table
                     .raw_set(index + 1, converted)
                     .map_err(policy_failure)?;
@@ -399,7 +482,7 @@ fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> Result<Value> {
         serde_json::Value::Object(map) => {
             let table = lua.create_table().map_err(policy_failure)?;
             for (key, item) in map {
-                let converted = json_to_lua(lua, item)?;
+                let converted = json_to_lua_at(lua, item, depth + 1)?;
                 table
                     .raw_set(key.as_str(), converted)
                     .map_err(policy_failure)?;
@@ -501,6 +584,7 @@ fn required_string(value: &Value, field: &str) -> Result<String> {
 fn validate_against_candidates(
     decision: &RouteDecision,
     candidates: &[RouteCandidate],
+    operation: Option<Operation>,
 ) -> Result<()> {
     if !candidates
         .iter()
@@ -512,17 +596,29 @@ fn validate_against_candidates(
         )
         .at("provider"));
     }
-    if !candidates.iter().any(|candidate| {
-        candidate.provider == decision.provider && candidate.model == decision.model
-    }) {
-        return Err(Error::new(
-            ErrorKind::UnknownModel,
-            format!(
-                "no route target for model {} on provider {:?} is registered",
-                decision.model, decision.provider
-            ),
-        )
-        .at("model"));
+    let candidate = candidates
+        .iter()
+        .find(|candidate| {
+            candidate.provider == decision.provider && candidate.model == decision.model
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::UnknownModel,
+                format!(
+                    "no route target for model {} on provider {:?} is registered",
+                    decision.model, decision.provider
+                ),
+            )
+            .at("model")
+        })?;
+    if let Some(operation) = operation
+        && !candidate.capabilities.supports(operation)
+    {
+        return Err(Error::unsupported(format!(
+            "route target {} on provider {:?} does not serve operation {operation:?}",
+            decision.model, decision.provider
+        ))
+        .at("capabilities"));
     }
     Ok(())
 }
@@ -550,7 +646,7 @@ mod tests {
                 capabilities: Capabilities {
                     inputs: vec![PartKind::Text],
                     outputs: vec![PartKind::Text],
-                    operations: vec![Operation::Chat, Operation::Embed],
+                    operations: vec![Operation::Chat, Operation::Embed, Operation::Transcribe],
                     embedding_dimensions: Some(768),
                     hosted_web_search: false,
                 },
@@ -755,6 +851,27 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_choice_must_serve_the_context_operation() {
+        let policy = LuaPolicy::new(
+            r#"function route(ctx)
+                return { provider = "strong", model = "vendor/large" }
+            end"#,
+        )
+        .unwrap();
+        let candidates = candidates();
+        let error = policy
+            .choose(&RouteContext {
+                model_hint: "hard problem",
+                operation: Some(Operation::Embed),
+                candidates: &candidates,
+                classification: None,
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("capabilities"), "{error:?}");
+    }
+
+    #[test]
     fn classification_converts_null_bool_negative_and_large_numbers() {
         let policy = LuaPolicy::new(
             r#"function route(ctx)
@@ -795,10 +912,138 @@ mod tests {
     }
 
     #[test]
+    fn a_classification_nested_past_the_depth_limit_is_unusable() {
+        let policy = LuaPolicy::new("function route(ctx) return nil end").unwrap();
+        let mut value = serde_json::json!(0);
+        for _ in 0..=MAX_JSON_DEPTH {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        let classification = RoutingClassification::new(value);
+        let candidates = candidates();
+        let error = policy
+            .choose(&RouteContext {
+                model_hint: "x",
+                operation: None,
+                candidates: &candidates,
+                classification: Some(&classification),
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("classification"), "{error:?}");
+    }
+
+    #[test]
+    fn a_classification_at_the_depth_limit_is_accepted() {
+        let policy = LuaPolicy::new(
+            r#"function route(ctx)
+                local nested = ctx.classification
+                for _ = 1, 32 do
+                    assert(type(nested) == "table")
+                    nested = nested[1]
+                end
+                return nil
+            end"#,
+        )
+        .unwrap();
+        let mut value = serde_json::json!(0);
+        for _ in 0..32 {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        let classification = RoutingClassification::new(value);
+        let candidates = candidates();
+        assert!(
+            policy
+                .choose(&RouteContext {
+                    model_hint: "x",
+                    operation: None,
+                    candidates: &candidates,
+                    classification: Some(&classification),
+                })
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_runaway_script_fails_closed_at_the_instruction_limit() {
         let error = choose("function route(ctx) while true do end end").unwrap_err();
         assert_eq!(error.kind, ErrorKind::Internal);
         assert!(error.message.contains("instruction limit"), "{error:?}");
+    }
+
+    #[test]
+    fn a_pcall_loop_fails_closed_without_hanging_the_caller() {
+        // A protected call around a runaway loop was how the hook's error could be caught and the
+        // script kept alive forever. `pcall` is absent, so the call fails at once; the worker plus
+        // timeout keeps a regression from parking the test thread.
+        let policy = LuaPolicy::new(
+            r#"function route(ctx)
+                while true do
+                    pcall(function() while true do end end)
+                end
+            end"#,
+        )
+        .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let candidates = candidates();
+            let outcome = policy.choose(&RouteContext {
+                model_hint: "x",
+                operation: None,
+                candidates: &candidates,
+                classification: None,
+            });
+            let _ = sender.send(outcome.map(|decision| decision.map(|made| made.provider)));
+        });
+        let outcome = match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(outcome) => outcome,
+            Err(_) => panic!("a pcall loop must not hang past the instruction budget"),
+        };
+        let error = outcome.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal, "{error:?}");
+        assert!(
+            error.message.contains("pcall") || error.message.contains("instruction limit"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_exhausted_policy_refuses_every_later_call() {
+        let policy = LuaPolicy::with_limits(
+            r#"function route(ctx)
+                if ctx.hint == "runaway" then
+                    while true do end
+                end
+                return { provider = "cheap", model = "vendor/small" }
+            end"#,
+            LuaLimits::new(1024 * 1024, 2_000).unwrap(),
+        )
+        .unwrap();
+        let candidates = candidates();
+        let runaway = policy
+            .choose(&RouteContext {
+                model_hint: "runaway",
+                operation: None,
+                candidates: &candidates,
+                classification: None,
+            })
+            .unwrap_err();
+        assert_eq!(runaway.kind, ErrorKind::Internal, "{runaway:?}");
+        assert!(runaway.message.contains("instruction limit"), "{runaway:?}");
+
+        let later = policy
+            .choose(&RouteContext {
+                model_hint: "ordinary",
+                operation: None,
+                candidates: &candidates,
+                classification: None,
+            })
+            .unwrap_err();
+        assert_eq!(later.kind, ErrorKind::Internal, "{later:?}");
+        assert!(
+            later.message.contains("instruction limit"),
+            "an exhausted VM must stay exhausted rather than run another call: {later:?}"
+        );
     }
 
     #[test]
@@ -826,7 +1071,14 @@ mod tests {
                 assert(print == nil, "print must be absent")
                 assert(warn == nil, "warn must be absent")
                 assert(collectgarbage == nil, "collectgarbage must be absent")
-                assert(type(string.find) == "function")
+                assert(pcall == nil, "pcall must be absent")
+                assert(xpcall == nil, "xpcall must be absent")
+                assert(string.find == nil, "string.find must be absent")
+                assert(string.match == nil, "string.match must be absent")
+                assert(string.gmatch == nil, "string.gmatch must be absent")
+                assert(string.gsub == nil, "string.gsub must be absent")
+                assert(type(string.upper) == "function")
+                assert(("abc"):upper() == "ABC")
                 assert(type(table.concat) == "function")
                 assert(type(math.random) == "function")
                 assert(type(utf8.len) == "function")
@@ -856,6 +1108,18 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Internal);
+
+        // The native pattern functions are gone, so a pathological pattern cannot block the VM in C.
+        for call in [
+            "string.find('aaaa', 'a-a-a-a-b')",
+            "string.match('aaaa', 'a-a-a-a-b')",
+            "string.gmatch('aaaa', 'a-a-a-a-b')()",
+            "string.gsub('aaaa', 'a-a-a-a-b', 'x')",
+        ] {
+            let script = format!("function route(ctx) return {call} end");
+            let error = choose(&script).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Internal, "{call}: {error:?}");
+        }
     }
 
     #[test]

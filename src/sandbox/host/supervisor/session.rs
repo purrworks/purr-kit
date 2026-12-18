@@ -16,6 +16,8 @@ use crate::sandbox::{SessionExit, SessionOutput};
 #[derive(Clone)]
 pub(super) struct Session {
     id: String,
+    /// The caller's own command line, kept for listings rather than the host's wrapped launch
+    /// argv: a wrapper may carry a boundary token that a listing must not expose.
     argv: Vec<String>,
     pid: u32,
     run: Arc<Run>,

@@ -136,14 +136,22 @@ impl TryFrom<Box<serde_json::value::RawValue>> for ToolArguments {
     type Error = Error;
 
     fn try_from(raw: Box<serde_json::value::RawValue>) -> Result<Self> {
-        let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|error| {
-            Error::invalid(format!("tool arguments are not valid JSON: {error}")).at("arguments")
-        })?;
-        if !value.is_object() {
+        if !is_object(raw.get()) {
             return Err(Error::invalid("tool arguments must be a JSON object").at("arguments"));
         }
         Ok(Self(Some(raw)))
     }
+}
+
+/// Whether raw JSON text begins with an object, without parsing it.
+///
+/// `RawValue` is already valid JSON. Parsing the whole value just to look at its first token would
+/// allocate the entire argument tree and reject legal JSON numbers such as `1e400` that the raw form
+/// can carry forward unchanged.
+fn is_object(raw: &str) -> bool {
+    raw.bytes()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        .is_some_and(|byte| byte == b'{')
 }
 
 impl ToolArguments {
@@ -179,7 +187,24 @@ impl ToolArguments {
     /// The bytes do not decode into that type. The error names the field, not the tool.
     pub fn decode<T: for<'de> Deserialize<'de>>(&self) -> Result<T> {
         serde_json::from_str(self.raw()).map_err(|error| {
-            Error::invalid(format!("tool arguments do not decode: {error}")).at("arguments")
+            let reason = match error.classify() {
+                serde_json::error::Category::Io => "the arguments could not be read",
+                serde_json::error::Category::Syntax => "the arguments are not valid JSON",
+                serde_json::error::Category::Data => {
+                    "the arguments do not match the expected shape"
+                }
+                serde_json::error::Category::Eof => {
+                    "the arguments ended before the value was complete"
+                }
+            };
+            // `serde_json::Error`'s display includes the unexpected value verbatim, which can be a
+            // secret from a failed model call; the category and coordinate are enough to locate it.
+            Error::invalid(format!(
+                "tool arguments do not decode: {reason} at line {} column {}",
+                error.line(),
+                error.column()
+            ))
+            .at("arguments")
         })
     }
 

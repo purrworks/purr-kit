@@ -1,10 +1,12 @@
 //! The boundary a bwrap session runs with: the mounts, the namespaces, and the argv.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::super::supervisor::Spawn;
 use super::proxy::{PROXY_DIR, ProxyEndpoint};
 use crate::error::{Error, ErrorKind, Result};
+use crate::sandbox::files::clean;
 use crate::sandbox::{
     BackendCapabilities, Confine, Enforcement, Files, NetMode, SessionFeatures, SessionSpec,
 };
@@ -128,9 +130,12 @@ impl Spawn for Profile {
                     )
                     .at("options.work_dir"));
                 }
+                // Cleaned before the roots are checked and passed cleaned to `--chdir`, so `..`
+                // cannot pass a prefix check and then resolve outside the mounted roots.
+                let work_dir = clean(work_dir);
                 if !files.read.is_empty()
-                    && !covered(&files.read, Path::new(work_dir))
-                    && !covered(&files.write, Path::new(work_dir))
+                    && !covered(&files.read, Path::new(&work_dir))
+                    && !covered(&files.write, Path::new(&work_dir))
                 {
                     return Err(Error::invalid(
                         "the working directory is outside this boundary's readable roots",
@@ -222,13 +227,37 @@ pub(super) fn resolved(program: &str) -> String {
         return program.to_owned();
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
+    resolve_in(program, &path).map_or_else(
+        || program.to_owned(),
+        |found| found.to_string_lossy().into_owned(),
+    )
+}
+
+/// Find `program` in a `PATH` value, as `execvp` would: the first executable file.
+pub(super) fn resolve_in(program: &str, path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
         .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
-        .map_or_else(
-            || program.to_owned(),
-            |found| found.to_string_lossy().into_owned(),
-        )
+        .find(|candidate| is_executable(candidate))
+}
+
+/// Whether this host can execute `path` as a program.
+///
+/// `is_file` alone accepts a non-executable script, which `execvp` skips and a shell fails on. The
+/// Unix executable bit is what the lookup checks, matching the spawn's own `execvp` search.
+#[cfg(unix)]
+pub(super) fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    path.is_file()
+        && path
+            .metadata()
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// Whether this host can execute `path` as a program.
+#[cfg(not(unix))]
+pub(super) fn is_executable(path: &Path) -> bool {
+    path.is_file()
 }
 
 pub(super) fn default_base() -> Vec<PathBuf> {
@@ -350,7 +379,7 @@ fn find_program(name: &str) -> Option<PathBuf> {
         candidates.push(PathBuf::from(dir).join(name));
     }
     candidates.into_iter().find_map(|candidate| {
-        if !candidate.is_file() {
+        if !is_executable(&candidate) {
             return None;
         }
         Some(std::fs::canonicalize(&candidate).unwrap_or(candidate))

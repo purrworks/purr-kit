@@ -9,33 +9,72 @@
 //! wire somebody else opened, and an HTTP endpoint is a session the client keeps for us; all three end
 //! as the same client service, and everything above this file treats them the same.
 
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
-use rmcp::service::{Peer, RunningService};
+use rmcp::service::{ClientCacheConfig, Peer, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
-use tokio::io::{AsyncRead, AsyncWrite};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::process::{Child, Command};
 
 use crate::error::{Error, ErrorKind, Result};
 
 use super::error;
 
+/// How long one connect attempt, including its handshake, may take.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one listing or tool call request may take.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The bounds one source applies to connecting and to requests.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Timeouts {
+    /// The connect and handshake bound.
+    pub(super) connect: Duration,
+    /// The listing and call bound.
+    pub(super) request: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: DEFAULT_CONNECT_TIMEOUT,
+            request: DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
+}
+
 /// Where the server is.
 pub(super) enum Target {
     /// A command this process starts, and starts again after a lost connection.
-    Command(Box<Command>),
+    Command(Mutex<Box<Command>>),
     /// Two streams, which one connection consumes.
-    Streams(Option<Streams>),
+    Streams(Streams),
     /// A Streamable HTTP endpoint.
     Http(String),
 }
 
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+type ReaderSlot = Arc<Mutex<Option<Reader>>>;
+type WriterSlot = Arc<Mutex<Option<Writer>>>;
+
 /// The pair of streams a server is already reachable over.
+///
+/// The slots stay behind the wrappers handed to the service, so a connect cancelled or failed during
+/// the handshake returns both streams for a later attempt. Once a handshake completes the wrappers are
+/// committed and the pair is consumed for good.
 pub(super) struct Streams {
-    reader: Box<dyn AsyncRead + Send + Unpin>,
-    writer: Box<dyn AsyncWrite + Send + Unpin>,
+    reader: ReaderSlot,
+    writer: WriterSlot,
 }
 
 impl Streams {
@@ -44,9 +83,145 @@ impl Streams {
         writer: impl AsyncWrite + Send + Unpin + 'static,
     ) -> Self {
         Self {
-            reader: Box::new(reader),
-            writer: Box::new(writer),
+            reader: Arc::new(Mutex::new(Some(Box::new(reader)))),
+            writer: Arc::new(Mutex::new(Some(Box::new(writer)))),
         }
+    }
+
+    fn take(&self) -> Result<Option<(Reader, Writer)>> {
+        let mut reader_slot = lock(&self.reader)?;
+        let mut writer_slot = lock(&self.writer)?;
+        match (reader_slot.take(), writer_slot.take()) {
+            (Some(reader), Some(writer)) => Ok(Some((reader, writer))),
+            (reader, writer) => {
+                // Two streams are one transport; never leave only half of the pair behind.
+                if let Some(reader) = reader {
+                    *reader_slot = Some(reader);
+                }
+                if let Some(writer) = writer {
+                    *writer_slot = Some(writer);
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// One of the streams above, returning itself to its slot unless the connection was committed.
+struct GuardedReader {
+    inner: Option<Reader>,
+    slot: ReaderSlot,
+    committed: Arc<AtomicBool>,
+}
+
+impl GuardedReader {
+    fn new(inner: Reader, slot: ReaderSlot, committed: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Some(inner),
+            slot,
+            committed,
+        }
+    }
+}
+
+impl Drop for GuardedReader {
+    fn drop(&mut self) {
+        if self.committed.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        if let Ok(mut slot) = self.slot.lock()
+            && slot.is_none()
+        {
+            *slot = Some(inner);
+        }
+    }
+}
+
+impl AsyncRead for GuardedReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let Some(inner) = self.as_mut().get_mut().inner.as_mut() else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the MCP stream was closed",
+            )));
+        };
+        Pin::new(inner.as_mut()).poll_read(cx, buf)
+    }
+}
+
+/// The writing half of a recoverable stream pair.
+struct GuardedWriter {
+    inner: Option<Writer>,
+    slot: WriterSlot,
+    committed: Arc<AtomicBool>,
+}
+
+impl GuardedWriter {
+    fn new(inner: Writer, slot: WriterSlot, committed: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Some(inner),
+            slot,
+            committed,
+        }
+    }
+}
+
+impl Drop for GuardedWriter {
+    fn drop(&mut self) {
+        if self.committed.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        if let Ok(mut slot) = self.slot.lock()
+            && slot.is_none()
+        {
+            *slot = Some(inner);
+        }
+    }
+}
+
+impl AsyncWrite for GuardedWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let Some(inner) = self.as_mut().get_mut().inner.as_mut() else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the MCP stream was closed",
+            )));
+        };
+        Pin::new(inner.as_mut()).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let Some(inner) = self.as_mut().get_mut().inner.as_mut() else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the MCP stream was closed",
+            )));
+        };
+        Pin::new(inner.as_mut()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let Some(inner) = self.as_mut().get_mut().inner.as_mut() else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the MCP stream was closed",
+            )));
+        };
+        Pin::new(inner.as_mut()).poll_shutdown(cx)
     }
 }
 
@@ -111,6 +286,16 @@ fn install_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    mutex.lock().map_err(|_| {
+        Error::new(
+            ErrorKind::Internal,
+            "an internal MCP lock was poisoned by an earlier failure",
+        )
+        .at("mcp")
+    })
+}
+
 impl Target {
     /// Which of the three transports this is, for an event that reports a connection.
     pub(super) fn label(&self) -> &'static str {
@@ -122,15 +307,20 @@ impl Target {
     }
 
     /// Open a connection, reporting why not if it cannot be opened.
-    pub(super) async fn connect(&mut self, name: &str) -> Result<Connection> {
+    pub(super) async fn connect(&self, name: &str) -> Result<Connection> {
         match self {
             Self::Command(command) => {
                 // The two pipes are the transport, so they are this adapter's to set: a command whose
-                // stdout was inherited has no wire to speak on.
-                command.stdin(Stdio::piped()).stdout(Stdio::piped());
-                let mut child = command
-                    .spawn()
-                    .map_err(|error| error::spawn(name, &error))?;
+                // stdout was inherited has no wire to speak on. `kill_on_drop` makes cancelling or
+                // timing out the handshake kill the process instead of leaking it.
+                let mut child = {
+                    let mut command = lock(command)?;
+                    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+                    command.kill_on_drop(true);
+                    command
+                        .spawn()
+                        .map_err(|error| error::spawn(name, &error))?
+                };
                 let absent = || {
                     Error::new(
                         ErrorKind::Internal,
@@ -158,13 +348,10 @@ impl Target {
                     let _ = child.start_kill();
                     error::connect(name, &error)
                 })?;
-                Ok(Connection {
-                    service,
-                    child: Some(child),
-                })
+                Ok(finish(service, Some(child)).await)
             }
             Self::Streams(streams) => {
-                let Some(streams) = streams.take() else {
+                let Some((reader, writer)) = streams.take()? else {
                     return Err(Error::new(
                         ErrorKind::Unavailable,
                         format!(
@@ -174,26 +361,38 @@ impl Target {
                     )
                     .at("mcp"));
                 };
-                let service =
-                    ().serve((streams.reader, streams.writer))
-                        .await
-                        .map_err(|error| error::connect(name, &error))?;
-                Ok(Connection {
-                    service,
-                    child: None,
-                })
+                let committed = Arc::new(AtomicBool::new(false));
+                let reader =
+                    GuardedReader::new(reader, Arc::clone(&streams.reader), Arc::clone(&committed));
+                let writer =
+                    GuardedWriter::new(writer, Arc::clone(&streams.writer), Arc::clone(&committed));
+                let service = ().serve((reader, writer)).await.map_err(|error| {
+                    // The guards return both streams while `committed` is false, so a failed
+                    // handshake does not permanently swallow the one pair the source was given.
+                    error::connect(name, &error)
+                })?;
+                committed.store(true, Ordering::SeqCst);
+                Ok(finish(service, None).await)
             }
             Self::Http(url) => {
                 install_provider();
+                let config = StreamableHttpClientTransportConfig::with_uri(url.clone())
+                    .reinit_on_expired_session(false);
                 let service =
-                    ().serve(StreamableHttpClientTransport::from_uri(url.clone()))
+                    ().serve(StreamableHttpClientTransport::from_config(config))
                         .await
                         .map_err(|error| error::connect(name, &error))?;
-                Ok(Connection {
-                    service,
-                    child: None,
-                })
+                Ok(finish(service, None).await)
             }
         }
     }
+}
+
+/// Finish one connection: this source asks the server each time, so rmcp's response cache is off.
+async fn finish(service: RunningService<RoleClient, ()>, child: Option<Child>) -> Connection {
+    service
+        .peer()
+        .set_response_cache_config(ClientCacheConfig::disabled())
+        .await;
+    Connection { service, child }
 }

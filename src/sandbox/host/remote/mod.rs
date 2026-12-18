@@ -172,8 +172,10 @@ impl Remote {
     ///
     /// The client is this crate's: the rustls provider is installed here, because `rustls-no-provider`
     /// leaves the choice to whoever links one and a provider that is linked but not installed is a
-    /// panic on the first handshake. A caller that needs its own roots, a proxy or a client
-    /// certificate uses [`Remote::with_client`] instead.
+    /// panic on the first handshake. It never consults an environment proxy: a proxy would see the
+    /// bearer token and a boundary request, and the target is either loopback or a host the caller
+    /// named. A caller that needs its own roots, a proxy or a client certificate uses
+    /// [`Remote::with_client`] instead.
     pub async fn connect(target: RemoteTarget, credential: Credential) -> Result<Self> {
         // Refused before a socket is opened, so a target the credential must not cross fails as a
         // configuration mistake rather than as a handshake.
@@ -181,11 +183,13 @@ impl Remote {
         install_provider();
         #[cfg(unix)]
         let builder = match &target.transport {
-            Transport::Uds(path) => reqwest::Client::builder().unix_socket(path.clone()),
-            Transport::Tcp(_) => reqwest::Client::builder(),
+            Transport::Uds(path) => reqwest::Client::builder()
+                .unix_socket(path.clone())
+                .no_proxy(),
+            Transport::Tcp(_) => reqwest::Client::builder().no_proxy(),
         };
         #[cfg(not(unix))]
-        let builder = reqwest::Client::builder();
+        let builder = reqwest::Client::builder().no_proxy();
         // A redirect is not part of the protocol: an answer naming another location would carry the
         // boundary request, and the page it returns, to a host the target never named. The timeout is
         // applied per request rather than on the client, because an output read is a long poll that
@@ -206,12 +210,13 @@ impl Remote {
 
     /// Connect with a client the caller built.
     ///
-    /// The caller owns TLS roots, timeouts and redirects: a client that follows a redirect can carry a
-    /// boundary request to a host the target never named, which is why [`Remote::connect`] asks its
-    /// client not to. A Unix-socket target still needs a client built with
-    /// `reqwest::ClientBuilder::unix_socket`, because which socket a client dials is a property of the
-    /// client and not of the URL. A client-level timeout applies to output reads too, so a long-lived
-    /// quiet session needs a client without one.
+    /// The caller owns TLS roots, timeouts, proxies and redirects: a client that follows a redirect
+    /// can carry a boundary request to a host the target never named, which is why
+    /// [`Remote::connect`] asks its client not to; a client with a proxy configured may send the
+    /// credential through it, while [`Remote::connect`] asks for no proxy. A Unix-socket target still
+    /// needs a client built with `reqwest::ClientBuilder::unix_socket`, because which socket a client
+    /// dials is a property of the client and not of the URL. A client-level timeout applies to output
+    /// reads too, so a long-lived quiet session needs a client without one.
     pub async fn with_client(
         target: RemoteTarget,
         credential: Credential,

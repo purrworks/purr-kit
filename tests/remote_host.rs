@@ -645,3 +645,114 @@ async fn an_answer_larger_than_one_page_is_refused_rather_than_held() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_manager_cannot_terminate_a_session_in_another_boundary() {
+    within(async {
+        let address = serve(Sandbox::new(Local::new()), Credential::None).await;
+        let remote = Remote::connect(RemoteTarget::tcp(&address).unwrap(), Credential::None)
+            .await
+            .unwrap();
+        let sandbox = Sandbox::new(remote);
+        let first = sandbox.open(&Confine::default()).await.unwrap();
+        let second = sandbox.open(&Confine::default()).await.unwrap();
+        let session = second
+            .start(spec(vec![program("sleep"), "30".to_owned()]))
+            .await
+            .unwrap();
+
+        let error = first.terminate(session.id()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("id"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), session.wait())
+                .await
+                .is_err(),
+            "the session was ended through another boundary's manager"
+        );
+
+        second.terminate(session.id()).await.unwrap();
+        let exit = within(session.wait()).await.unwrap();
+        assert_eq!(exit.reason, ExitReason::Terminated);
+        session.close().await.unwrap();
+        first.close().await.unwrap();
+        second.close().await.unwrap();
+    })
+    .await;
+}
+
+/// The child half of [`connect_does_not_use_an_environment_proxy`].
+///
+/// The proxy variables are process-wide, so the proof runs a nested test process with them set
+/// rather than changing this process's environment, which is unsafe in the 2024 edition.
+#[tokio::test]
+async fn environment_proxy_probe_child() {
+    let Ok(target) = std::env::var("PURR_KIT_PROXY_TEST_TARGET") else {
+        return;
+    };
+    let result = Remote::connect(
+        RemoteTarget::tcp(&target).unwrap(),
+        Credential::Bearer("boundary-token".to_owned()),
+    )
+    .await;
+    assert!(result.is_err(), "the dead direct target should not connect");
+}
+
+#[tokio::test]
+async fn connect_does_not_use_an_environment_proxy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    within(async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let dialled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dialled);
+        let proxy_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::AsyncWriteExt;
+                flag.store(true, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        // A port nothing listens on, so a direct dial fails and only a proxy dial reaches `proxy`.
+        let dead = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target = format!("http://{}/", dead.local_addr().unwrap());
+        drop(dead);
+
+        let exe = std::env::current_exe().unwrap();
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("environment_proxy_probe_child")
+                .arg("--nocapture")
+                .env("PURR_KIT_PROXY_TEST_TARGET", &target)
+                .env("HTTP_PROXY", format!("http://{proxy}"))
+                .env("http_proxy", format!("http://{proxy}"))
+                .env("HTTPS_PROXY", format!("http://{proxy}"))
+                .env("https_proxy", format!("http://{proxy}"))
+                .env("ALL_PROXY", format!("http://{proxy}"))
+                .env("all_proxy", format!("http://{proxy}"))
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy")
+                .output()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(
+            output.status.success(),
+            "the child probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !dialled.load(Ordering::SeqCst),
+            "Remote::connect sent the credential through an environment proxy at {proxy}"
+        );
+        proxy_task.abort();
+    })
+    .await;
+}

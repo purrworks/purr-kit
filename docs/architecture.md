@@ -164,9 +164,12 @@ for embeddings and `Operation::Decide` for decisions), and dispatches once throu
 public method. It retries nothing; the caller owns fallbacks. `Operation` stays capability metadata
 rather than an argument of every call. The classifier and policy are application seams: the
 classifier sees the request (`RoutingRequest`) and ranked candidates, while the policy sees the
-resulting classification; behind `router-lua`, `LuaPolicy` runs a script in a sandboxed Lua 5.4 VM with only the pure standard
-libraries, no `os`, `io`, `package`, `debug`, file loading or network, no Rust callbacks or
-credentials, and strict validation of the returned table.
+resulting classification; behind `router-lua`, `LuaPolicy` runs a script in a sandboxed Lua 5.4 VM
+with only the pure standard libraries, no `os`, `io`, `package`, `debug`, file loading, network,
+protected calls (`pcall`, `xpcall`) or native string pattern matching, no Rust callbacks or
+credentials, and strict validation of the returned table. Its instruction budget counts Lua bytecode
+only: native library calls run in C and are bounded by the memory ceiling and their inputs rather
+than by the hook, so a script is trusted configuration and the limits are kept conservative.
 
 Implementations sit in the capability they serve, and each one names only the routes it actually
 answers. `Auth`, `config`, `frames`, `model` and `transport` sit above the vendor
@@ -446,7 +449,8 @@ Anything else arrives with an implementation, is named by a feature, and is comp
 feature is on: there is no implementation in this crate that an always-on core build carries.
 
 One host is a process host, not a sandbox: `local` declares every boundary it cannot keep as `false`,
-and `Sandbox::open` therefore refuses a confinement it would only pretend to enforce. A host appears
+and `Sandbox::open` — as well as the host's own `Backend::open` — therefore refuses a confinement it
+would only pretend to enforce. A host appears
 when it can enforce what it claims, on the platform it claims it for; the name `local` says which
 platform and says what it does not do. The second host, `bwrap`, claims more because it delegates the
 work to bubblewrap: the mounts are read-only or writable as the boundary says, the network namespace

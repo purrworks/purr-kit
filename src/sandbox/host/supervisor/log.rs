@@ -19,13 +19,6 @@ use crate::sandbox::{OutputChunk, SessionOutput, SessionStream};
 /// coalesced run may reach: a writer that hands over a line at a time must not turn into a chunk a line.
 pub(super) const CHUNK_BYTES: usize = 8 * 1024;
 
-/// How much one session keeps when the caller declares no cap.
-///
-/// A number rather than "unlimited": the default is the value most callers will live with, and an
-/// unlimited default is the hole this exists to close. One MiB is roughly a hundred chunks of the
-/// largest size a pump makes, which is enough for the build log in front of the person reading it.
-pub(super) const DEFAULT_CAP: u64 = 1024 * 1024;
-
 /// What the two pumps have taken off the pipes, up to the cap.
 pub(super) struct Log {
     /// The chunks still held, oldest first.

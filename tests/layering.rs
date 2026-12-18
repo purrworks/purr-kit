@@ -107,25 +107,13 @@ fn a_module_names_only_what_sits_below_it() {
             continue;
         };
         let source = std::fs::read_to_string(path).unwrap();
-        for (index, line) in source.lines().enumerate() {
-            // A doc comment naming the rule is a sentence about it, not an import.
-            if line.trim_start().starts_with("//") {
-                continue;
-            }
-            for named in modules_named(line) {
-                if named == module {
-                    continue;
-                }
-                edges.insert((module.clone(), named.clone()));
-                if may_not_name(&module).contains(&named.as_str()) {
-                    violations.push(format!(
-                        "{}:{}: `{module}` names `{named}`",
-                        path.display(),
-                        index + 1
-                    ));
-                }
-            }
-        }
+        scan_source(
+            &module,
+            &path.display().to_string(),
+            &source,
+            &mut edges,
+            &mut violations,
+        );
     }
 
     // The scan is only worth its green if it saw the edges every build has. These two are the
@@ -152,23 +140,262 @@ fn a_module_names_only_what_sits_below_it() {
     );
 }
 
-/// Every `crate::<module>` a line names, in order.
-///
-/// A `use crate::{…}` names nothing itself, so the brace is skipped rather than reported as an
-/// empty module; the names inside it appear as their own `crate::` paths on the lines that use
-/// them, because rustfmt is what writes this file.
-fn modules_named(line: &str) -> Vec<String> {
-    let mut named = Vec::new();
-    let mut rest = line;
-    while let Some(index) = rest.find("crate::") {
-        rest = &rest[index + "crate::".len()..];
-        let candidate: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if !candidate.is_empty() {
-            named.push(candidate);
+/// Scan one source file into edges and violations.
+fn scan_source(
+    module: &str,
+    label: &str,
+    source: &str,
+    edges: &mut BTreeSet<(String, String)>,
+    violations: &mut Vec<String>,
+) {
+    for mention in modules_named(source) {
+        if mention.module == module {
+            continue;
+        }
+        edges.insert((module.to_owned(), mention.module.clone()));
+        if may_not_name(module).contains(&mention.module.as_str()) {
+            violations.push(format!(
+                "{label}:{}: `{module}` names `{}`",
+                mention.line, mention.module
+            ));
         }
     }
+}
+
+#[test]
+fn a_braced_import_names_every_module_in_the_group() {
+    let source = concat!(
+        "use crate::{Message, message::PartKind, tool::{Binding, Tool}};\n",
+        "use crate::{\n",
+        "    sandbox::{Confine, Enforce},\n",
+        "    search::Bm25,\n",
+        "};\n",
+        "// crate::tool::IgnoredInComment\n",
+    );
+    let mentions = modules_named(source);
+    let names: Vec<&str> = mentions
+        .iter()
+        .map(|mention| mention.module.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["Message", "message", "tool", "sandbox", "search"],
+        "every first segment of a group is named, including nested braces and multi-line groups"
+    );
+}
+
+#[test]
+fn a_grouped_import_in_a_forbidden_module_is_a_violation() {
+    let mut edges = BTreeSet::new();
+    let mut violations = Vec::new();
+    scan_source(
+        "inference",
+        "fixture.rs",
+        "use crate::{message::PartKind, tool::Tool};\n",
+        &mut edges,
+        &mut violations,
+    );
+    assert!(
+        edges.contains(&("inference".to_owned(), "message".to_owned())),
+        "the scan saw {edges:?}"
+    );
+    assert!(
+        edges.contains(&("inference".to_owned(), "tool".to_owned())),
+        "the scan saw {edges:?}"
+    );
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(
+        violations[0].contains("fixture.rs:1")
+            && violations[0].contains("`inference` names `tool`"),
+        "{}",
+        violations[0]
+    );
+}
+
+/// One module name a source mentions, and where it appeared.
+struct Mention {
+    line: usize,
+    module: String,
+}
+
+/// Every `crate::<module>` or `use crate::{…}` first segment a source names, in order.
+///
+/// rustfmt keeps grouped imports as one braced tree; a scanner that only read the identifier after
+/// `crate::` would see an empty name for the brace and miss every module inside it.
+fn modules_named(source: &str) -> Vec<Mention> {
+    let mut scanner = Scanner {
+        bytes: source.as_bytes(),
+        pos: 0,
+        line: 1,
+        at_line_prefix: true,
+    };
+    let mut named = Vec::new();
+    while let Some(byte) = scanner.peek() {
+        if scanner.at_line_prefix {
+            if byte.is_ascii_whitespace() {
+                scanner.bump();
+                continue;
+            }
+            if byte == b'/' && scanner.bytes.get(scanner.pos + 1) == Some(&b'/') {
+                scanner.skip_line_comment();
+                continue;
+            }
+        }
+        if scanner.starts_with("crate::") {
+            let line = scanner.line;
+            scanner.pos += "crate::".len();
+            scanner.at_line_prefix = false;
+            scanner.skip_spaces();
+            if scanner.peek() == Some(b'{') {
+                scanner.bump();
+                scanner.parse_group(&mut named);
+            } else if let Some(module) = scanner.parse_ident() {
+                named.push(Mention { line, module });
+            }
+            continue;
+        }
+        scanner.bump();
+    }
     named
+}
+
+/// A tiny lexer for the import shapes the layering rule reads.
+struct Scanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+    at_line_prefix: bool,
+}
+
+impl Scanner<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn starts_with(&self, text: &str) -> bool {
+        self.bytes[self.pos..].starts_with(text.as_bytes())
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.pos += 1;
+        if byte == b'\n' {
+            self.line += 1;
+            self.at_line_prefix = true;
+        } else if self.at_line_prefix && !byte.is_ascii_whitespace() {
+            self.at_line_prefix = false;
+        }
+        Some(byte)
+    }
+
+    fn skip_line_comment(&mut self) {
+        while let Some(byte) = self.bump() {
+            if byte == b'\n' {
+                break;
+            }
+        }
+    }
+
+    fn skip_block_comment(&mut self) {
+        while let Some(byte) = self.bump() {
+            if byte == b'*' && self.peek() == Some(b'/') {
+                self.bump();
+                break;
+            }
+        }
+    }
+
+    fn skip_spaces(&mut self) {
+        while self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
+            self.bump();
+        }
+    }
+
+    fn skip_group_trivia(&mut self) {
+        loop {
+            match self.peek() {
+                Some(byte) if byte.is_ascii_whitespace() => {
+                    self.bump();
+                }
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => {
+                    self.skip_line_comment();
+                }
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'*') => {
+                    self.skip_block_comment();
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn parse_ident(&mut self) -> Option<String> {
+        let mut ident = String::new();
+        while let Some(byte) = self.peek() {
+            if byte.is_ascii_alphanumeric() || byte == b'_' {
+                ident.push(char::from(byte));
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        (!ident.is_empty()).then_some(ident)
+    }
+
+    fn parse_group(&mut self, named: &mut Vec<Mention>) {
+        loop {
+            self.skip_group_trivia();
+            let Some(byte) = self.peek() else {
+                return;
+            };
+            if byte == b'}' {
+                self.bump();
+                return;
+            }
+            if byte == b',' {
+                self.bump();
+                continue;
+            }
+            if byte == b'{' {
+                self.bump();
+                self.parse_group(named);
+                continue;
+            }
+            let line = self.line;
+            let Some(first) = self.parse_ident() else {
+                self.bump();
+                continue;
+            };
+            named.push(Mention {
+                line,
+                module: first,
+            });
+            let mut depth = 0usize;
+            loop {
+                self.skip_group_trivia();
+                let Some(byte) = self.peek() else {
+                    return;
+                };
+                match byte {
+                    b'{' => {
+                        depth += 1;
+                        self.bump();
+                    }
+                    b'}' => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                        self.bump();
+                    }
+                    b',' if depth == 0 => {
+                        self.bump();
+                        break;
+                    }
+                    _ => {
+                        self.bump();
+                    }
+                }
+            }
+        }
+    }
 }

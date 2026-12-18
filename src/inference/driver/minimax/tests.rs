@@ -984,6 +984,36 @@ fn custom_headers_cannot_replace_the_credential_or_the_accept_header() {
 }
 
 #[tokio::test]
+async fn an_oversized_response_body_is_refused_with_a_readable_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 8192];
+        let _ = stream.read(&mut request).unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        stream.flush().unwrap();
+    });
+    let driver = driver(&format!("http://{address}"));
+    let error = driver
+        .provider()
+        .generate(&model(), image_request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("body"));
+    assert!(
+        error.message.contains("limit") && error.message.contains("bytes"),
+        "{error:?}"
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
 async fn an_option_this_driver_does_not_declare_is_refused_before_dispatch() {
     #[derive(Debug, Clone, PartialEq)]
     struct Foreign;

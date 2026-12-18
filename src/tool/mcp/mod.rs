@@ -29,6 +29,15 @@
 //! died is an `Err` — which a dispatcher turns into a [`ToolResult`](crate::message::ToolResult) the
 //! model reads as a failure — and the next refresh is what puts fresh tools in front of it.
 //!
+//! # Bounds and one connection
+//!
+//! Connecting and each request are bounded by an internal timeout, so a server that never answers is
+//! a [`Timeout`](crate::ErrorKind::Timeout) rather than a refresh that hangs forever. The state lock
+//! is only held for quick reads and swaps, never across a handshake or a request, and a second
+//! caller waits behind the same bounded connect attempt. The HTTP transport does not replay an
+//! expired session automatically: a call fails, a listing drops the old connection for the next
+//! refresh to replace, and each listing asks the server again rather than serving a cached response.
+//!
 //! # Content is mapped, or the call is refused
 //!
 //! A result's blocks become [`Part`](crate::message::Part)s: text, an image or a recording the server
@@ -51,6 +60,7 @@ mod tool;
 mod transport;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use rmcp::RoleClient;
@@ -60,23 +70,28 @@ use crate::error::Result;
 use crate::tracing::{Marked, event};
 
 use self::tool::Remote;
-use self::transport::{Connection, Streams, Target};
+use self::transport::{Connection, Streams, Target, Timeouts};
 use super::{Source, Tool};
 
 /// An MCP server, reached as a source of tools.
 ///
 /// One connection is kept and answered through by every tool the last listing produced. The state is
 /// behind a lock so that the source is `&self` like every other — a refresh reads it, and a registry
-/// holds it behind an `Arc` — and so that two listings cannot open two servers at once.
+/// holds it behind an `Arc`. The lock is never held across a handshake or request, and connection
+/// attempts are serialized separately and bounded.
 pub struct Mcp {
     name: String,
+    target: Arc<Target>,
     state: tokio::sync::Mutex<State>,
+    connect: tokio::sync::Mutex<()>,
+    timeouts: Timeouts,
+    next_id: AtomicU64,
 }
 
 /// Where the server is, and the one connection it has.
 struct State {
-    target: Target,
-    connection: Option<Connection>,
+    /// The connection and the generation that built it, so a stale session can retire only itself.
+    connection: Option<(u64, Connection)>,
 }
 
 impl Mcp {
@@ -89,21 +104,26 @@ impl Mcp {
     /// is inherited from this process unless the caller pipes it.
     #[must_use]
     pub fn child(name: impl Into<String>, command: tokio::process::Command) -> Self {
-        Self::new(name, Target::Command(Box::new(command)))
+        Self::new(
+            name,
+            Target::Command(std::sync::Mutex::new(Box::new(command))),
+        )
     }
 
     /// A server already reachable over a pair of streams: in-process, or a test.
     ///
     /// The streams are consumed by the first connection and cannot be reopened, so a listing after
-    /// that server has gone is an `Err` saying so rather than a second connection. A source that can
-    /// come back is one this process starts or reaches over the network.
+    /// that server has gone is an `Err` saying so rather than a second connection. A connect attempt
+    /// that is cancelled or fails before the handshake completes returns both streams so a later
+    /// listing can still use them. A source that can come back is one this process starts or reaches
+    /// over the network.
     #[must_use]
     pub fn stream(
         name: impl Into<String>,
         reader: impl tokio::io::AsyncRead + Send + Unpin + 'static,
         writer: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
     ) -> Self {
-        Self::new(name, Target::Streams(Some(Streams::new(reader, writer))))
+        Self::new(name, Target::Streams(Streams::new(reader, writer)))
     }
 
     /// A server at a Streamable HTTP endpoint.
@@ -119,29 +139,45 @@ impl Mcp {
     fn new(name: impl Into<String>, target: Target) -> Self {
         Self {
             name: name.into(),
-            state: tokio::sync::Mutex::new(State {
-                target,
-                connection: None,
-            }),
+            target: Arc::new(target),
+            state: tokio::sync::Mutex::new(State { connection: None }),
+            connect: tokio::sync::Mutex::new(()),
+            timeouts: Timeouts::default(),
+            next_id: AtomicU64::new(0),
         }
+    }
+
+    /// Shorten the connect and request bounds, for a test that needs to reach a timeout quickly.
+    #[cfg(test)]
+    fn set_timeouts(&mut self, connect: std::time::Duration, request: std::time::Duration) {
+        self.timeouts = Timeouts { connect, request };
+    }
+
+    /// A live peer and its connection generation, if one is already connected.
+    async fn live_peer(&self) -> Option<(Peer<RoleClient>, u64)> {
+        let state = self.state.lock().await;
+        let (id, connection) = state.connection.as_ref()?;
+        (!connection.is_lost()).then(|| (connection.peer(), *id))
     }
 
     /// The peer of a live connection, connecting if there is none or the last one was lost.
     ///
-    /// The lock is held across the handshake, deliberately: two listings asking at once would
-    /// otherwise start two servers and keep one, and the second would be the one nothing can reach.
-    /// The cost is that a server which hangs while initializing holds the next listing, which is the
-    /// wait a caller making the two calls in order would have had anyway.
-    async fn peer(&self) -> Result<Peer<RoleClient>> {
-        let mut state = self.state.lock().await;
-        if let Some(connection) = &state.connection
-            && !connection.is_lost()
-        {
-            return Ok(connection.peer());
+    /// The state lock is not held across the handshake: another operation reads a snapshot instead of
+    /// waiting on the network. A separate gate serializes connection attempts so two listings do not
+    /// start two servers; that wait and the handshake are both bounded by `timeouts.connect`.
+    async fn peer(&self) -> Result<(Peer<RoleClient>, u64)> {
+        if let Some(live) = self.live_peer().await {
+            return Ok(live);
+        }
+        let _gate = tokio::time::timeout(self.timeouts.connect, self.connect.lock())
+            .await
+            .map_err(|_| error::connect_timeout(&self.name, self.timeouts.connect))?;
+        if let Some(live) = self.live_peer().await {
+            return Ok(live);
         }
         // Taken out before the reconnect and dropped there, which kills the process behind a lost
         // child rather than leaving it running beside its replacement while the handshake waits.
-        let lost = state.connection.take();
+        let lost = self.state.lock().await.connection.take();
         // The invisible half: a connection that is replaced and works leaves nothing in any return
         // value, so an operator watching a source flap between "fine" and "fine" would never see it.
         if lost.is_some() {
@@ -154,19 +190,38 @@ impl Mcp {
         }
         drop(lost);
         let marked = Marked::now();
-        let connection = state.target.connect(&self.name).await?;
+        let connection =
+            tokio::time::timeout(self.timeouts.connect, self.target.connect(&self.name))
+                .await
+                .map_err(|_| error::connect_timeout(&self.name, self.timeouts.connect))??;
         let peer = connection.peer();
         // A handshake is slow, fallible and paid by whoever waits for it; `list` reports the tools it
         // produced and nothing about what reaching the server cost.
         event!(
             info,
             source = crate::tracing::display(self.name.as_str()),
-            transport = state.target.label(),
+            transport = self.target.label(),
             millis = marked.millis(),
             "mcp.connected"
         );
-        state.connection = Some(connection);
-        Ok(peer)
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.state.lock().await.connection = Some((id, connection));
+        Ok((peer, id))
+    }
+
+    /// Drop one generation's connection, leaving a newer one alone.
+    async fn retire(&self, id: u64) {
+        let mut state = self.state.lock().await;
+        let retired = match state.connection.take() {
+            Some((current, connection)) if current == id => Some(connection),
+            Some((current, connection)) => {
+                state.connection = Some((current, connection));
+                None
+            }
+            None => None,
+        };
+        drop(state);
+        drop(retired);
     }
 }
 
@@ -177,14 +232,23 @@ impl Source for Mcp {
     }
 
     async fn list(&self) -> Result<Vec<Arc<dyn Tool>>> {
-        let peer = self.peer().await?;
-        let listed = peer
-            .list_all_tools()
-            .await
-            .map_err(|error| error::listing(&self.name, &error))?;
+        let (peer, id) = self.peer().await?;
+        // rmcp's high-level list helper takes no per-request timeout option; dropping its future
+        // sends the protocol's cancellation, so the bound wraps the whole listing here.
+        let listed = match tokio::time::timeout(self.timeouts.request, peer.list_all_tools()).await
+        {
+            Ok(Ok(listed)) => listed,
+            Ok(Err(error)) => {
+                if error::loses_connection(&error) {
+                    self.retire(id).await;
+                }
+                return Err(error::listing(&self.name, &error));
+            }
+            Err(_) => return Err(error::listing_timeout(&self.name, self.timeouts.request)),
+        };
         let mut tools: Vec<Arc<dyn Tool>> = Vec::with_capacity(listed.len());
         for listed in listed {
-            tools.push(Arc::new(Remote::new(&peer, listed)?));
+            tools.push(Arc::new(Remote::new(&peer, listed, self.timeouts.request)?));
         }
         Ok(tools)
     }

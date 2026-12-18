@@ -3,6 +3,17 @@
 One section per release, newest first. What moved and why, not every commit: a change a
 caller has to act on is named with the shape it changed.
 
+## Unreleased
+
+### Fixed
+
+- MCP connections and requests are bounded by timeouts; expired HTTP sessions are not replayed,
+  response caching is disabled, 401/403 map to `Denied`, URL credentials are redacted from transport
+  errors, and failed-call summaries are bounded. Tool argument decoding no longer repeats unexpected
+  values, Azure project names refuse percent escapes, MiniMax non-JSON error bodies are truncated,
+  driver response and SSE bodies are bounded, and grouped `use crate::{…}` imports are checked by the
+  layering gate.
+
 ## 0.1.0-rc.3 - 2026-12-17
 
 **Upgrading from `0.1.0-rc.2`.** This release contains breaking API changes; the migration and
