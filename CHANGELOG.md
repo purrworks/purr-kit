@@ -3,124 +3,104 @@
 One section per release, newest first. What moved and why, not every commit: a change a
 caller has to act on is named with the shape it changed.
 
-## Unreleased
+## 0.1.0-rc.4 - 2026-12-19
+
+**Upgrading from `0.1.0-rc.3`.** This release contains breaking API and wire changes; the migration
+and persisted-data consequences are collected here.
 
 ### Changed
 
 - **Breaking:** The sandbox wire protocol is version 2: session routes are boundary-scoped under
-  `/v1/boundaries/{boundary}/sessions[/{id}/…]`, and `SessionRequest` no longer carries `boundary`.
-  The endpoint resolves a session only under the boundary stamped at registration and still checks
-  its owner and manager, so an old manager or session handle gets `404` when another boundary reuses
-  a session id rather than reaching the new session. Remote session handles and manager calls,
-  including `terminate`, name their boundary on every request; the remote manager no longer keeps a
-  local started-id filter and lets the endpoint answer `404` for a session absent from the named
-  boundary. Version-1 peers are refused at the protocol header or capability report.
-- **Breaking:** `WorkspaceId::new` now accepts only one RFC-1123 host label — 1 to 63 ASCII letters,
+  `/v1/boundaries/{boundary}/sessions`, `SessionRequest` no longer carries `boundary`, and remote
+  session handles and manager calls name their boundary on every request. The endpoint resolves a
+  session only under the boundary stamped at registration and still checks owner and manager, so a
+  reused session id under another boundary is `404`. Version-1 peers are refused.
+- **Breaking:** `WorkspaceId::new` accepts only one RFC-1123 host label — 1 to 63 ASCII letters,
   digits or hyphens, not starting or ending with a hyphen — so underscores, overlong ids and hyphen
-  edges are refused rather than pasted into a hostname.
+  edges are refused.
 - **Breaking:** `router-lua` removes `pcall`, `xpcall` and the native string pattern functions
   (`string.find`, `string.match`, `string.gmatch`, `string.gsub`), and an exhausted instruction
-  budget stays exhausted so every later call fails closed. Its budget counts Lua bytecode only;
-  native library calls remain bounded by the memory ceiling and their inputs, and classification
-  JSON nested deeper than 128 levels is `Unusable` at `classification`. Scripts using the removed
-  entry points must change.
-- **Breaking:** `MediaSource::Inline.bytes` serializes as a padded RFC 4648 base64 string instead of
-  a JSON array of byte values, and deserialization accepts only that string. The core encodes and
-  strictly decodes the field itself, so the compact form adds no dependency; persisted messages that
-  carry numeric arrays must be re-encoded.
+  budget stays exhausted. The budget counts Lua bytecode only: native calls remain bounded by the
+  memory ceiling and their inputs, rather than by the hook, so scripts are trusted configuration.
+  Classification JSON nested deeper than 128 levels is `Unusable` at `classification`.
+- **Breaking:** `MediaSource::Inline.bytes` serializes as a padded RFC 4648 base64 string, and
+  deserialization accepts only that string; persisted messages carrying numeric arrays must be
+  re-encoded.
 - **Breaking:** `Usage::fold` returns `Result<Usage>` and refuses prices that cannot be added — a
-  currency or scale mismatch, or units that overflow `i64` — rather than silently dropping the cost.
+  currency or scale mismatch, or units that overflow `i64` — rather than dropping the cost.
   `Usage::add_meter` keeps a work meter only when both sides reported it, and `Usage::validate`
-  refuses token totals or cache sums that overflow instead of saturating them into a passing check.
+  refuses overflowing token totals or cache sums.
 - `Resources::max_output_bytes = None` means the host's one-mebibyte default ceiling, not unbounded:
-  `Resources::narrowed_to` returns an explicit cap, `Confine::narrows_to` compares against that
-  effective ceiling, and a session can no longer widen an undeclared boundary with a huge value —
-  the remote endpoint refuses it and a session manager caps it at the default.
-- `SessionInfo::argv` now reports the caller's own command line rather than the host's wrapped
-  launch argv, so a listing cannot expose a proxy token or profile argument a wrapper carries.
-- The shipped sandbox hosts repeat `can_enforce` in their own `Backend::open`, so calling a concrete
-  host's `open` directly cannot bypass the gate `Sandbox::open` applies.
+  `narrowed_to` returns an explicit cap, `Confine::narrows_to` compares against it, and a session
+  cannot widen an undeclared boundary.
+- `SessionInfo::argv` reports the caller's own command line rather than the host's wrapped launch
+  argv, so a listing cannot expose a proxy token or profile argument. Each shipped host's
+  `Backend::open` also repeats `can_enforce`, so calling it directly cannot bypass the gate
+  `Sandbox::open` applies.
 - The `tracing` layer with its feature off evaluates no event or span field, parent expression or
-  clock, while still type-checking every expression at the call site.
-- The router's default choice filters exact hint matches by the call's operation and answers
-  `Unsupported` at `capabilities` when every matching target lacks it; its BM25 table is built
-  lazily on the first query, and candidate values are materialized only when a policy or classifier
-  asks for them.
-- The router now checks every request option name against the applicable candidate targets and
-  projects the request's options to what the selected provider accepts for that call before
-  dispatch, so one request can carry several providers' typed options for an application-owned
-  fallback. A name no applicable candidate accepts is refused before dispatch as `Invalid` at
-  `options.<id>`; direct `Provider` calls keep their strict option check. Existing single-provider
-  requests and direct provider calls behave as before.
+  clock while still type-checking expressions at the call site.
+- The router filters exact hint matches by the call's operation and answers `Unsupported` at
+  `capabilities` when every matching target lacks it; its BM25 table is built lazily, and candidate
+  values are materialized only when a policy or classifier asks. It also checks every request
+  option name against applicable candidates, refuses a name no candidate accepts as `Invalid` at
+  `options.<id>`, and projects the request's options to the selected provider before dispatch.
+  Direct `Provider` calls keep their strict option check.
 
 ### Added
 
-- `Options::retain_accepted` projects an option set to a list of accepted names while sharing the
-  kept entries, and `Provider::accepted_options` / `Provider::project_options` expose a provider's
-  declared option names per operation and the same projection for callers that try providers
-  directly in a fallback chain.
+- `Options::retain_accepted` projects an option set to a list of accepted names while sharing kept
+  entries; `Provider::accepted_options` and `Provider::project_options` expose a provider's
+  declared option names per operation and the same projection for direct callers.
 - `Mcp::with_connect_timeout` and `Mcp::with_request_timeout` configure the 30-second connect and
-  60-second request bounds; MCP stream sources now consume their stream pair on the first connection
-  attempt, including a cancelled, timed-out or failed handshake, and refuse to reuse it.
-- MCP `tools/call` progress notifications now reach `ToolProgressSink`: when a call carries a sink,
-  `notifications/progress` received during the call are emitted as `Part::Data` with `progress`, plus
-  `total` and `message` when present, under the call's tool name and id, and never enter the returned
-  content. Progress is observational and best-effort: early notifications use a bounded per-token
-  queue and a short post-response drain, and calls without a sink subscribe to nothing.
-- `examples/router`, `benches/router.rs`, the fifteen-run feature gate and the macOS
-  `platform-lint-doc` check were added to document and guard the router, options projection and
-  platform-gated hosts.
+  60-second request bounds; stream sources consume their stream pair on the first connection
+  attempt and refuse to reuse it.
+- MCP `tools/call` progress notifications reach `ToolProgressSink` as `Part::Data` carrying
+  `progress` (and `total`/`message` when present) under the call's tool name and id, never entering
+  returned content. Delivery is best-effort: early notifications use a bounded per-token queue and a
+  short post-response drain, and calls without a sink subscribe to nothing.
+- `examples/router` demonstrates a mixed-provider router with target aliases, per-provider options
+  projection, and an application-owned fallback.
 
 ### Fixed
 
-- Skill catalogue refreshes serialize their swap so an older build cannot overwrite a newer snapshot,
-  and compare outside the snapshot lock so readers are not gated by a large diff. Tool batches resolve
-  every call from the snapshot they began with; refresh reports compare source tools by definition,
-  including a source that reuses the same tool object with a changed definition, while dynamic local
-  definitions are not reported as changed or deep-copied on every refresh.
-- DashScope streams report a JSON refusal carried by HTTP 200 rather than a truncated stream, close
-  URL audio and word-timestamp parts before `End`, refuse malformed tool indices (a null index falls
-  back to its position), blank error messages and empty media URLs, and request
-  `result_format: "message"` for transcription. `Message` equality treats empty metadata as absent,
-  a skills root that cannot resolve to an absolute path is invalid, `Provider::embed` refuses zero
-  dimensions before dispatch, and `CheckedStream` latches an interim usage failure through to
-  `result`.
+- Skill refreshes serialize their swap so an older build cannot overwrite a newer snapshot, compare
+  outside the snapshot lock, and report changes by definition; tool batches resolve every call from
+  the snapshot they began with.
+- DashScope streams report a JSON refusal carried by HTTP 200 instead of a truncated stream, close
+  URL audio and word-timestamp parts before `End`, refuse malformed tool indices, blank error
+  messages and empty media URLs, and request `result_format: "message"` for transcription.
+  `Message` equality treats empty metadata as absent, a skills root that cannot resolve to an
+  absolute path is invalid, `Provider::embed` refuses zero dimensions before dispatch, and
+  `CheckedStream` latches an interim usage failure through to `result`.
 - OpenAI and Anthropic reasoning round trips stay consistent: OpenAI reads raw reasoning `content`
-  beside `summary` and its stream emits the same newline separator between the two halves; Anthropic
-  drops reasoning from another vendor with a `reasoning_not_replayable` warning instead of replaying
-  a foreign signature, refuses a delta for an already-closed block, and refuses a tool call whose
-  assembled arguments are not an object. A function call with an empty `call_id` or unusable name
-  fails before `PartEnd`.
-- A streamed call's non-success refusal body is read within the configured timeout in the OpenAI,
-  Anthropic, DashScope and MiniMax drivers rather than waiting on a stalled peer. SSE transport
-  failures keep their `Timeout` or `Unavailable` kind instead of being flattened to `Unusable`; SSE
-  events and total streams are bounded at 16 MiB and 64 MiB, and non-streaming response bodies at
-  64 MiB for success and 1 MiB for errors.
+  beside `summary`, and its stream emits the same newline separator between the two halves;
+  Anthropic drops foreign reasoning with a `reasoning_not_replayable` warning, refuses a delta for
+  an already-closed block, and refuses a tool call whose assembled arguments are not an object. A
+  function call with an empty `call_id` or unusable name fails before `PartEnd`.
+- Streamed calls read a non-success refusal body within the configured timeout in the OpenAI,
+  Anthropic, DashScope and MiniMax drivers; SSE transport failures keep `Timeout` or `Unavailable`
+  instead of flattening to `Unusable`; SSE events and total streams are bounded at 16 MiB and
+  64 MiB, and non-streaming bodies at 64 MiB for success and 1 MiB for errors.
 - MCP connections and requests are bounded by timeouts; expired HTTP sessions are not replayed,
   response caching is disabled, calls and listings are not retried, 401/403 map to `Denied`, URL
-  credentials are redacted from transport errors including URLs containing parentheses, and
-  failed-call summaries are bounded. Tool argument decoding no longer repeats unexpected values but
-  keeps safe diagnostics such as missing field names, type categories and custom validation
-  messages. Azure project names refuse percent escapes, MiniMax non-JSON error bodies are truncated,
-  driver response and SSE bodies are bounded, and grouped `use crate::{…}` imports are checked by
-  the layering gate, including paths guarded by outer attributes.
-- Sandbox session termination and close preserve output already buffered in the pipes: a cancelled
-  pump drains what is readable before stopping, marks a possibly truncated tail when a descendant
-  still holds a pipe, and reports `tail_lost` instead of a clean `eof`; a failed terminate still
-  stops the pumps and a close still releases the input. A session with no input side keeps answering
-  `Unsupported` after terminate, `dyn Session::collect` closes the handle on read or wait failure,
-  and a page carrying chunks without advancing its cursor is refused.
-- `EnvPolicy::narrows_to` refuses dropping an injection while its variable stays allowed, because
-  that exposes the host's value; `Files::normalized` validates every root before `/` folds the list
-  and refuses `read_only` with a `/` write root, while normalizing roots sorted and deduplicated.
-  bwrap cleans `options.work_dir` before checking readable roots, skips non-executable files in its
-  program lookup, and `Remote::connect` ignores environment proxies.
-- The egress proxy bounds a request head at ten seconds with a timer, compares its token in constant
-  time, and strips response headers named in `Connection`; the seatbelt loopback proxy caps live
-  connections at 64 and refuses excess connections without blocking shutdown. The remote wire maps
-  a stalled answer body to `Timeout` and a truncated body to `Unavailable`, and the endpoint checks
-  a reused session id's own `wait` once without treating a ready error as an ended session, leaving
-  the failure for the watcher rather than replacing a still-tracked session.
+  credentials are redacted from transport errors, and failed-call summaries are bounded. Argument
+  decoding keeps safe diagnostics without repeating unexpected values; Azure project names refuse
+  percent escapes, MiniMax non-JSON error bodies are truncated, and the layering gate checks
+  grouped imports including paths guarded by outer attributes.
+- Sandbox termination and close preserve output already buffered in the pipes: a cancelled pump
+  drains what is readable and reports `tail_lost` rather than a clean `eof` when a descendant still
+  holds a pipe; a failed terminate still stops the pumps and a close releases the input. A session
+  with no input side keeps answering `Unsupported` after terminate, `dyn Session::collect` closes
+  the handle on read or wait failure, and a page without cursor progress is refused.
+- `EnvPolicy::narrows_to` refuses dropping an injection while its variable stays allowed;
+  `Files::normalized` validates every root before `/` folds the list and refuses `read_only` with a
+  `/` write root. bwrap cleans `options.work_dir` before checking readable roots and skips
+  non-executable lookup entries, while `Remote::connect` ignores environment proxies.
+- The egress proxy bounds a request head at ten seconds, compares its token in constant time, and
+  strips response headers named in `Connection`; the seatbelt loopback proxy caps live connections
+  at 64 without blocking shutdown. The remote wire maps a stalled answer body to `Timeout` and a
+  truncated body to `Unavailable`, and the endpoint checks a reused session id's `wait` once
+  without replacing a still-tracked session.
 
 ## 0.1.0-rc.3 - 2026-12-17
 
