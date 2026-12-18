@@ -99,6 +99,22 @@ impl Options {
         self.0.keys().copied()
     }
 
+    /// A copy holding only the entries whose name is in `accepted`.
+    ///
+    /// Each kept entry is the same value shared with the original, and the original is left
+    /// unchanged. An empty list keeps nothing: a provider that accepts no options receives an empty
+    /// set rather than another candidate's options.
+    #[must_use]
+    pub fn retain_accepted(&self, accepted: &[&str]) -> Self {
+        let mut retained = BTreeMap::new();
+        for (id, value) in &self.0 {
+            if accepted.contains(id) {
+                retained.insert(*id, Arc::clone(value));
+            }
+        }
+        Self(retained)
+    }
+
     /// Whether there is nothing here.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -269,6 +285,59 @@ mod tests {
         options.insert(Text { temperature: 0.3 });
         let copy = options.clone();
         assert_eq!(copy.get::<Text>(), Some(&Text { temperature: 0.3 }));
+    }
+
+    #[test]
+    fn projecting_options_keeps_only_the_accepted_entries() {
+        let mut options = Options::new();
+        options.insert(Text { temperature: 0.2 });
+        options.insert(Image { size: 1024 });
+
+        let projected = options.retain_accepted(&["test/text"]);
+        assert_eq!(projected.ids().collect::<Vec<_>>(), vec!["test/text"]);
+        assert_eq!(projected.get::<Text>(), Some(&Text { temperature: 0.2 }));
+        assert!(projected.get::<Image>().is_none());
+        assert_eq!(
+            projected.clone().get::<Text>(),
+            projected.get::<Text>(),
+            "a projected set clones with the same entries"
+        );
+
+        assert_eq!(options.len(), 2, "the original options are left unchanged");
+        assert!(options.get::<Image>().is_some());
+    }
+
+    #[test]
+    fn projecting_options_shares_entries_and_keeps_the_map_order() {
+        let mut options = Options::new();
+        options.insert(Text { temperature: 0.2 });
+        options.insert(Image { size: 1024 });
+
+        let projected = options.retain_accepted(&["test/text", "test/image", "test/unknown"]);
+        assert_eq!(
+            projected.ids().collect::<Vec<_>>(),
+            vec!["test/image", "test/text"],
+            "kept names stay in the map's order and an unknown accepted name adds nothing"
+        );
+        let original = options.0.get("test/text").unwrap();
+        let kept = projected.0.get("test/text").unwrap();
+        assert!(
+            Arc::ptr_eq(original, kept),
+            "a kept entry is shared with the original rather than copied"
+        );
+    }
+
+    #[test]
+    fn projecting_with_an_empty_accept_list_or_an_empty_set_is_empty() {
+        let mut options = Options::new();
+        options.insert(Text { temperature: 0.2 });
+
+        let empty = options.retain_accepted(&[]);
+        assert!(empty.is_empty());
+        assert!(empty.ids().next().is_none());
+
+        let also_empty = Options::new().retain_accepted(&["test/text"]);
+        assert!(also_empty.is_empty());
     }
 
     #[test]

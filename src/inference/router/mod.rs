@@ -31,6 +31,21 @@
 //! failure, classifier failure, invalid selection or unregistered provider or model is returned as an
 //! error and nothing is dispatched.
 //!
+//! # Options across candidates
+//!
+//! One request's [`Options`] may carry entries for several candidate providers at once, each keyed by
+//! its own [`ProviderOptions::ID`](crate::ProviderOptions::ID). Once a target is selected, the router
+//! checks that every option name is accepted by at least one candidate target for the call — every
+//! registered target for generation, and targets declaring [`Operation::Embed`] or
+//! [`Operation::Decide`] for those calls — and refuses a name no candidate accepts as
+//! [`ErrorKind::Invalid`] at `options.<id>` before dispatch. The options handed to the selected
+//! provider are projected to the names it accepts for that call kind, while the caller's original
+//! request keeps the other candidates' entries for an application-owned fallback. A provider with no
+//! matching options runs with an empty set and applies its own defaults, and a driver that requires
+//! an option to choose a route still refuses the call by its own contract. Direct [`Provider`] calls
+//! keep their strict option check; [`Provider::project_options`] exposes the same projection to a
+//! caller that tries providers without the router.
+//!
 //! Behind `router-lua`, `LuaPolicy` implements the policy seam with a sandboxed Lua 5.4 VM: pure
 //! libraries only, no `os`, `io`, `package`, `debug`, file loading, network, protected calls or
 //! native pattern matching, and strict validation of the table a script returns.
@@ -41,8 +56,15 @@ use std::sync::Arc;
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{
     DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, GenerateResponse, ModelRef,
-    ModelRequest, Operation, Provider, Stream,
+    ModelRequest, Operation, Options, Provider, Stream,
 };
+
+/// The call kind whose accepted options govern a generation dispatch.
+///
+/// A generation request names no operation and every generation shape reaches the provider's
+/// generator, so [`Operation::Chat`] stands for the generation half of [`Provider::accepted_options`]
+/// and [`Provider::project_options`].
+const GENERATION_CALL: Operation = Operation::Chat;
 
 mod classifier;
 mod index;
@@ -159,50 +181,67 @@ impl Router {
     ///
     /// The target is selected once from `model_hint`, validated, and handed to the chosen provider's
     /// [`Provider::generate`], whose conversation, shape, option and accounting checks still run.
+    /// Every option name is first checked against the candidate targets and the request's options
+    /// are projected to what the selected provider accepts before it sees them.
     ///
     /// # Errors
     ///
-    /// No target matches, the classifier or policy failed, the selection names an unregistered
-    /// provider or target, or the provider failed.
+    /// The request carries an option no candidate target accepts, no target matches, the classifier
+    /// or policy failed, the selection names an unregistered provider or target, or the provider
+    /// failed.
     pub async fn generate(
         &self,
         model_hint: &str,
-        request: ModelRequest,
+        mut request: ModelRequest,
     ) -> Result<GenerateResponse> {
         let (provider, model) = self
             .select(model_hint, None, RoutingRequest::Generate(&request))
             .await?;
+        self.validate_options(None, &request.options)?;
+        request.options = provider.project_options(GENERATION_CALL, &request.options);
         provider.generate(&model, request).await
     }
 
     /// One generation call, answered incrementally.
     ///
     /// The target is selected once before the stream is opened; a stream that runs for many events
-    /// never re-runs classification or policy. The provider's [`Provider::generate_stream`] checks
-    /// still run and its stream validates the assembled answer at the end.
+    /// never re-runs classification or policy. Every option name is checked against the candidate
+    /// targets and the request's options are projected to the selected provider's accepted set
+    /// before the provider is called. The provider's [`Provider::generate_stream`] checks still run
+    /// and its stream validates the assembled answer at the end.
     ///
     /// # Errors
     ///
-    /// The same selection failures as [`Router::generate`], or the provider refused to open the
-    /// stream.
+    /// The same selection and option failures as [`Router::generate`], or the provider refused to
+    /// open the stream.
     pub async fn generate_stream(
         &self,
         model_hint: &str,
-        request: ModelRequest,
+        mut request: ModelRequest,
     ) -> Result<Box<dyn Stream>> {
         let (provider, model) = self
             .select(model_hint, None, RoutingRequest::Generate(&request))
             .await?;
+        self.validate_options(None, &request.options)?;
+        request.options = provider.project_options(GENERATION_CALL, &request.options);
         provider.generate_stream(&model, request).await
     }
 
     /// One embedding call, with the target's declared [`Operation::Embed`] checked first.
     ///
+    /// Option names are checked against the targets that declare [`Operation::Embed`] and the
+    /// request's options are projected to what the selected provider's embedder accepts.
+    ///
     /// # Errors
     ///
-    /// The same selection failures as [`Router::generate`], the chosen target does not declare
-    /// [`Operation::Embed`], or the provider failed.
-    pub async fn embed(&self, model_hint: &str, request: EmbedRequest) -> Result<EmbedResponse> {
+    /// The same selection failures as [`Router::generate`], the request carries an option no
+    /// embedding candidate accepts, the chosen target does not declare [`Operation::Embed`], or the
+    /// provider failed.
+    pub async fn embed(
+        &self,
+        model_hint: &str,
+        mut request: EmbedRequest,
+    ) -> Result<EmbedResponse> {
         let (provider, model) = self
             .select(
                 model_hint,
@@ -210,19 +249,25 @@ impl Router {
                 RoutingRequest::Embed(&request),
             )
             .await?;
+        self.validate_options(Some(Operation::Embed), &request.options)?;
+        request.options = provider.project_options(Operation::Embed, &request.options);
         provider.embed(&model, request).await
     }
 
     /// One decision call, with the target's declared [`Operation::Decide`] checked first.
     ///
+    /// Option names are checked against the targets that declare [`Operation::Decide`] and the
+    /// request's options are projected to what the selected provider's decider accepts.
+    ///
     /// # Errors
     ///
-    /// The same selection failures as [`Router::generate`], the chosen target does not declare
-    /// [`Operation::Decide`], or the provider failed.
+    /// The same selection failures as [`Router::generate`], the request carries an option no
+    /// decision candidate accepts, the chosen target does not declare [`Operation::Decide`], or the
+    /// provider failed.
     pub async fn decide(
         &self,
         model_hint: &str,
-        request: DecisionRequest,
+        mut request: DecisionRequest,
     ) -> Result<DecisionResponse> {
         let (provider, model) = self
             .select(
@@ -231,7 +276,37 @@ impl Router {
                 RoutingRequest::Decide(&request),
             )
             .await?;
+        self.validate_options(Some(Operation::Decide), &request.options)?;
+        request.options = provider.project_options(Operation::Decide, &request.options);
         provider.decide(&model, request).await
+    }
+
+    /// Refuse an option name no applicable candidate target's provider accepts for this call kind.
+    ///
+    /// An option name no candidate the router could choose for this call accepts is a typo or a
+    /// stale setting, and dropping it silently is what the strict provider door exists to prevent.
+    /// Generation has no operation filter; embeddings and decisions only count targets declaring
+    /// their operation, because no other target can be selected for them.
+    fn validate_options(&self, operation: Option<Operation>, options: &Options) -> Result<()> {
+        if options.is_empty() {
+            return Ok(());
+        }
+        let call_kind = operation.unwrap_or(GENERATION_CALL);
+        for id in options.ids() {
+            let accepted = self.routes.targets_for(operation).any(|target| {
+                self.providers
+                    .get(&target.provider)
+                    .and_then(|provider| provider.accepted_options(call_kind))
+                    .is_some_and(|accepted| accepted.contains(&id))
+            });
+            if !accepted {
+                return Err(Error::invalid(format!(
+                    "no route candidate understands the option {id}"
+                ))
+                .at(format!("options.{id}")));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve and validate one call's target.

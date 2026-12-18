@@ -128,6 +128,17 @@ impl ModelTable {
         candidates
     }
 
+    /// The registered targets that can serve one call kind, or every target when none is fixed.
+    pub(super) fn targets_for(
+        &self,
+        operation: Option<Operation>,
+    ) -> impl Iterator<Item = &RouteTarget> + '_ {
+        self.targets
+            .iter()
+            .map(|entry| &entry.target)
+            .filter(move |target| target.serves(operation))
+    }
+
     /// The first target whose name, model reference or model id equals the hint and serves the
     /// operation when one is fixed, otherwise the best-scoring ranked target that serves it.
     ///
@@ -150,7 +161,7 @@ impl ModelTable {
                 continue;
             }
             matched_exact = true;
-            if operation.is_none_or(|operation| entry.target.capabilities.supports(operation)) {
+            if entry.target.serves(operation) {
                 return Ok(RouteDecision {
                     provider: entry.target.provider.clone(),
                     model: entry.target.model.clone(),
@@ -175,7 +186,7 @@ impl ModelTable {
                 continue;
             };
             matched = true;
-            if operation.is_none_or(|operation| entry.target.capabilities.supports(operation)) {
+            if entry.target.serves(operation) {
                 return Ok(RouteDecision {
                     provider: entry.target.provider.clone(),
                     model: entry.target.model.clone(),

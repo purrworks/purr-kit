@@ -13,7 +13,8 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{
     Capabilities, Decider, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse,
     Embedder, FinishReason, GenerateResponse, Generator, ModelRef, ModelRequest, Operation,
-    Outcome, Provider, Question, QuestionKind, Stream, StreamEvent, Verdict,
+    Options, Outcome, Provider, ProviderOptions, Question, QuestionKind, Stream, StreamEvent,
+    Verdict,
 };
 use crate::message::{Content, Message};
 
@@ -1626,4 +1627,802 @@ async fn attaching_a_policy_or_classifier_again_replaces_the_previous_one() {
             .map(|value| value.value().clone()),
         Some(serde_json::json!({"which": "second"}))
     );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Alpha(u32);
+
+impl ProviderOptions for Alpha {
+    const ID: &'static str = "fake/alpha";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Beta(&'static str);
+
+impl ProviderOptions for Beta {
+    const ID: &'static str = "fake/beta";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EmbedAlpha(u32);
+
+impl ProviderOptions for EmbedAlpha {
+    const ID: &'static str = "fake/embed-alpha";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EmbedBeta(u32);
+
+impl ProviderOptions for EmbedBeta {
+    const ID: &'static str = "fake/embed-beta";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecideAlpha(u32);
+
+impl ProviderOptions for DecideAlpha {
+    const ID: &'static str = "fake/decide-alpha";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecideBeta(u32);
+
+impl ProviderOptions for DecideBeta {
+    const ID: &'static str = "fake/decide-beta";
+}
+
+/// A name no recording provider declares.
+#[derive(Debug)]
+struct Stray;
+
+impl ProviderOptions for Stray {
+    const ID: &'static str = "fake/stray";
+}
+
+/// The options each recorded call received, by operation.
+#[derive(Default)]
+struct Observed {
+    generate: Vec<Options>,
+    stream: Vec<Options>,
+    embed: Vec<Options>,
+    decide: Vec<Options>,
+}
+
+type ObservedLog = Arc<Mutex<Observed>>;
+
+struct Recorder {
+    generate_accepts: &'static [&'static str],
+    embed_accepts: &'static [&'static str],
+    decide_accepts: &'static [&'static str],
+    observed: ObservedLog,
+    failure: Option<Error>,
+}
+
+impl Recorder {
+    fn answer(&self, model: &ModelRef) -> GenerateResponse {
+        GenerateResponse {
+            model: model.clone(),
+            message: Message::assistant("ok"),
+            finish: FinishReason::Stop,
+            outcome: Outcome::default(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        match &self.failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+}
+
+#[async_trait]
+impl Generator for Recorder {
+    fn accepts(&self) -> &'static [&'static str] {
+        self.generate_accepts
+    }
+
+    async fn generate(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
+        self.observed.lock().unwrap().generate.push(request.options);
+        self.check()?;
+        Ok(self.answer(model))
+    }
+
+    async fn generate_stream(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        self.observed.lock().unwrap().stream.push(request.options);
+        self.check()?;
+        Ok(Box::new(FakeStream {
+            answer: self.answer(model),
+            sent: false,
+        }))
+    }
+}
+
+#[async_trait]
+impl Embedder for Recorder {
+    fn accepts(&self) -> &'static [&'static str] {
+        self.embed_accepts
+    }
+
+    async fn embed(&self, model: &ModelRef, request: EmbedRequest) -> Result<EmbedResponse> {
+        let count = request.input.len();
+        self.observed.lock().unwrap().embed.push(request.options);
+        self.check()?;
+        Ok(EmbedResponse {
+            model: model.clone(),
+            vectors: vec![vec![0.0_f32]; count],
+            outcome: Outcome::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl Decider for Recorder {
+    fn accepts(&self) -> &'static [&'static str] {
+        self.decide_accepts
+    }
+
+    async fn decide(&self, model: &ModelRef, request: DecisionRequest) -> Result<DecisionResponse> {
+        let count = request.questions.len();
+        self.observed.lock().unwrap().decide.push(request.options);
+        self.check()?;
+        Ok(DecisionResponse {
+            model: model.clone(),
+            verdicts: vec![Verdict::Refused { reason: None }; count],
+            outcome: Outcome::default(),
+        })
+    }
+}
+
+fn recording_provider(
+    generate_accepts: &'static [&'static str],
+    embed_accepts: &'static [&'static str],
+    decide_accepts: &'static [&'static str],
+    observed: &ObservedLog,
+) -> Arc<Provider> {
+    recording_provider_with(
+        generate_accepts,
+        embed_accepts,
+        decide_accepts,
+        observed,
+        None,
+    )
+}
+
+fn failing_recording_provider(
+    generate_accepts: &'static [&'static str],
+    embed_accepts: &'static [&'static str],
+    decide_accepts: &'static [&'static str],
+    observed: &ObservedLog,
+    failure: Error,
+) -> Arc<Provider> {
+    recording_provider_with(
+        generate_accepts,
+        embed_accepts,
+        decide_accepts,
+        observed,
+        Some(failure),
+    )
+}
+
+fn recording_provider_with(
+    generate_accepts: &'static [&'static str],
+    embed_accepts: &'static [&'static str],
+    decide_accepts: &'static [&'static str],
+    observed: &ObservedLog,
+    failure: Option<Error>,
+) -> Arc<Provider> {
+    let recorder = Arc::new(Recorder {
+        generate_accepts,
+        embed_accepts,
+        decide_accepts,
+        observed: Arc::clone(observed),
+        failure,
+    });
+    Arc::new(
+        Provider::new(recorder.clone())
+            .with_embedder(recorder.clone())
+            .with_decider(recorder),
+    )
+}
+
+fn observed_generate(observed: &ObservedLog) -> Vec<Options> {
+    observed.lock().unwrap().generate.clone()
+}
+
+fn observed_stream(observed: &ObservedLog) -> Vec<Options> {
+    observed.lock().unwrap().stream.clone()
+}
+
+fn observed_embed(observed: &ObservedLog) -> Vec<Options> {
+    observed.lock().unwrap().embed.clone()
+}
+
+fn observed_decide(observed: &ObservedLog) -> Vec<Options> {
+    observed.lock().unwrap().decide.clone()
+}
+
+fn option_ids(options: &Options) -> Vec<&'static str> {
+    options.ids().collect()
+}
+
+fn embedding_capabilities() -> Capabilities {
+    Capabilities {
+        operations: vec![Operation::Embed],
+        embedding_dimensions: Some(4),
+        ..Capabilities::default()
+    }
+}
+
+fn decision_capabilities() -> Capabilities {
+    Capabilities {
+        operations: vec![Operation::Decide],
+        ..Capabilities::default()
+    }
+}
+
+/// A generator whose own contract refuses a call without its option, like a driver that picks its
+/// route from options.
+struct RequiresAlpha;
+
+#[async_trait]
+impl Generator for RequiresAlpha {
+    fn accepts(&self) -> &'static [&'static str] {
+        &[Alpha::ID]
+    }
+
+    async fn generate(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
+        if request.options.get::<Alpha>().is_none() {
+            return Err(
+                Error::invalid("this driver chooses its route from the alpha option").at("options"),
+            );
+        }
+        Ok(GenerateResponse {
+            model: model.clone(),
+            message: Message::assistant("ok"),
+            finish: FinishReason::Stop,
+            outcome: Outcome::default(),
+            warnings: Vec::new(),
+        })
+    }
+
+    async fn generate_stream(
+        &self,
+        _model: &ModelRef,
+        _request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        Err(Error::internal("no stream"))
+    }
+}
+
+#[tokio::test]
+async fn one_request_carrying_two_candidates_options_reaches_only_the_selected_provider() {
+    let first_observed = ObservedLog::default();
+    let second_observed = ObservedLog::default();
+    let mut router = Router::new();
+    router
+        .register_provider(
+            "first",
+            recording_provider(&[Alpha::ID], &[], &[], &first_observed),
+        )
+        .unwrap();
+    router
+        .register_provider(
+            "second",
+            recording_provider(&[Beta::ID], &[], &[], &second_observed),
+        )
+        .unwrap();
+    router
+        .register_target(target("first", "vendor/a", "a", "first model"))
+        .unwrap();
+    router
+        .register_target(target("second", "vendor/b", "b", "second model"))
+        .unwrap();
+
+    let mut request = request();
+    request.options.insert(Alpha(7));
+    request.options.insert(Beta("second"));
+    let original = request.clone();
+
+    let response = router.generate("a", request.clone()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/a").unwrap());
+    let received = observed_generate(&first_observed);
+    assert_eq!(received.len(), 1);
+    assert_eq!(option_ids(&received[0]), vec!["fake/alpha"]);
+    assert_eq!(received[0].get::<Alpha>(), Some(&Alpha(7)));
+    assert!(
+        !received[0].contains(Beta::ID),
+        "the other candidate's option must not reach this provider"
+    );
+    assert!(observed_generate(&second_observed).is_empty());
+
+    let response = router.generate("b", request).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/b").unwrap());
+    let received = observed_generate(&second_observed);
+    assert_eq!(received.len(), 1);
+    assert_eq!(option_ids(&received[0]), vec!["fake/beta"]);
+    assert_eq!(received[0].get::<Beta>(), Some(&Beta("second")));
+    assert!(
+        !received[0].contains(Alpha::ID),
+        "the first candidate's option must not reach this provider"
+    );
+
+    assert_eq!(
+        original.options.len(),
+        2,
+        "the caller's original request keeps every candidate's option for a fallback"
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_call_projects_options_to_the_selected_provider() {
+    let first_observed = ObservedLog::default();
+    let second_observed = ObservedLog::default();
+    let mut router = Router::new();
+    router
+        .register_provider(
+            "first",
+            recording_provider(&[Alpha::ID], &[], &[], &first_observed),
+        )
+        .unwrap();
+    router
+        .register_provider(
+            "second",
+            recording_provider(&[Beta::ID], &[], &[], &second_observed),
+        )
+        .unwrap();
+    router
+        .register_target(target("first", "vendor/a", "a", "first model"))
+        .unwrap();
+    router
+        .register_target(target("second", "vendor/b", "b", "second model"))
+        .unwrap();
+
+    let mut request = request();
+    request.options.insert(Alpha(3));
+    request.options.insert(Beta("stream"));
+
+    let mut stream = router.generate_stream("b", request).await.unwrap();
+    assert!(stream.next().await.is_some());
+    assert!(stream.next().await.is_none());
+    assert_eq!(
+        stream.result().unwrap().model,
+        ModelRef::new("vendor/b").unwrap()
+    );
+
+    let received = observed_stream(&second_observed);
+    assert_eq!(received.len(), 1);
+    assert_eq!(option_ids(&received[0]), vec!["fake/beta"]);
+    assert_eq!(received[0].get::<Beta>(), Some(&Beta("stream")));
+    assert!(received[0].get::<Alpha>().is_none());
+    assert!(observed_stream(&first_observed).is_empty());
+}
+
+#[tokio::test]
+async fn a_provider_runs_with_empty_options_when_none_of_them_match() {
+    let first_observed = ObservedLog::default();
+    let second_observed = ObservedLog::default();
+    let third_observed = ObservedLog::default();
+    let mut router = Router::new();
+    router
+        .register_provider(
+            "first",
+            recording_provider(&[Alpha::ID], &[], &[], &first_observed),
+        )
+        .unwrap();
+    router
+        .register_provider(
+            "second",
+            recording_provider(&[Beta::ID], &[], &[], &second_observed),
+        )
+        .unwrap();
+    router
+        .register_provider("third", recording_provider(&[], &[], &[], &third_observed))
+        .unwrap();
+    router
+        .register_target(target("first", "vendor/a", "a", "first model"))
+        .unwrap();
+    router
+        .register_target(target("second", "vendor/b", "b", "second model"))
+        .unwrap();
+    router
+        .register_target(target("third", "vendor/c", "c", "third model"))
+        .unwrap();
+
+    // Only another candidate's option is present: the first provider still runs, with no options.
+    let mut other_only = request();
+    other_only.options.insert(Beta("b"));
+    router.generate("a", other_only).await.unwrap();
+
+    // No options at all also dispatches normally.
+    router.generate("a", request()).await.unwrap();
+
+    // A provider that accepts no option receives an empty set even when candidates do have options.
+    let mut both = request();
+    both.options.insert(Alpha(1));
+    both.options.insert(Beta("b"));
+    router.generate("c", both).await.unwrap();
+
+    let first = observed_generate(&first_observed);
+    assert_eq!(first.len(), 2);
+    assert!(first[0].is_empty());
+    assert!(first[1].is_empty());
+    assert!(observed_generate(&second_observed).is_empty());
+    let third = observed_generate(&third_observed);
+    assert_eq!(third.len(), 1);
+    assert!(third[0].is_empty());
+}
+
+#[tokio::test]
+async fn a_provider_that_requires_an_option_still_refuses_an_empty_projection() {
+    let other_observed = ObservedLog::default();
+    let mut router = Router::new();
+    router
+        .register_provider("needs", Arc::new(Provider::new(Arc::new(RequiresAlpha))))
+        .unwrap();
+    router
+        .register_provider(
+            "other",
+            recording_provider(&[Beta::ID], &[], &[], &other_observed),
+        )
+        .unwrap();
+    router
+        .register_target(target("needs", "vendor/needs", "needs", "needs its option"))
+        .unwrap();
+    router
+        .register_target(target("other", "vendor/other", "other", "another model"))
+        .unwrap();
+
+    let mut accepted = request();
+    accepted.options.insert(Alpha(3));
+    router.generate("needs", accepted).await.unwrap();
+
+    let mut other_only = request();
+    other_only.options.insert(Beta("other"));
+    let error = router.generate("needs", other_only).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options"));
+    assert!(error.message.contains("alpha"), "{error:?}");
+    assert!(observed_generate(&other_observed).is_empty());
+}
+
+#[tokio::test]
+async fn an_option_no_candidate_accepts_is_refused_before_dispatch() {
+    let first_observed = ObservedLog::default();
+    let second_observed = ObservedLog::default();
+    let mut router = Router::new();
+    router
+        .register_provider(
+            "first",
+            recording_provider(&[Alpha::ID], &[], &[], &first_observed),
+        )
+        .unwrap();
+    router
+        .register_provider(
+            "second",
+            recording_provider(&[Beta::ID], &[], &[], &second_observed),
+        )
+        .unwrap();
+    router
+        .register_target(target("first", "vendor/a", "a", "first model"))
+        .unwrap();
+    router
+        .register_target(target("second", "vendor/b", "b", "second model"))
+        .unwrap();
+
+    let mut bad = request();
+    bad.options.insert(Alpha(7));
+    bad.options.insert(Stray);
+
+    let error = router.generate("a", bad.clone()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options.fake/stray"));
+    assert!(error.message.contains(Stray::ID), "{error:?}");
+
+    let error = router.generate_stream("a", bad).await.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options.fake/stray"));
+
+    assert!(observed_generate(&first_observed).is_empty());
+    assert!(observed_stream(&first_observed).is_empty());
+    assert!(observed_generate(&second_observed).is_empty());
+}
+
+#[tokio::test]
+async fn providers_sharing_an_accepted_option_name_both_receive_it() {
+    let first_observed = ObservedLog::default();
+    let second_observed = ObservedLog::default();
+    let mut router = Router::new();
+    router
+        .register_provider(
+            "first",
+            recording_provider(&[Alpha::ID], &[], &[], &first_observed),
+        )
+        .unwrap();
+    router
+        .register_provider(
+            "second",
+            recording_provider(&[Alpha::ID], &[], &[], &second_observed),
+        )
+        .unwrap();
+    router
+        .register_target(target("first", "vendor/one", "one", "first deployment"))
+        .unwrap();
+    router
+        .register_target(target("second", "vendor/two", "two", "second deployment"))
+        .unwrap();
+
+    let mut request = request();
+    request.options.insert(Alpha(42));
+
+    router.generate("one", request.clone()).await.unwrap();
+    router.generate("two", request).await.unwrap();
+
+    let first = observed_generate(&first_observed);
+    let second = observed_generate(&second_observed);
+    for received in [first, second] {
+        assert_eq!(received.len(), 1);
+        assert_eq!(option_ids(&received[0]), vec!["fake/alpha"]);
+        assert_eq!(received[0].get::<Alpha>(), Some(&Alpha(42)));
+    }
+}
+
+#[tokio::test]
+async fn a_fallback_to_another_target_projects_the_same_request_for_that_provider() {
+    let first_observed = ObservedLog::default();
+    let second_observed = ObservedLog::default();
+    let failure = Error::new(ErrorKind::Unavailable, "first deployment down").at("upstream");
+    let mut router = Router::new();
+    router
+        .register_provider(
+            "first",
+            failing_recording_provider(&[Alpha::ID], &[], &[], &first_observed, failure.clone()),
+        )
+        .unwrap();
+    router
+        .register_provider(
+            "second",
+            recording_provider(&[Beta::ID], &[], &[], &second_observed),
+        )
+        .unwrap();
+    router
+        .register_target(target("first", "vendor/a", "a", "first model"))
+        .unwrap();
+    router
+        .register_target(target("second", "vendor/b", "b", "second model"))
+        .unwrap();
+
+    let mut original = request();
+    original.options.insert(Alpha(11));
+    original.options.insert(Beta("fallback"));
+
+    assert_eq!(
+        router.generate("a", original.clone()).await.unwrap_err(),
+        failure
+    );
+    let response = router.generate("b", original.clone()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/b").unwrap());
+
+    let first = observed_generate(&first_observed);
+    assert_eq!(first.len(), 1);
+    assert_eq!(option_ids(&first[0]), vec!["fake/alpha"]);
+    assert_eq!(first[0].get::<Alpha>(), Some(&Alpha(11)));
+    assert!(!first[0].contains(Beta::ID));
+
+    let second = observed_generate(&second_observed);
+    assert_eq!(second.len(), 1);
+    assert_eq!(option_ids(&second[0]), vec!["fake/beta"]);
+    assert_eq!(second[0].get::<Beta>(), Some(&Beta("fallback")));
+    assert!(!second[0].contains(Alpha::ID));
+
+    assert_eq!(
+        original.options.len(),
+        2,
+        "the original request stays reusable across attempts"
+    );
+}
+
+#[tokio::test]
+async fn embed_projects_options_per_embedder_and_refuses_an_unknown_name() {
+    let first_observed = ObservedLog::default();
+    let second_observed = ObservedLog::default();
+    let mut router = Router::new();
+    router
+        .register_provider(
+            "first",
+            recording_provider(&[], &[EmbedAlpha::ID], &[], &first_observed),
+        )
+        .unwrap();
+    router
+        .register_provider(
+            "second",
+            recording_provider(&[], &[EmbedBeta::ID], &[], &second_observed),
+        )
+        .unwrap();
+    router
+        .register_target(target_with(
+            "first",
+            "vendor/embed-a",
+            "embed-a",
+            "first embedding model",
+            embedding_capabilities(),
+        ))
+        .unwrap();
+    router
+        .register_target(target_with(
+            "second",
+            "vendor/embed-b",
+            "embed-b",
+            "second embedding model",
+            embedding_capabilities(),
+        ))
+        .unwrap();
+
+    let mut request = embed_request();
+    request.options.insert(EmbedAlpha(4));
+    request.options.insert(EmbedBeta(5));
+
+    let response = router.embed("embed-a", request.clone()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/embed-a").unwrap());
+    let received = observed_embed(&first_observed);
+    assert_eq!(received.len(), 1);
+    assert_eq!(option_ids(&received[0]), vec!["fake/embed-alpha"]);
+    assert_eq!(received[0].get::<EmbedAlpha>(), Some(&EmbedAlpha(4)));
+    assert!(!received[0].contains(EmbedBeta::ID));
+
+    let response = router.embed("embed-b", request.clone()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/embed-b").unwrap());
+    let received = observed_embed(&second_observed);
+    assert_eq!(received.len(), 1);
+    assert_eq!(option_ids(&received[0]), vec!["fake/embed-beta"]);
+    assert_eq!(received[0].get::<EmbedBeta>(), Some(&EmbedBeta(5)));
+    assert!(!received[0].contains(EmbedAlpha::ID));
+
+    let mut unknown = request.clone();
+    unknown.options.insert(Stray);
+    let error = router.embed("embed-a", unknown).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options.fake/stray"));
+    assert_eq!(
+        observed_embed(&first_observed).len(),
+        1,
+        "the embedder must not be reached for an unknown option"
+    );
+
+    // A generation option is not accepted by any embedding candidate either.
+    let mut generation_option = request;
+    generation_option.options = Options::new();
+    generation_option.options.insert(Alpha(1));
+    let error = router
+        .embed("embed-a", generation_option)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options.fake/alpha"));
+    assert_eq!(observed_embed(&second_observed).len(), 1);
+}
+
+#[tokio::test]
+async fn embed_option_validation_counts_only_targets_that_declare_the_operation() {
+    let embed_observed = ObservedLog::default();
+    let other_observed = ObservedLog::default();
+    let mut router = Router::new();
+    router
+        .register_provider(
+            "embedder",
+            recording_provider(&[], &[EmbedAlpha::ID], &[], &embed_observed),
+        )
+        .unwrap();
+    router
+        .register_provider(
+            "other",
+            recording_provider(&[], &[EmbedBeta::ID], &[], &other_observed),
+        )
+        .unwrap();
+    router
+        .register_target(target_with(
+            "embedder",
+            "vendor/embed-a",
+            "embed-a",
+            "an embedding model",
+            embedding_capabilities(),
+        ))
+        .unwrap();
+    router
+        .register_target(target(
+            "other",
+            "vendor/chat",
+            "chat",
+            "a target that does not declare embeddings",
+        ))
+        .unwrap();
+
+    let mut request = embed_request();
+    request.options.insert(EmbedBeta(1));
+    let error = router.embed("embed-a", request).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options.fake/embed-beta"));
+    assert!(observed_embed(&embed_observed).is_empty());
+    assert!(observed_embed(&other_observed).is_empty());
+}
+
+#[tokio::test]
+async fn decide_projects_options_per_decider_and_refuses_an_unknown_name() {
+    let first_observed = ObservedLog::default();
+    let second_observed = ObservedLog::default();
+    let mut router = Router::new();
+    router
+        .register_provider(
+            "first",
+            recording_provider(&[], &[], &[DecideAlpha::ID], &first_observed),
+        )
+        .unwrap();
+    router
+        .register_provider(
+            "second",
+            recording_provider(&[], &[], &[DecideBeta::ID], &second_observed),
+        )
+        .unwrap();
+    router
+        .register_target(target_with(
+            "first",
+            "vendor/judge-a",
+            "judge-a",
+            "first decision model",
+            decision_capabilities(),
+        ))
+        .unwrap();
+    router
+        .register_target(target_with(
+            "second",
+            "vendor/judge-b",
+            "judge-b",
+            "second decision model",
+            decision_capabilities(),
+        ))
+        .unwrap();
+
+    let mut request = decision_request();
+    request.options.insert(DecideAlpha(6));
+    request.options.insert(DecideBeta(8));
+
+    let response = router.decide("judge-a", request.clone()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/judge-a").unwrap());
+    let received = observed_decide(&first_observed);
+    assert_eq!(received.len(), 1);
+    assert_eq!(option_ids(&received[0]), vec!["fake/decide-alpha"]);
+    assert_eq!(received[0].get::<DecideAlpha>(), Some(&DecideAlpha(6)));
+    assert!(!received[0].contains(DecideBeta::ID));
+
+    let response = router.decide("judge-b", request.clone()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/judge-b").unwrap());
+    let received = observed_decide(&second_observed);
+    assert_eq!(received.len(), 1);
+    assert_eq!(option_ids(&received[0]), vec!["fake/decide-beta"]);
+    assert_eq!(received[0].get::<DecideBeta>(), Some(&DecideBeta(8)));
+    assert!(!received[0].contains(DecideAlpha::ID));
+
+    let mut unknown = request;
+    unknown.options.insert(Stray);
+    let error = router.decide("judge-a", unknown).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options.fake/stray"));
+    assert_eq!(observed_decide(&first_observed).len(), 1);
+    assert_eq!(observed_decide(&second_observed).len(), 1);
+
+    // A generation option is not accepted by any decision candidate either.
+    let mut generation_option = decision_request();
+    generation_option.options.insert(Alpha(1));
+    let error = router
+        .decide("judge-a", generation_option)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options.fake/alpha"));
+    assert_eq!(observed_decide(&first_observed).len(), 1);
 }
