@@ -296,6 +296,12 @@ name = "persona"
 path = "examples/persona/main.rs"
 required-features = ["skill-directory", "sandbox-local"]
 
+# A mixed-provider router, all core: routing targets, options and scripted providers are values.
+[[example]]
+name = "router"
+path = "examples/router/main.rs"
+required-features = []
+
 [[bench]]
 name = "mcp"
 harness = false
@@ -332,6 +338,10 @@ required-features = ["sandbox-bwrap"]
 
 [[bench]]
 name = "registry"
+harness = false
+
+[[bench]]
+name = "router"
 harness = false
 
 [[bench]]

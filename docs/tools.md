@@ -232,11 +232,25 @@ lands with an answer. A failed call's summary is bounded to 1 KiB, cut on a UTF-
 ellipsis, while media stays metadata rather than inline bytes.
 
 A tool a source lists declares no capability, and this source does not diverge from that: a capability
-is a handle into this process, and a tool answering from another one cannot be given it. This source
-also reports no progress today: the protocol's progress notifications are not connected to
-`ToolProgressSink`, so a sink passed to `call_with_progress` receives nothing from its tools. The
-client answers no prompts, resources, sampling, roots or elicitation either — a client that answered
-those would be answering for the application.
+is a handle into this process, and a tool answering from another one cannot be given it.
+
+**Progress is opt-in and observational.** When a call carries an enabled progress handle, the adapter
+sends `tools/call` with a progress token, subscribes for the duration of the call to that connection's
+notifications for the token, and maps each `notifications/progress` to a `Part::Data` whose media type
+is `application/json` and whose JSON object always holds `progress`, adding `total` and `message` only
+when the notification carried them. Each part carries the call's tool name and `call_id`, and never
+enters the returned `Content`, a `ToolResult`, a `Message` or a model request. Progress is best-effort:
+notifications that arrive before the subscription are held in a bounded queue, and a short bounded
+drain after the response lets notifications already dispatched by the client handler arrive; concurrent
+handler tasks can reorder them on a multi-thread runtime, and excess beyond the bounds or notifications
+for a settled call are dropped rather than held without limit. A call without a sink — `Registry::call`,
+`Registry::call_batch`, or a binding assembled without one — sends the same `tools/call` request without
+subscribing and discards any progress the server sent. The call's request timeout bounds the whole wait,
+and a timeout or a dropped call future sends the protocol's cancellation best-effort; progress already
+emitted before a failure or timeout is kept, and the subscription is dropped when the call settles.
+Each connection keeps its own progress hub, so a reconnected source cannot deliver a previous
+connection's progress to a new tool. The client answers no prompts, resources, sampling, roots or
+elicitation either — a client that answered those would be answering for the application.
 
 `rmcp` is therefore never in the core: it is a protocol client, so it is behind `dep:` and a feature,
 with its default feature set left off because that set includes `server`. A build that wants no MCP

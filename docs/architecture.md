@@ -96,14 +96,16 @@ Two rules keep the feature set from drifting:
   feature-gated crate is `src/tracing.rs`: it wraps the `tracing` crate so every `event!` and
   `span!` emits no event and evaluates no field when the feature is off, which is why the macro
   layer sits beside `lib.rs` rather than inside a capability.
-- **The tests run ten times**: with no features, with all of them, and then once for each of
+- **The tests run fifteen times**: with no features, with all of them, and then once for each of
   `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-remote`, `sandbox-serve`, `mcp`,
-  `tracing` and `router-lua`. A gate that runs only the full set cannot tell whether the core still
-  stands alone; the first run is the one that answers the claim above, and the eight single-feature
-  runs answer it for a feature no other run compiles by itself — every host, each half of the wire
-  on its own, the MCP source, a macro layer with two shapes, and the Lua policy whose feature
-  compiles a VM the core does not carry. `lint` and `doc` make the same ten runs, because a warning
-  and a broken link are properties of a feature set too.
+  `tracing`, `router-lua`, `openai`, `anthropic`, `dashscope`, `minimax` and `skill-directory`. A gate
+  that runs only the full set cannot tell whether the core still stands alone; the first run is the
+  one that answers the claim above, and the thirteen single-feature runs answer it for a feature no
+  other run compiles by itself — every host, each half of the wire on its own, the MCP source, a macro
+  layer with two shapes, the Lua policy whose feature compiles a VM the core does not carry, each
+  driver, and the directory index. `lint` and `doc` make the same fifteen runs, because a warning and
+  a broken link are properties of a feature set too; the macOS job also lints and documents the
+  Seatbelt host where it compiles.
 
 ## Modules
 

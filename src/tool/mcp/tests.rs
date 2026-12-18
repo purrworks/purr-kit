@@ -20,16 +20,17 @@
     reason = "a test asserts, so a panic is how it reports the failure"
 )]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    ListToolsResult, PaginatedRequestParams, Resource, ResourceContents, ServerCapabilities,
-    ServerConfig, Tool as ListedTool,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult,
+    CancelledNotificationParam, ContentBlock, ListToolsResult, PaginatedRequestParams,
+    ProgressNotificationParam, Resource, ResourceContents, ServerCapabilities, ServerConfig,
+    Tool as ListedTool,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{NotificationContext, RequestContext};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -40,7 +41,7 @@ use crate::error::ErrorKind;
 use crate::message::{
     Content, MediaSource, Part, PartKind, ToolArguments, ToolCall, ToolDefinition, ToolName,
 };
-use crate::tool::{CapSet, Mcp, Registry, Source};
+use crate::tool::{CapSet, Mcp, Registry, Source, ToolProgressSink};
 
 /// A server whose answers are the blocks this adapter has to map, and which counts what it was asked.
 ///
@@ -62,6 +63,12 @@ struct Server {
     call_delay: Option<Duration>,
     /// Whether a listing advertises a long cache TTL and public scope.
     cache_hint: bool,
+    /// Whether `tools/call` sends progress notifications for the request's progress token.
+    notify_progress: bool,
+    /// When non-zero, `tools/call` sends this many progress notifications before answering.
+    progress_burst: usize,
+    /// How many cancellation notifications arrived, so a test can see the protocol's cancel.
+    cancellations: Arc<AtomicU32>,
 }
 
 impl Server {
@@ -74,6 +81,9 @@ impl Server {
             list_delay: None,
             call_delay: None,
             cache_hint: false,
+            notify_progress: false,
+            progress_burst: 0,
+            cancellations: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -127,15 +137,55 @@ impl ServerHandler for Server {
         Ok(result)
     }
 
+    async fn on_cancelled(
+        &self,
+        _params: CancelledNotificationParam,
+        _context: NotificationContext<RoleServer>,
+    ) {
+        self.cancellations.fetch_add(1, Ordering::SeqCst);
+    }
+
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         if let Some(delay) = self.call_delay {
             tokio::time::sleep(delay).await;
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.notify_progress
+            && let Some(token) = context.meta.get_progress_token()
+        {
+            let _ = context
+                .peer
+                .notify_progress(
+                    ProgressNotificationParam::new(token.clone(), 1.0)
+                        .with_total(3.0)
+                        .with_message("working"),
+                )
+                .await;
+            let _ = context
+                .peer
+                .notify_progress(ProgressNotificationParam::new(token.clone(), 2.0))
+                .await;
+            let _ = context
+                .peer
+                .notify_progress(
+                    ProgressNotificationParam::new(token.clone(), 3.0).with_message("almost done"),
+                )
+                .await;
+        }
+        if self.progress_burst > 0
+            && let Some(token) = context.meta.get_progress_token()
+        {
+            for step in 1..=self.progress_burst {
+                let _ = context
+                    .peer
+                    .notify_progress(ProgressNotificationParam::new(token.clone(), step as f64))
+                    .await;
+            }
+        }
         let result = match request.name.as_ref() {
             "echo" => {
                 let text = request
@@ -448,6 +498,431 @@ async fn call_with(tool: &Arc<dyn crate::tool::Tool>, arguments: &str) -> crate:
     let binding = crate::tool::Binding::new(caps.view());
     tool.execute(binding, &ToolArguments::new(arguments).unwrap())
         .await
+}
+
+/// One progress part a sink received, with the context the binding attached.
+#[derive(Debug, Clone, PartialEq)]
+struct ProgressEvent {
+    tool: ToolName,
+    call_id: Option<String>,
+    part: Part,
+}
+
+/// A sink that records every progress part it is handed.
+#[derive(Default)]
+struct Recorder {
+    events: Mutex<Vec<ProgressEvent>>,
+}
+
+impl Recorder {
+    fn events(&self) -> Vec<ProgressEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl ToolProgressSink for Recorder {
+    fn report(&self, tool: &ToolName, call_id: Option<&str>, part: Part) {
+        self.events.lock().unwrap().push(ProgressEvent {
+            tool: tool.clone(),
+            call_id: call_id.map(str::to_owned),
+            part,
+        });
+    }
+}
+
+/// The three progress parts the server sends, with optional fields present and absent.
+fn progress_parts() -> Vec<Part> {
+    let data = |value: serde_json::Value| Part::Data {
+        media_type: Some("application/json".to_owned()),
+        value,
+    };
+    vec![
+        data(json!({"progress": 1.0, "total": 3.0, "message": "working"})),
+        data(json!({"progress": 2.0})),
+        data(json!({"progress": 3.0, "message": "almost done"})),
+    ]
+}
+
+/// Whether the connection's progress hub holds no subscription or buffered token.
+async fn progress_idle(source: &Mcp) -> bool {
+    let state = source.state.lock().await;
+    let (_, connection) = state.connection.as_ref().unwrap();
+    connection.progress().is_idle()
+}
+
+#[tokio::test]
+async fn mcp_progress_notifications_arrive_in_order_with_the_call_context() {
+    let connected = Connected::new(Server {
+        notify_progress: true,
+        ..Server::new()
+    });
+    let source = Arc::new(connected.source);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+    let echo = ToolName::new("echo").unwrap();
+    let arguments = ToolArguments::new(r#"{"text":"hello"}"#).unwrap();
+    let caps = CapSet::new();
+    let expected = progress_parts();
+
+    let recorder = Recorder::default();
+    let content = registry
+        .call_with_progress(&echo, &caps.view(), &arguments, &recorder)
+        .await
+        .unwrap();
+    assert_eq!(
+        content,
+        Content::text("hello"),
+        "progress never enters the returned content"
+    );
+    let events = recorder.events();
+    assert_eq!(events.len(), expected.len());
+    assert!(
+        events
+            .iter()
+            .all(|event| event.tool == echo && event.call_id.is_none()),
+        "each part carries the tool name and no call id for a single call: {events:?}"
+    );
+    assert_eq!(
+        events
+            .into_iter()
+            .map(|event| event.part)
+            .collect::<Vec<_>>(),
+        expected,
+        "notifications arrive in order with the documented JSON shape"
+    );
+    assert!(
+        progress_idle(&source).await,
+        "the completed call unsubscribed its progress token"
+    );
+
+    let batch_recorder = Recorder::default();
+    let results = registry
+        .call_batch_with_progress(
+            &[ToolCall {
+                id: "call-1".to_owned(),
+                name: echo.clone(),
+                arguments: arguments.clone(),
+            }],
+            &caps.view(),
+            &batch_recorder,
+        )
+        .await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].content, Content::text("hello"));
+    let events = batch_recorder.events();
+    assert_eq!(events.len(), expected.len());
+    assert!(
+        events
+            .iter()
+            .all(|event| event.tool == echo && event.call_id.as_deref() == Some("call-1")),
+        "a batch call carries its own id: {events:?}"
+    );
+    assert_eq!(
+        events
+            .into_iter()
+            .map(|event| event.part)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn a_call_without_a_sink_reports_no_progress_and_answers_normally() {
+    let connected = Connected::new(Server {
+        notify_progress: true,
+        ..Server::new()
+    });
+    let tools = connected.source.list().await.unwrap();
+    let echo = tools
+        .iter()
+        .find(|tool| tool.definition().name.as_str() == "echo")
+        .unwrap();
+
+    let content = call_with(echo, r#"{"text":"quiet"}"#).await.unwrap();
+    assert_eq!(content, Content::text("quiet"));
+    assert_eq!(connected.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        progress_idle(&connected.source).await,
+        "a call without a sink subscribes to no progress token"
+    );
+}
+
+#[tokio::test]
+async fn progress_received_before_a_failed_mcp_call_is_kept() {
+    let connected = Connected::new(Server {
+        notify_progress: true,
+        ..Server::new()
+    });
+    let mut registry = Registry::new();
+    registry.add_source(Arc::new(connected.source) as Arc<dyn Source>);
+    registry.refresh().await;
+    let recorder = Recorder::default();
+    let failing = ToolName::new("failing").unwrap();
+    let expected = progress_parts();
+
+    let error = registry
+        .call_with_progress(
+            &failing,
+            &CapSet::new().view(),
+            &ToolArguments::empty(),
+            &recorder,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Denied, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("tool"));
+    assert!(error.message.contains("it did not work"), "{error:?}");
+    let events = recorder.events();
+    assert_eq!(events.len(), expected.len());
+    assert!(
+        events
+            .iter()
+            .all(|event| event.tool == failing && event.call_id.is_none()),
+        "the progress before the failure carries the tool context: {events:?}"
+    );
+    assert_eq!(
+        events
+            .into_iter()
+            .map(|event| event.part)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn a_timed_out_mcp_call_with_a_sink_unsubscribes_and_keeps_the_existing_error() {
+    let server = Server {
+        call_delay: Some(Duration::from_secs(5)),
+        ..Server::new()
+    };
+    let cancellations = Arc::clone(&server.cancellations);
+    let Connected { source, server, .. } =
+        Connected::new(server).with_timeouts(Duration::from_secs(1), Duration::from_millis(50));
+    let source = Arc::new(source);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+    let recorder = Recorder::default();
+    let echo = ToolName::new("echo").unwrap();
+    let arguments = ToolArguments::new(r#"{"text":"slow"}"#).unwrap();
+
+    let started = std::time::Instant::now();
+    let error = registry
+        .call_with_progress(&echo, &CapSet::new().view(), &arguments, &recorder)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("tool"));
+    assert!(
+        error.message.contains("echo") && error.message.contains("did not answer within"),
+        "the timeout keeps the existing wording: {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the call was bounded by the request timeout"
+    );
+    assert!(recorder.events().is_empty(), "no progress was sent");
+    assert!(
+        progress_idle(&source).await,
+        "the timed-out call unsubscribed its progress token"
+    );
+    let mut cancelled = false;
+    for _ in 0..100 {
+        if cancellations.load(Ordering::SeqCst) > 0 {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        cancelled,
+        "the timed-out call sent the protocol's cancellation"
+    );
+    let mut server = server;
+    server.abort();
+    let _ = (&mut server).await;
+}
+
+#[test]
+fn a_contentless_or_meta_only_tool_result_matches_the_direct_path() {
+    use rmcp::model::{CustomResult, EmptyResult, ServerResult, TaskAckResult};
+    use rmcp::service::ServiceError;
+
+    assert_eq!(
+        super::tool::call_result(ServerResult::EmptyResult(EmptyResult {})).unwrap(),
+        CallToolResult::default()
+    );
+    assert_eq!(
+        super::tool::call_result(ServerResult::TaskAckResult(TaskAckResult::new())).unwrap(),
+        CallToolResult::default()
+    );
+    assert_eq!(
+        super::tool::call_result(ServerResult::CustomResult(CustomResult::new(
+            json!({"_meta": {}})
+        )))
+        .unwrap(),
+        CallToolResult::default()
+    );
+    assert!(matches!(
+        super::tool::call_result(ServerResult::CustomResult(CustomResult::new(
+            json!({"unexpected": true})
+        ))),
+        Err(ServiceError::UnexpectedResponse)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_progress_call_sends_cancellation_and_releases_the_subscription() {
+    let server = Server {
+        call_delay: Some(Duration::from_secs(5)),
+        ..Server::new()
+    };
+    let cancellations = Arc::clone(&server.cancellations);
+    let Connected {
+        source,
+        server: server_task,
+        ..
+    } = Connected::new(server).with_timeouts(Duration::from_secs(1), Duration::from_secs(30));
+    let source = Arc::new(source);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+    let recorder = Recorder::default();
+    let echo = ToolName::new("echo").unwrap();
+    let arguments = ToolArguments::new(r#"{"text":"slow"}"#).unwrap();
+
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(50),
+        registry.call_with_progress(&echo, &CapSet::new().view(), &arguments, &recorder),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "the outer deadline dropped the call future"
+    );
+    assert!(
+        recorder.events().is_empty(),
+        "no progress arrived before the drop"
+    );
+    let mut cancelled = false;
+    for _ in 0..100 {
+        if cancellations.load(Ordering::SeqCst) > 0 {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        cancelled,
+        "dropping the call sent the protocol's cancellation"
+    );
+    assert!(
+        progress_idle(&source).await,
+        "the dropped call unsubscribed its progress token"
+    );
+    server_task.abort();
+    let _ = server_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_connections_keep_their_progress_hubs_isolated() {
+    let first = Connected::new(Server {
+        notify_progress: true,
+        ..Server::new()
+    });
+    let second = Connected::new(Server {
+        notify_progress: true,
+        ..Server::new()
+    });
+    let first_source = Arc::new(first.source);
+    let second_source = Arc::new(second.source);
+    let mut first_registry = Registry::new();
+    first_registry.add_source(Arc::clone(&first_source) as Arc<dyn Source>);
+    first_registry.refresh().await;
+    let mut second_registry = Registry::new();
+    second_registry.add_source(Arc::clone(&second_source) as Arc<dyn Source>);
+    second_registry.refresh().await;
+    let first_recorder = Recorder::default();
+    let second_recorder = Recorder::default();
+    let echo = ToolName::new("echo").unwrap();
+    let first_args = ToolArguments::new(r#"{"text":"first"}"#).unwrap();
+    let second_args = ToolArguments::new(r#"{"text":"second"}"#).unwrap();
+    let first_caps = CapSet::new();
+    let second_caps = CapSet::new();
+    let first_view = first_caps.view();
+    let second_view = second_caps.view();
+
+    let (first_result, second_result) = tokio::join!(
+        first_registry.call_with_progress(&echo, &first_view, &first_args, &first_recorder),
+        second_registry.call_with_progress(&echo, &second_view, &second_args, &second_recorder),
+    );
+    assert_eq!(first_result.unwrap(), Content::text("first"));
+    assert_eq!(second_result.unwrap(), Content::text("second"));
+    assert_eq!(first_recorder.events().len(), progress_parts().len());
+    assert_eq!(second_recorder.events().len(), progress_parts().len());
+    assert_eq!(
+        first_recorder
+            .events()
+            .into_iter()
+            .map(|event| event.part)
+            .collect::<Vec<_>>(),
+        progress_parts(),
+        "the first sink only saw its own call"
+    );
+    assert_eq!(
+        second_recorder
+            .events()
+            .into_iter()
+            .map(|event| event.part)
+            .collect::<Vec<_>>(),
+        progress_parts(),
+        "the second sink only saw its own call"
+    );
+}
+
+#[test]
+fn progress_notification_mapping_keeps_the_required_progress_and_handles_optional_fields() {
+    use rmcp::model::{NumberOrString, ProgressToken};
+
+    let token = ProgressToken(NumberOrString::Number(1));
+    assert_eq!(
+        super::tool::progress_part(
+            ProgressNotificationParam::new(token.clone(), 0.5)
+                .with_total(2.0)
+                .with_message("halfway")
+        ),
+        Part::Data {
+            media_type: Some("application/json".to_owned()),
+            value: json!({"progress": 0.5, "total": 2.0, "message": "halfway"}),
+        }
+    );
+    assert_eq!(
+        super::tool::progress_part(ProgressNotificationParam::new(token.clone(), 1.0)),
+        Part::Data {
+            media_type: Some("application/json".to_owned()),
+            value: json!({"progress": 1.0}),
+        },
+        "optional fields are absent when the notification did not carry them"
+    );
+    assert_eq!(
+        super::tool::progress_part(
+            ProgressNotificationParam::new(token.clone(), 2.0).with_message("only message")
+        ),
+        Part::Data {
+            media_type: Some("application/json".to_owned()),
+            value: json!({"progress": 2.0, "message": "only message"}),
+        }
+    );
+    let non_finite = super::tool::progress_part(ProgressNotificationParam::new(token, f64::NAN));
+    assert_eq!(
+        non_finite,
+        Part::Data {
+            media_type: Some("application/json".to_owned()),
+            value: json!({"progress": null}),
+        },
+        "a non-finite float becomes null rather than panicking"
+    );
 }
 
 #[tokio::test]
@@ -797,6 +1272,34 @@ async fn an_http_listing_reconnects_to_a_second_server_behind_the_same_address()
         "the listing after the failure is the second server's"
     );
 
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn a_reconnected_http_source_gets_a_fresh_progress_hub() {
+    let first = serve(0, Server::new()).await;
+    let port = first.port;
+    let source = Mcp::http("served", first.url.clone());
+    assert_eq!(definitions(&source).await.len(), 4);
+    let before = {
+        let state = source.state.lock().await;
+        let (_, connection) = state.connection.as_ref().unwrap();
+        connection.progress()
+    };
+
+    first.stop().await;
+    let _ = listing_error(&source).await;
+    let second = serve(port, Server::new()).await;
+    assert_eq!(definitions(&source).await.len(), 4);
+    let after = {
+        let state = source.state.lock().await;
+        let (_, connection) = state.connection.as_ref().unwrap();
+        connection.progress()
+    };
+    assert!(
+        !before.shares_with(&after),
+        "a new connection must not reuse the previous connection's progress hub"
+    );
     second.stop().await;
 }
 
@@ -1595,4 +2098,72 @@ async fn a_session_expiry_is_reported_without_replay_and_the_next_refresh_reconn
         "the refresh after expiry reconnected"
     );
     endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn a_progress_burst_beyond_the_channel_capacity_is_delivered_without_blocking_the_response() {
+    let connected = Connected::new(Server {
+        progress_burst: 64,
+        ..Server::new()
+    });
+    let mut registry = Registry::new();
+    registry.add_source(Arc::new(connected.source) as Arc<dyn Source>);
+    registry.refresh().await;
+    let recorder = Recorder::default();
+    let echo = ToolName::new("echo").unwrap();
+    let arguments = ToolArguments::new(r#"{"text":"burst"}"#).unwrap();
+    let started = std::time::Instant::now();
+    let content = registry
+        .call_with_progress(&echo, &CapSet::new().view(), &arguments, &recorder)
+        .await
+        .unwrap();
+    assert_eq!(content, Content::text("burst"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let events = recorder.events();
+    assert_eq!(events.len(), 64, "every burst notification becomes a part");
+    let values: Vec<serde_json::Value> = events
+        .into_iter()
+        .map(|event| match event.part {
+            Part::Data { value, .. } => value,
+            other => panic!("unexpected part: {other:?}"),
+        })
+        .collect();
+    let expected: Vec<serde_json::Value> = (1..=64)
+        .map(|step| json!({"progress": step as f64}))
+        .collect();
+    assert_eq!(values, expected, "burst notifications arrive in order");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multi_thread_progress_burst_loses_no_notification() {
+    let connected = Connected::new(Server {
+        progress_burst: 128,
+        ..Server::new()
+    });
+    let mut registry = Registry::new();
+    registry.add_source(Arc::new(connected.source) as Arc<dyn Source>);
+    registry.refresh().await;
+    let recorder = Recorder::default();
+    let echo = ToolName::new("echo").unwrap();
+    let arguments = ToolArguments::new(r#"{"text":"burst"}"#).unwrap();
+    let content = registry
+        .call_with_progress(&echo, &CapSet::new().view(), &arguments, &recorder)
+        .await
+        .unwrap();
+    assert_eq!(content, Content::text("burst"));
+    let events = recorder.events();
+    assert_eq!(events.len(), 128, "every burst notification becomes a part");
+    let mut steps: Vec<u64> = events
+        .into_iter()
+        .map(|event| match event.part {
+            Part::Data { value, .. } => value["progress"].as_f64().unwrap() as u64,
+            other => panic!("unexpected part: {other:?}"),
+        })
+        .collect();
+    steps.sort_unstable();
+    assert_eq!(
+        steps,
+        (1..=128).collect::<Vec<_>>(),
+        "every burst notification is delivered once"
+    );
 }

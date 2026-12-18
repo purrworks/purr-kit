@@ -55,6 +55,19 @@
 //! error naming it rather than a part quietly skipped, because a dropped block reads to a model as
 //! "the tool returned nothing", which is the one answer a call must never invent.
 //!
+//! # Progress is opt-in
+//!
+//! A call whose binding carries a progress sink subscribes to the connection's `notifications/progress`
+//! notifications for the request's progress token while `tools/call` runs, and emits each one as a
+//! [`Part::Data`](crate::message::Part::Data) with `application/json` and keys `progress`, plus
+//! `total` and `message` when the server sent them. Early notifications are kept in a bounded queue
+//! until the call subscribes, and a bounded post-response drain lets notifications already spawned by
+//! the service arrive before the token is dropped; progress remains observational and best-effort
+//! (concurrent handler tasks may reorder it on a multi-thread runtime, and excess beyond the bounds
+//! is dropped rather than held without limit). Progress never enters the returned content, and a
+//! call without a sink sends the request without subscribing and discards any notifications. Each
+//! connection keeps its own progress hub so tokens from a previous connection cannot reach a new one.
+//!
 //! # What it does not do
 //!
 //! No prompts, no resources, no sampling, no roots and no server-initiated requests: a client that
@@ -64,6 +77,7 @@
 
 mod content;
 mod error;
+mod progress;
 #[cfg(test)]
 mod tests;
 mod tool;
@@ -80,6 +94,7 @@ use rmcp::service::Peer;
 use crate::error::Result;
 use crate::tracing::{Marked, event};
 
+use self::progress::ProgressHub;
 use self::tool::Remote;
 use self::transport::{Connection, Streams, Target, Timeouts};
 use super::{Source, Tool};
@@ -180,19 +195,21 @@ impl Mcp {
         }
     }
 
-    /// A live peer and its connection generation, if one is already connected.
-    async fn live_peer(&self) -> Option<(Peer<RoleClient>, u64)> {
+    /// A live peer, its progress hub and its connection generation, if one is already
+    /// connected.
+    async fn live_peer(&self) -> Option<(Peer<RoleClient>, ProgressHub, u64)> {
         let state = self.state.lock().await;
         let (id, connection) = state.connection.as_ref()?;
-        (!connection.is_lost()).then(|| (connection.peer(), *id))
+        (!connection.is_lost()).then(|| (connection.peer(), connection.progress(), *id))
     }
 
-    /// The peer of a live connection, connecting if there is none or the last one was lost.
+    /// The peer and progress hub of a live connection, connecting if there is none or the last
+    /// one was lost.
     ///
     /// The state lock is not held across the handshake: another operation reads a snapshot instead of
     /// waiting on the network. A separate gate serializes connection attempts so two listings do not
     /// start two servers; that wait and the handshake are both bounded by `timeouts.connect`.
-    async fn peer(&self) -> Result<(Peer<RoleClient>, u64)> {
+    async fn peer(&self) -> Result<(Peer<RoleClient>, ProgressHub, u64)> {
         if let Some(live) = self.live_peer().await {
             return Ok(live);
         }
@@ -222,6 +239,7 @@ impl Mcp {
                 .await
                 .map_err(|_| error::connect_timeout(&self.name, self.timeouts.connect))??;
         let peer = connection.peer();
+        let progress = connection.progress();
         // A handshake is slow, fallible and paid by whoever waits for it; `list` reports the tools it
         // produced and nothing about what reaching the server cost.
         event!(
@@ -233,7 +251,7 @@ impl Mcp {
         );
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         self.state.lock().await.connection = Some((id, connection));
-        Ok((peer, id))
+        Ok((peer, progress, id))
     }
 
     /// Drop one generation's connection, leaving a newer one alone.
@@ -259,7 +277,7 @@ impl Source for Mcp {
     }
 
     async fn list(&self) -> Result<Vec<Arc<dyn Tool>>> {
-        let (peer, id) = self.peer().await?;
+        let (peer, progress, id) = self.peer().await?;
         // rmcp's high-level list helper takes no per-request timeout option; dropping its future
         // sends the protocol's cancellation, so the bound wraps the whole listing here.
         let listed = match tokio::time::timeout(self.timeouts.request, peer.list_all_tools()).await
@@ -275,7 +293,12 @@ impl Source for Mcp {
         };
         let mut tools: Vec<Arc<dyn Tool>> = Vec::with_capacity(listed.len());
         for listed in listed {
-            tools.push(Arc::new(Remote::new(&peer, listed, self.timeouts.request)?));
+            tools.push(Arc::new(Remote::new(
+                &peer,
+                &progress,
+                listed,
+                self.timeouts.request,
+            )?));
         }
         Ok(tools)
     }

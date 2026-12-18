@@ -170,8 +170,19 @@ URI 变按 `MediaSource::Url` 走的 `File`——而结果里的 `structuredCont
 UTF-8 边界截断并加省略标记，媒体仍然只保留元数据而不是内联字节。
 
 一个来源列举的工具不声明任何能力，这个来源也不例外：能力是通向本进程的把手，而一个从别的进程回答的
-工具拿不到它。这个来源目前也不上报进度：协议里的 progress 通知还没有接入 `ToolProgressSink`，所以
-传给 `call_with_progress` 的 sink 不会收到它列出的工具发出的进度。这个客户端同样不回答 prompts、
+工具拿不到它。
+
+**进度是按需订阅且纯观测的。** 当一次调用携带启用的进度句柄时，适配器会在 `tools/call` 上带一个
+progress token，在调用期间订阅这条连接上该 token 的进度通知，并把每个 `notifications/progress` 映射
+成 `Part::Data`：媒体类型是 `application/json`，JSON 对象总有 `progress`，只在通知带有时才加
+`total` 和 `message`。每个 part 带上这次调用的工具名与 `call_id`，永不进入返回的 `Content`、
+`ToolResult`、`Message` 或模型请求。进度是尽力而为的：订阅建立之前到达的通知会进入有界队列，响应
+到达后会有一个短暂的有界排空来接收客户端 handler 已经分发的通知；并发 handler 任务在多线程运行时
+可能重排顺序，超过有界缓冲的通知以及调用结束之后到达的通知会被丢弃，而不是无限持有。没有 sink 的
+调用——`Registry::call`、`Registry::call_batch`，或没有接上 sink 的绑定——发送同样的 `tools/call`
+请求但不订阅，并丢弃服务器仍发来的进度。调用的请求超时约束整段等待，超时或丢弃 future 会以尽力而为
+的方式发送协议的取消；失败或超时之前已经发出的进度会保留，调用结束时会丢弃订阅。每条连接保有自己的
+进度 hub，所以重连后的来源不会把上一条连接的进度送到新工具。这个客户端同样不回答 prompts、
 resources、sampling、roots 和 elicitation——回答那些就是替应用回答了。
 
 因此 `rmcp` 永远不在核心里：它是一个协议客户端，所以藏在 `dep:` 和一个 feature 后面，并且关掉默认

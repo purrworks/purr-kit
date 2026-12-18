@@ -91,12 +91,13 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
   之外指名 feature 门后 crate 的唯一文件是 `src/tracing.rs`：
   `tracing.rs` 包住 `tracing` crate，让每条 `event!` 与 `span!` 在 feature 关闭时不发事件、也不对字段求值，
   所以这层宏放在 `lib.rs` 旁边，而不是某个能力内部。
-- **测试跑十遍**：不开任何 feature 一遍，全开一遍，然后 `sandbox-local`、`sandbox-bwrap`、
-  `sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp`、`tracing` 和 `router-lua` 各单独一遍。
-  只跑全集的检查无法回答核心是否还能独立成立；第一遍才是回答上面那句声明的那一遍，后八遍回答的是
-  另一个问题——单独编译某个 feature 时它是否成立：每个宿主、这条线的两半各自、MCP 来源、一个有两种
-  形态的宏层，以及一个会编译进核心不带 VM 的 Lua 策略。`lint` 与 `doc` 同样跑这十遍，因为警告和坏
-  链接也是某个 feature 集合的性质。
+- **测试跑十五遍**：不开任何 feature 一遍，全开一遍，然后 `sandbox-local`、`sandbox-bwrap`、
+  `sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp`、`tracing`、`router-lua`、`openai`、
+  `anthropic`、`dashscope`、`minimax` 和 `skill-directory` 各单独一遍。只跑全集的检查无法回答核心是否
+  还能独立成立；第一遍才是回答上面那句声明的那一遍，后十三遍回答的是另一个问题——单独编译某个 feature
+  时它是否成立：每个宿主、这条线的两半各自、MCP 来源、一个有两种形态的宏层、一个会编译进核心不带
+  VM 的 Lua 策略、每个驱动，以及目录索引。`lint` 与 `doc` 同样跑这十五遍，因为警告和坏链接也是某个
+  feature 集合的性质；macOS job 还会在 Seatbelt 宿主实际编译的平台上跑 lint 与 doc。
 
 ## 模块
 

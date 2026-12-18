@@ -14,11 +14,13 @@ use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use rmcp::RoleClient;
-use rmcp::ServiceExt;
-use rmcp::service::{ClientCacheConfig, Peer, RunningService};
+use rmcp::model::ProgressNotificationParam;
+use rmcp::service::{ClientCacheConfig, NotificationContext, Peer, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ClientHandler, RoleClient, ServiceExt};
+
+use super::progress::ProgressHub;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, Command};
 
@@ -88,13 +90,43 @@ impl Streams {
     }
 }
 
+/// The client handler for one connection, routing progress notifications to subscribed calls.
+///
+/// The hub lives with the connection rather than the source so a token cannot leak across a
+/// reconnect: a new connection gets a new handler and a new token space.
+struct Handler {
+    progress: ProgressHub,
+}
+
+impl Handler {
+    fn new() -> Self {
+        Self {
+            progress: ProgressHub::new(),
+        }
+    }
+
+    fn progress(&self) -> ProgressHub {
+        self.progress.clone()
+    }
+}
+
+impl ClientHandler for Handler {
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.progress.deliver(params).await;
+    }
+}
+
 /// One live connection: the client service that drives the wire, and the process behind it when there
 /// is one.
 ///
 /// The service is a task of its own, so holding it is what keeps the connection open; every tool a
 /// listing returns holds a [`Peer`] into it, and dropping the last of those does not end the service.
 pub(super) struct Connection {
-    service: RunningService<RoleClient, ()>,
+    service: RunningService<RoleClient, Handler>,
     child: Option<Child>,
 }
 
@@ -102,6 +134,11 @@ impl Connection {
     /// A handle into this connection, for one tool to answer through.
     pub(super) fn peer(&self) -> Peer<RoleClient> {
         self.service.peer().clone()
+    }
+
+    /// The progress hub for this connection, for a tool call to subscribe to its token.
+    pub(super) fn progress(&self) -> ProgressHub {
+        self.service.service().progress()
     }
 
     /// Whether the wire has gone: the service task ends when the transport does, and the peer's
@@ -205,12 +242,15 @@ impl Target {
                         return Err(absent());
                     }
                 };
-                let service = ().serve((stdout, stdin)).await.map_err(|error| {
-                    // The handshake failed, so the process is not a server for anything: it is killed
-                    // rather than left as a child of a connection that was never made.
-                    let _ = child.start_kill();
-                    error::connect(name, &error)
-                })?;
+                let service = Handler::new()
+                    .serve((stdout, stdin))
+                    .await
+                    .map_err(|error| {
+                        // The handshake failed, so the process is not a server for anything: it is killed
+                        // rather than left as a child of a connection that was never made.
+                        let _ = child.start_kill();
+                        error::connect(name, &error)
+                    })?;
                 Ok(finish(service, Some(child)).await)
             }
             Self::Streams(streams) => {
@@ -224,20 +264,20 @@ impl Target {
                     )
                     .at("mcp"));
                 };
-                let service =
-                    ().serve((reader, writer))
-                        .await
-                        .map_err(|error| error::connect(name, &error))?;
+                let service = Handler::new()
+                    .serve((reader, writer))
+                    .await
+                    .map_err(|error| error::connect(name, &error))?;
                 Ok(finish(service, None).await)
             }
             Self::Http(url) => {
                 install_provider();
                 let config = StreamableHttpClientTransportConfig::with_uri(url.clone())
                     .reinit_on_expired_session(false);
-                let service =
-                    ().serve(StreamableHttpClientTransport::from_config(config))
-                        .await
-                        .map_err(|error| error::connect(name, &error))?;
+                let service = Handler::new()
+                    .serve(StreamableHttpClientTransport::from_config(config))
+                    .await
+                    .map_err(|error| error::connect(name, &error))?;
                 Ok(finish(service, None).await)
             }
         }
@@ -245,7 +285,7 @@ impl Target {
 }
 
 /// Finish one connection: this source asks the server each time, so rmcp's response cache is off.
-async fn finish(service: RunningService<RoleClient, ()>, child: Option<Child>) -> Connection {
+async fn finish(service: RunningService<RoleClient, Handler>, child: Option<Child>) -> Connection {
     service
         .peer()
         .set_response_cache_config(ClientCacheConfig::disabled())

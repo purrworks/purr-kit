@@ -99,7 +99,7 @@ feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也�
 ## 示例
 
 `examples/` 下的每个目录都是一个程序，各自带 README。检查会编译每一个目标，`make examples`
-还会实际运行 `tools`、`skills` 和 `persona`，因为它们不需要密钥或网络。需要真实密钥或外部安装包
+还会实际运行 `tools`、`router`、`skills` 和 `persona`，因为它们不需要密钥或网络。需要真实密钥或外部安装包
 的示例只编译，不在检查中运行。
 
 | 示例                     | 命令                                                                                                                                  | 展示什么                                                                                                                                                                      |
@@ -109,6 +109,7 @@ feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也�
 | `dashscope`              | `cargo run --example dashscope --features dashscope`                                                                                  | 各自独立的调用：文本、工具往返、流式回答、原生多候选、内联图片回合、向量、生成图片、TTS 与 ASR；需要真实密钥。                                                                |
 | `minimax`                | `cargo run --example minimax --features minimax`                                                                                      | 一张整段和一张流式的 H3 图片，以及一段整段和一段流式的 T2A 语音（带字幕）；需要真实密钥。                                                                                     |
 | `persona`                | `cargo run --example persona --features sandbox-local,skill-directory`                                                                | 验收示例：一个 persona、三个应用侧工具和一个四步循环，跑在脚本化的 provider 上，不需要密钥也不需要网络。                                                                      |
+| `router`                 | `cargo run --example router`                                                                                                          | 混合 provider 的脚本化路由示例：目标别名、按 provider 投影 options，以及应用自己负责的 fallback。                                                                             |
 | `serve` + `serve-client` | `cargo run --example serve --features sandbox-local,sandbox-serve`，然后 `cargo run --example serve-client --features sandbox-remote` | 一个通过 Unix socket 作答的沙箱，每条连接一种身份；以及一个客户端：打开边界，在上面跑一个会话。给客户端加 `-- --confined`，就是要求服务端宿主必须守住一条边界——守不住就拒绝。 |
 | `skills`                 | `cargo run --example skills --features skill-directory`                                                                               | 一个装着 `SKILL.md` 的目录读成目录册：名字、描述、警告，以及每段正文在哪。                                                                                                    |
 | `tools`                  | `cargo run --example tools`                                                                                                           | 两个工具和一个注册表，不用任何 feature：类型声明的能力、装配时发现的缺口、把失败的调用变成 `is_error` 内容，以及通过 sink 上报的进度。                                        |
