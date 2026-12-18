@@ -24,19 +24,70 @@ pub struct RouteTarget {
     pub capabilities: Capabilities,
 }
 
-impl RouteTarget {
+/// The exact-hint keys of one target, normalised once when it is registered.
+///
+/// A target is named by its alias, its full `vendor/name` reference and its model id half. All three
+/// are trimmed and case-folded here rather than on every dispatch, so matching a hint over the table
+/// allocates nothing per target.
+#[derive(Debug)]
+pub(super) struct HintKeys {
+    name: String,
+    reference: String,
+    model: String,
+}
+
+impl HintKeys {
+    /// Normalise a target's three exact-hint keys.
+    pub(super) fn new(target: &RouteTarget) -> Self {
+        Self {
+            name: normalise(&target.name),
+            reference: normalise(target.model.as_str()),
+            model: normalise(target.model.name()),
+        }
+    }
+
+    /// The normalised name key, for checking that no two targets claim one alias.
+    pub(super) fn name_key(&self) -> &str {
+        &self.name
+    }
+
     /// Whether an exact hint names this target.
     ///
     /// The comparison is trimmed and case-folded so an alias, a full `vendor/name` reference and the
     /// model id half reach the same target regardless of how the caller spelled them.
-    pub(super) fn matches_hint(&self, hint: &str) -> bool {
-        let hint = normalise(hint);
-        if hint.is_empty() {
-            return false;
+    pub(super) fn matches(&self, hint: &Hint<'_>) -> bool {
+        hint.matches(&self.name) || hint.matches(&self.reference) || hint.matches(&self.model)
+    }
+}
+
+/// One exact hint prepared for comparison against the whole table.
+///
+/// ASCII is folded without allocating, which covers every model reference and alias in normal use;
+/// non-ASCII text folds once here, not once per target field, and follows the same `to_lowercase`
+/// rule registration used.
+pub(super) struct Hint<'a> {
+    trimmed: &'a str,
+    folded: Option<String>,
+}
+
+impl<'a> Hint<'a> {
+    /// Prepare a raw model hint.
+    pub(super) fn new(hint: &'a str) -> Self {
+        let trimmed = hint.trim();
+        Self {
+            trimmed,
+            folded: (!trimmed.is_ascii()).then(|| trimmed.to_lowercase()),
         }
-        normalise(&self.name) == hint
-            || normalise(self.model.as_str()) == hint
-            || normalise(self.model.name()) == hint
+    }
+
+    /// Whether one normalised key equals this hint.
+    fn matches(&self, key: &str) -> bool {
+        match &self.folded {
+            Some(folded) => folded == key,
+            None => {
+                !self.trimmed.is_empty() && key.is_ascii() && self.trimmed.eq_ignore_ascii_case(key)
+            }
+        }
     }
 }
 
@@ -89,6 +140,6 @@ pub struct RouteDecision {
 }
 
 /// Fold text to the form exact hints compare in.
-pub(super) fn normalise(text: &str) -> String {
+fn normalise(text: &str) -> String {
     text.trim().to_lowercase()
 }

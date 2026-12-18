@@ -45,8 +45,8 @@ A build on the wrong platform carries no host rather than one that refuses every
 
 `sandbox-serve` is the endpoint half rather than a host: it compiles the HTTP/1.1 server a
 `sandbox-remote` host connects to, so a build that only calls models does not carry one. `tracing`
-enables no implementation; it turns this crate's own events on, and a build without it expands every
-one of them to nothing.
+enables no implementation; it turns this crate's own events on, and a build without it emits none of
+them, evaluates none of their fields and reads no clock for them.
 
 ## The modules
 
@@ -59,7 +59,7 @@ one of them to nothing.
 | `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`, `CapabilitySlot`: the half that executes. `Progress`, `ToolProgressSink`: parts a tool reports while it runs, outside the conversation. `ToolIndex`, `Lexical`: finding one in a catalogue too big for a prompt. `Source`, `Refresh`: where those tools come from. `Described`: a tool whose description the caller writes. `Mcp`: an MCP server as one of those sources, behind the `mcp` feature. |
 | `search`    | `Query`, `Document`, `Bm25`: a question, a thing to rank, and Okapi BM25 over a name and a description.                                                                                                                                                                                                                                                                                                                                      |
 | `skill`     | `Skill`, `SkillName`, `SkillMeta`, `SkillIndex`, `Sources`: small, discoverable instructions.                                                                                                                                                                                                                                                                                                                                                |
-| `tracing`   | The telemetry layer, crate-internal: the `event!` and `span!` macros, and the three rules that decide what may be one. Empty unless the `tracing` feature is on.                                                                                                                                                                                                                                                                             |
+| `tracing`   | The telemetry layer, crate-internal: the `event!` and `span!` macros, and the three rules that decide what may be one. Disabled unless the `tracing` feature is on: no event, a unit span and no field evaluated.                                                                                                                                                                                                                            |
 
 Dependencies point one way:
 

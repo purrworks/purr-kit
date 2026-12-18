@@ -43,7 +43,7 @@
 
 `sandbox-serve` 是端点那一半，不是宿主：它编译的是 `sandbox-remote` 连过去的那台 HTTP/1.1
 服务器，所以只调模型的构建不会背上一个服务器。`tracing` 不启用任何实现；它打开这个 crate
-对自己工作发出的事件，没有它时每一条都展开成空。
+对自己工作发出的事件，没有它时不发事件、不对字段求值，也不为它们读时钟。
 
 ## 模块
 
@@ -56,7 +56,7 @@
 | `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`、`CapabilitySlot`：真正执行的那一半。`Progress`、`ToolProgressSink`：工具运行时上报的 `Part`，不进入对话。`ToolIndex`、`Lexical`：目录大到放不进 prompt 时怎么找一个。`Source`、`Refresh`：这些工具从哪来。`Described`：描述由调用方自己写的工具。`Mcp`：一个作为来源的 MCP 服务器，藏在 `mcp` feature 后面。 |
 | `search`    | `Query`、`Document`、`Bm25`：一个问题、一个待排序的东西，以及名字与描述上的 Okapi BM25。                                                                                                                                                                                                                                                              |
 | `skill`     | `Skill`、`SkillName`、`SkillMeta`、`SkillIndex`、`Sources`：小而可发现的说明。                                                                                                                                                                                                                                                                        |
-| `tracing`   | 遥测层，crate 内部使用：`event!` 与 `span!` 两个宏，以及决定什么能成为一条事件的三条规则。`tracing` 特性关闭时为空。                                                                                                                                                                                                                                  |
+| `tracing`   | 遥测层，crate 内部使用：`event!` 与 `span!` 两个宏，以及决定什么能成为一条事件的三条规则。`tracing` 特性关闭时不发事件、返回单位 span，且不对字段求值。                                                                                                                                                                                               |
 
 依赖只有一个方向：
 

@@ -140,10 +140,12 @@ impl Capabilities {
 
     /// Whether it declares one output content kind.
     ///
-    /// Reads the declared `outputs` only: an empty list declares none.
+    /// Reads the declared `outputs` only: an empty list declares none. A duplicate in the list says
+    /// nothing extra about membership, so this checks the list directly rather than allocating its
+    /// deduplicated form for a single lookup.
     #[must_use]
     pub fn can(&self, kind: PartKind) -> bool {
-        self.effective_outputs().contains(&kind)
+        self.outputs.contains(&kind)
     }
 
     /// Whether it serves one call kind.
@@ -261,6 +263,26 @@ mod tests {
         assert!(capabilities.can(PartKind::Text));
         assert!(capabilities.can(PartKind::ToolCall));
         assert!(!capabilities.can(PartKind::Audio));
+    }
+
+    #[test]
+    fn output_membership_ignores_duplicates_and_undeclared_kinds() {
+        let capabilities = Capabilities {
+            outputs: vec![PartKind::Text, PartKind::Text, PartKind::Image],
+            ..Capabilities::default()
+        };
+        assert!(capabilities.can(PartKind::Text));
+        assert!(capabilities.can(PartKind::Image));
+        assert!(!capabilities.can(PartKind::Audio));
+        assert!(!capabilities.can(PartKind::ToolCall));
+
+        let empty = Capabilities {
+            outputs: Vec::new(),
+            ..Capabilities::default()
+        };
+        for kind in PartKind::all() {
+            assert!(!empty.can(*kind), "{kind:?} must stay undeclared");
+        }
     }
 
     #[test]

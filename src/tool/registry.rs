@@ -315,7 +315,6 @@ impl Registry {
     #[must_use]
     pub fn status(&self) -> Vec<SourceStatus> {
         let snapshot = self.snapshot();
-        let served = serving(&self.local, &snapshot);
         self.sources
             .iter()
             .enumerate()
@@ -325,7 +324,11 @@ impl Registry {
                     source: entry
                         .map_or_else(|| source.name().to_owned(), |entry| entry.source.clone()),
                     listing: entry.map_or(Listing::Never, |entry| entry.listing.clone()),
-                    tools: served
+                    // The snapshot's index already merged collisions in source order and only holds
+                    // tools a source owns; the process's own tools cannot change a source's count, so
+                    // counting the snapshot directly avoids cloning the whole serving map here.
+                    tools: snapshot
+                        .served
                         .values()
                         .filter(|(owner, _)| *owner == Owner::Source(index))
                         .count(),

@@ -59,10 +59,16 @@ pub(crate) struct ReadMedia {
 /// fetches.
 pub(crate) fn wire_string(source: &MediaSource) -> String {
     match source {
-        MediaSource::Inline { media_type, bytes } => format!(
-            "data:{media_type};base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        ),
+        MediaSource::Inline { media_type, bytes } => {
+            let mut uri = String::with_capacity(
+                "data:;base64,".len() + media_type.len() + bytes.len().div_ceil(3) * 4,
+            );
+            uri.push_str("data:");
+            uri.push_str(media_type);
+            uri.push_str(";base64,");
+            base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut uri);
+            uri
+        }
         MediaSource::Url { url, .. } => url.clone(),
     }
 }
@@ -133,6 +139,19 @@ fn from_object(object: &Map<String, Value>, kind: MediaKind, at: &str) -> Result
             .at(at));
         }
     }
+    read_object(object, kind, at)
+}
+
+/// One object's media fields, with the caller having already checked its other keys.
+///
+/// The speech wire carries metadata beside its media fields and refuses unknown keys itself, so it
+/// validates the whole object once and decodes these fields without copying a large payload into a
+/// filtered object first.
+pub(crate) fn read_object(
+    object: &Map<String, Value>,
+    kind: MediaKind,
+    at: &str,
+) -> Result<ReadMedia> {
     if let Some(Value::String(url)) = object.get("url")
         && url.is_empty()
     {
@@ -300,6 +319,46 @@ mod tests {
             url: "https://example.com/a.png".to_owned(),
         };
         assert_eq!(wire_string(&url), "https://example.com/a.png");
+    }
+
+    #[test]
+    fn an_inline_data_uri_keeps_its_padding_for_every_byte_remainder() {
+        for (bytes, encoded) in [
+            (Vec::new(), ""),
+            (vec![0x66], "Zg=="),
+            (vec![0x66, 0x6f], "Zm8="),
+            (vec![0x66, 0x6f, 0x6f], "Zm9v"),
+            (vec![0xfb, 0xff, 0xbf], "+/+/"),
+        ] {
+            let inline = MediaSource::Inline {
+                media_type: "image/png".to_owned(),
+                bytes,
+            };
+            assert_eq!(
+                wire_string(&inline),
+                format!("data:image/png;base64,{encoded}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_validated_object_decodes_its_media_fields_without_a_filtered_copy() {
+        let value = json!({
+            "data": "AQID",
+            "format": "wav",
+            "id": "audio-1",
+            "words": [{"word": "hi"}],
+        });
+        let media =
+            read_object(value.as_object().unwrap(), MediaKind::Audio, "output.audio").unwrap();
+        assert_eq!(
+            media.source,
+            MediaSource::Inline {
+                media_type: "audio/*".to_owned(),
+                bytes: vec![1, 2, 3],
+            }
+        );
+        assert_eq!(media.format.as_deref(), Some("wav"));
     }
 
     #[test]

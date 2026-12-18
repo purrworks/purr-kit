@@ -1140,6 +1140,123 @@ fn registration_refuses_bad_providers_targets_and_duplicates() {
 }
 
 #[tokio::test]
+async fn many_targets_registered_before_a_query_rank_and_filter_from_the_lazy_index() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    for index in 0..32 {
+        let model = format!("vendor/model-{index:02}");
+        let name = format!("alias-{index:02}");
+        let description = if index % 2 == 0 {
+            "even descriptor"
+        } else {
+            "odd descriptor"
+        };
+        let capabilities = if index == 31 {
+            Capabilities {
+                operations: vec![Operation::Embed],
+                embedding_dimensions: Some(4),
+                ..Capabilities::default()
+            }
+        } else {
+            Capabilities::default()
+        };
+        router
+            .register_target(target_with(
+                "primary",
+                &model,
+                &name,
+                description,
+                capabilities,
+            ))
+            .unwrap();
+    }
+
+    let response = router.generate("even descriptor", request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/model-00").unwrap());
+    let response = router.generate("odd descriptor", request()).await.unwrap();
+    assert_eq!(
+        response.model,
+        ModelRef::new("vendor/model-01").unwrap(),
+        "equal scores keep registration order"
+    );
+
+    let error = router.embed("alias-00", embed_request()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("capabilities"));
+
+    let response = router.embed("model-31", embed_request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/model-31").unwrap());
+    assert_eq!(
+        calls_of(&calls),
+        vec![
+            Call::Generate(ModelRef::new("vendor/model-00").unwrap()),
+            Call::Generate(ModelRef::new("vendor/model-01").unwrap()),
+            Call::Embed(ModelRef::new("vendor/model-31").unwrap()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_target_registered_after_a_query_joins_the_rebuilt_index() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    router
+        .register_target(target("primary", "vendor/alpha", "alpha", "first model"))
+        .unwrap();
+    let response = router.generate("first model", request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/alpha").unwrap());
+
+    router
+        .register_target(target("primary", "vendor/beta", "beta", "second model"))
+        .unwrap();
+    let response = router.generate("second model", request()).await.unwrap();
+    assert_eq!(
+        response.model,
+        ModelRef::new("vendor/beta").unwrap(),
+        "the target registered after the first query must be in the rebuilt index"
+    );
+    let response = router.generate("alpha", request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/alpha").unwrap());
+    assert_eq!(
+        calls_of(&calls),
+        vec![
+            Call::Generate(ModelRef::new("vendor/alpha").unwrap()),
+            Call::Generate(ModelRef::new("vendor/beta").unwrap()),
+            Call::Generate(ModelRef::new("vendor/alpha").unwrap()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_exact_hint_folds_non_ascii_case_and_whitespace() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    router
+        .register_target(target(
+            "primary",
+            "vendor/overlay",
+            "ÜberModell",
+            "a model with a non-ascii alias",
+        ))
+        .unwrap();
+    let response = router.generate("  übermodell  ", request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/overlay").unwrap());
+    assert_eq!(
+        calls_of(&calls),
+        vec![Call::Generate(ModelRef::new("vendor/overlay").unwrap())]
+    );
+}
+
+#[tokio::test]
 async fn a_classifier_runs_before_the_policy_and_its_result_reaches_the_policy() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mut router = Router::new();

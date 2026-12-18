@@ -89,8 +89,8 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
   目录名说明了那里的代码**为什么**被允许这么做：它在绑定 crate 之外的东西。`serde`、`serde_json`、
   `async-trait` 不是这条规则的例外——它们是核心永远带着的三个 crate，规则管的是其余那些。这些目录
   之外指名 feature 门后 crate 的唯一文件是 `src/tracing.rs`：
-  `tracing.rs` 包住 `tracing` crate，让每条 `event!` 与 `span!` 在 feature 关闭时展开为空，所以这层宏放在
-  `lib.rs` 旁边，而不是某个能力内部。
+  `tracing.rs` 包住 `tracing` crate，让每条 `event!` 与 `span!` 在 feature 关闭时不发事件、也不对字段求值，
+  所以这层宏放在 `lib.rs` 旁边，而不是某个能力内部。
 - **测试跑十遍**：不开任何 feature 一遍，全开一遍，然后 `sandbox-local`、`sandbox-bwrap`、
   `sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp`、`tracing` 和 `router-lua` 各单独一遍。
   只跑全集的检查无法回答核心是否还能独立成立；第一遍才是回答上面那句声明的那一遍，后八遍回答的是
@@ -221,6 +221,10 @@ error ← message ← inference ← tool
 `ToolDefinition` 和 `ToolName` 放在 `message` 里。定义不是消息，但两者都是模型读的输入。
 放在这里还避免了一个循环依赖：`inference` 需要 `ToolDefinition`，而工具可能会调模型，
 如果从 `tool` 里指名它，两个模块就会互相依赖。
+
+`MediaSource::Inline` 把 `bytes` 序列化为带 padding 的 RFC 4648 base64 字符串，而不是 JSON 的字节
+数字数组：数字数组在线上每个字节要占三到四个字符，而媒体载荷正是消息里最大的字段。核心自己编解码这
+一个字段并严格校验，因此这套紧凑表示不会给驱动层以下增加依赖。
 
 ## 依赖只向下
 

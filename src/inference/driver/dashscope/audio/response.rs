@@ -3,7 +3,7 @@
 //! Bytes win over a URL when both are present: the URL is another way to reach the same clip, not a
 //! second clip. A URL alone is returned as a URL and warned about, because the signed link expires.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::dashscope::media::{self, MediaKind};
@@ -111,7 +111,7 @@ pub(crate) fn read_audio(
             })
         }
         Value::Object(object) => {
-            let media_value = media_value(value, at)?;
+            validate_audio_object(object, at)?;
             let data = object
                 .get("data")
                 .or_else(|| object.get("b64_json"))
@@ -140,7 +140,7 @@ pub(crate) fn read_audio(
             if data.is_none() && url.is_none() {
                 return Ok(SpeechAudio::None);
             }
-            let media = media::read(&media_value, MediaKind::Audio, at)?;
+            let media = media::read_object(object, MediaKind::Audio, at)?;
             Ok(match media.source {
                 MediaSource::Inline { media_type, bytes } => SpeechAudio::Inline {
                     media_type,
@@ -290,34 +290,22 @@ pub(crate) fn assemble(
     })
 }
 
-/// The media fields of an audio object, without the operation's metadata.
-pub(crate) fn media_value(value: &Value, at: &str) -> Result<Value> {
-    match value {
-        Value::Object(object) => {
-            let mut media = serde_json::Map::new();
-            for (key, field) in object {
-                match key.as_str() {
-                    "url" | "data" | "b64_json" | "format" | "media_type" | "id" | "expires_at"
-                    | "words" | "word_timestamps" | "sample_rate" | "bit_rate" | "duration" => {}
-                    other => {
-                        return Err(Error::new(
-                            ErrorKind::Unusable,
-                            format!("an audio object carries a {other:?} field this driver does not read"),
-                        )
-                        .at(at));
-                    }
-                }
-                if matches!(
-                    key.as_str(),
-                    "url" | "data" | "b64_json" | "format" | "media_type"
-                ) {
-                    media.insert(key.to_owned(), field.clone());
-                }
+/// Reject an audio object field this driver does not read, before its media is decoded.
+fn validate_audio_object(object: &Map<String, Value>, at: &str) -> Result<()> {
+    for key in object.keys() {
+        match key.as_str() {
+            "url" | "data" | "b64_json" | "format" | "media_type" | "id" | "expires_at"
+            | "words" | "word_timestamps" | "sample_rate" | "bit_rate" | "duration" => {}
+            other => {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    format!("an audio object carries a {other:?} field this driver does not read"),
+                )
+                .at(at));
             }
-            Ok(Value::Object(media))
         }
-        other => Ok(other.clone()),
     }
+    Ok(())
 }
 
 /// The audio object and where it was found.
@@ -506,12 +494,59 @@ mod tests {
             json!({"url": ""}),
             json!({"data": "", "url": ""}),
             json!({"b64_json": "", "url": ""}),
+            json!({"data": "AQID", "url": ""}),
         ] {
             let body = json!({"output": {"audio": audio}, "usage": {"characters": 2}});
             let error = parse(&body, "dashscope", &requested(), None, false).unwrap_err();
             assert_eq!(error.kind, ErrorKind::Unusable, "{audio}");
             assert_eq!(error.field.as_deref(), Some("output.audio"));
         }
+    }
+
+    #[test]
+    fn an_audio_object_field_this_driver_does_not_read_is_refused_rather_than_dropped() {
+        let body = json!({
+            "output": {"audio": {"data": "AQID", "format": "wav", "alt": "a cat"}},
+            "usage": {"characters": 2}
+        });
+        let error = parse(&body, "dashscope", &requested(), None, false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("output.audio"));
+        assert!(error.message.contains("alt"), "{error:?}");
+    }
+
+    #[test]
+    fn known_audio_metadata_stays_outside_the_decoded_media() {
+        let body = json!({
+            "output": {"audio": {
+                "b64_json": "AQID",
+                "format": "wav",
+                "id": "audio-1",
+                "expires_at": 1_700_000_000,
+                "words": [{"word": "hi", "start": 0, "end": 10}],
+                "sample_rate": 24_000,
+                "bit_rate": 128_000,
+                "duration": 1
+            }},
+            "usage": {"characters": 2}
+        });
+        let answer = parse(&body, "dashscope", &requested(), None, true).unwrap();
+        assert!(matches!(
+            &answer.message.content.0[0],
+            Part::Audio {
+                source: MediaSource::Inline { bytes, media_type },
+                format: Some(format),
+                ..
+            } if bytes == &[1, 2, 3] && media_type == "audio/wav" && format == "wav"
+        ));
+        assert!(matches!(
+            &answer.message.content.0[1],
+            Part::Data { value, .. } if value.as_array().is_some_and(|words| words.len() == 1)
+        ));
+        assert_eq!(
+            answer.outcome.receipt.response_id.as_deref(),
+            Some("audio-1")
+        );
     }
 
     #[test]

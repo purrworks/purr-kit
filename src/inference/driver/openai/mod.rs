@@ -361,13 +361,7 @@ impl Driver {
         }
         // The endpoint's own default container is mp3, so a call that named none is read as one.
         let format = options.response_format.unwrap_or(AudioResponseFormat::Mp3);
-        audio::speech(
-            &bytes,
-            format,
-            &prepared.model,
-            request_id,
-            &prepared.prompt,
-        )
+        audio::speech(bytes, format, &prepared.model, request_id, &prepared.prompt)
     }
 
     /// One `POST /audio/transcriptions`, whole.
@@ -426,7 +420,7 @@ impl Driver {
             )
             .at("body")
         })?;
-        audio::transcription(&body, &prepared.model, request_id)
+        audio::transcription(body, &prepared.model, request_id)
     }
 
     /// One `POST /responses`, whole.

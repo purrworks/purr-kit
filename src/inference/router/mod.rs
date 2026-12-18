@@ -62,8 +62,8 @@ pub use route::{RouteCandidate, RouteDecision, RouteTarget};
 /// A table of registered providers and route targets, plus the optional classifier and policy.
 ///
 /// The router is immutable once assembled: [`Router::generate`], [`Router::generate_stream`],
-/// [`Router::embed`] and [`Router::decide`] all take `&self`, and the model table is snapshotted into
-/// the BM25 index when a target is registered.
+/// [`Router::embed`] and [`Router::decide`] all take `&self`, and the model table builds its BM25
+/// index lazily on the first query and discards it when another target is registered.
 pub struct Router {
     providers: HashMap<String, Arc<Provider>>,
     routes: index::ModelTable,
@@ -129,7 +129,7 @@ impl Router {
         Ok(())
     }
 
-    /// Register a route target and rebuild the model table's BM25 index.
+    /// Register a route target and invalidate the model table's BM25 index.
     ///
     /// The provider named by the target must already be registered. Two targets cannot share a
     /// `(provider, model)` pair or a name compared case-insensitively, so an exact hint that names a
@@ -241,13 +241,17 @@ impl Router {
         operation: Option<Operation>,
         request: RoutingRequest<'_>,
     ) -> Result<(Arc<Provider>, ModelRef)> {
-        let candidates = self.routes.candidates(model_hint);
+        // Only a policy (or the classifier feeding it) reads the candidate table. Without one the
+        // default path works from ranked indices and target references directly, so an unconfigured
+        // router does not clone every target into a candidate on each call.
+        let ranked = self.policy.as_ref().map(|_| self.routes.ranked(model_hint));
+        let candidates = ranked.as_ref().map(|ranked| self.routes.candidates(ranked));
 
-        let classification = match (&self.classifier, &self.policy) {
-            (Some(classifier), Some(_)) => {
+        let classification = match (&self.classifier, &self.policy, &candidates) {
+            (Some(classifier), Some(_), Some(candidates)) => {
                 let context = ClassificationContext {
                     model_hint,
-                    candidates: &candidates,
+                    candidates,
                     request,
                 };
                 Some(classifier.classify(&context).await?)
@@ -255,24 +259,24 @@ impl Router {
             _ => None,
         };
 
-        let chosen = match &self.policy {
-            Some(policy) => {
+        let chosen = match (&self.policy, &candidates) {
+            (Some(policy), Some(candidates)) => {
                 let context = RouteContext {
                     model_hint,
                     operation,
-                    candidates: &candidates,
+                    candidates,
                     classification: classification.as_ref(),
                 };
                 policy.choose(&context)?
             }
-            None => None,
+            _ => None,
         };
 
         let decision = match chosen {
             Some(decision) => decision,
             None => self
                 .routes
-                .default_decision(model_hint, &candidates, operation)?,
+                .default_decision(model_hint, ranked.as_deref(), operation)?,
         };
         self.validate_decision(decision, operation)
     }

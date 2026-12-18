@@ -7,6 +7,10 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- **Breaking:** `MediaSource::Inline.bytes` serializes as a padded RFC 4648 base64 string instead of
+  a JSON array of byte values, and deserialization accepts only that string. The core encodes and
+  strictly decodes the field itself, so the compact form adds no dependency; persisted messages that
+  carry numeric arrays must be re-encoded.
 - **Breaking:** `Usage::fold` returns `Result<Usage>` and refuses prices that cannot be added — a
   currency or scale mismatch, or units that overflow `i64` — rather than silently dropping the cost.
   `Usage::add_meter` keeps a work meter only when both sides reported it, and `Usage::validate`

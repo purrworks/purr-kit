@@ -94,8 +94,8 @@ Two rules keep the feature set from drifting:
   `async-trait` are not exceptions to this — they are the three crates the core always has,
   and the rule is about the rest. The one file outside those directories that names a
   feature-gated crate is `src/tracing.rs`: it wraps the `tracing` crate so every `event!` and
-  `span!` expands to nothing when the feature is off, which is why the macro layer sits beside
-  `lib.rs` rather than inside a capability.
+  `span!` emits no event and evaluates no field when the feature is off, which is why the macro
+  layer sits beside `lib.rs` rather than inside a capability.
 - **The tests run ten times**: with no features, with all of them, and then once for each of
   `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-remote`, `sandbox-serve`, `mcp`,
   `tracing` and `router-lua`. A gate that runs only the full set cannot tell whether the core still
@@ -309,6 +309,11 @@ where the code states it: descriptions written to be found are what a query land
 but both are input the model reads. Keeping them here also avoids a cycle:
 `inference` needs `ToolDefinition`, and a tool may call a model, so naming it from
 `tool` would make the two modules depend on each other.
+
+`MediaSource::Inline` serializes its `bytes` as a padded RFC 4648 base64 string rather than a JSON
+array of octets: the array costs three or four characters per byte on the wire, and a media payload
+is the largest field a message carries. The core encodes and strictly decodes that one field itself,
+so the compact form adds no dependency below the drivers.
 
 ## Dependencies point downward
 

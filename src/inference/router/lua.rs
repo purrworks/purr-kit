@@ -16,12 +16,12 @@ use std::sync::{Arc, Mutex};
 
 use mlua::chunk::ChunkMode;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState};
-use serde::Serialize;
 
 use super::policy::{RouteContext, RoutingPolicy};
 use super::route::{RouteCandidate, RouteDecision};
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{Capabilities, ModelRef, Operation};
+use crate::message::PartKind;
 
 /// Default memory ceiling for the Lua VM, in bytes.
 const DEFAULT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -345,11 +345,9 @@ fn context_table(lua: &Lua, context: &RouteContext<'_>) -> Result<Table> {
         .map_err(policy_failure)?;
 
     if let Some(operation) = context.operation {
-        let value = serde_json::to_value(operation).map_err(|error| {
-            Error::internal(format!("could not encode the call operation: {error}")).at("operation")
-        })?;
-        let value = json_to_lua(lua, &value)?;
-        table.set("operation", value).map_err(policy_failure)?;
+        table
+            .set("operation", operation.wire_name())
+            .map_err(policy_failure)?;
     }
 
     if let Some(classification) = context.classification {
@@ -387,19 +385,13 @@ fn candidate_table(lua: &Lua, candidate: &RouteCandidate) -> Result<Table> {
 fn capabilities_table(lua: &Lua, capabilities: &Capabilities) -> Result<Table> {
     let table = lua.create_table().map_err(policy_failure)?;
     table
-        .set("inputs", wire_names(lua, &capabilities.inputs, "inputs")?)
+        .set("inputs", wire_names(lua, &capabilities.inputs)?)
         .map_err(policy_failure)?;
     table
-        .set(
-            "outputs",
-            wire_names(lua, &capabilities.outputs, "outputs")?,
-        )
+        .set("outputs", wire_names(lua, &capabilities.outputs)?)
         .map_err(policy_failure)?;
     table
-        .set(
-            "operations",
-            wire_names(lua, &capabilities.operations, "operations")?,
-        )
+        .set("operations", wire_names(lua, &capabilities.operations)?)
         .map_err(policy_failure)?;
     if let Some(dimensions) = capabilities.embedding_dimensions {
         table
@@ -412,23 +404,52 @@ fn capabilities_table(lua: &Lua, capabilities: &Capabilities) -> Result<Table> {
     Ok(table)
 }
 
-/// One sequence of serde snake_case names, using the same spelling the wire uses.
-fn wire_names<T: Serialize>(lua: &Lua, values: &[T], field: &str) -> Result<Table> {
+/// The snake_case spelling a capability shares with the wire.
+///
+/// Borrowing the static name avoids serialising each value into an owned `serde_json::Value` just to
+/// copy its string into Lua. A test pins every variant against its serde spelling so the two cannot
+/// drift.
+trait WireName {
+    /// The capability's wire spelling.
+    fn wire_name(&self) -> &'static str;
+}
+
+impl WireName for PartKind {
+    fn wire_name(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Audio => "audio",
+            Self::Video => "video",
+            Self::File => "file",
+            Self::Data => "data",
+            Self::ToolCall => "tool_call",
+            Self::ToolResult => "tool_result",
+            Self::Reasoning => "reasoning",
+        }
+    }
+}
+
+impl WireName for Operation {
+    fn wire_name(&self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Transcribe => "transcribe",
+            Self::Speech => "speech",
+            Self::Image => "image",
+            Self::Embed => "embed",
+            Self::Decide => "decide",
+        }
+    }
+}
+
+/// One sequence of capability names as a Lua array, in declaration order.
+fn wire_names<T: WireName>(lua: &Lua, values: &[T]) -> Result<Table> {
     let table = lua.create_table().map_err(policy_failure)?;
     for (index, value) in values.iter().enumerate() {
-        let encoded = serde_json::to_value(value).map_err(|error| {
-            Error::internal(format!(
-                "could not encode a capability from {field} for Lua: {error}"
-            ))
-            .at("capabilities")
-        })?;
-        let serde_json::Value::String(name) = encoded else {
-            return Err(Error::internal(format!(
-                "a capability from {field} did not encode as a string"
-            ))
-            .at("capabilities"));
-        };
-        table.raw_set(index + 1, name).map_err(policy_failure)?;
+        table
+            .raw_set(index + 1, value.wire_name())
+            .map_err(policy_failure)?;
     }
     Ok(table)
 }
@@ -675,6 +696,24 @@ mod tests {
             operation: None,
             classification: None,
         })
+    }
+
+    #[test]
+    fn the_wire_names_match_the_serde_spelling_of_every_variant() {
+        for kind in PartKind::all() {
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::Value::String(kind.wire_name().to_owned()),
+                "{kind:?} drifted from its wire spelling"
+            );
+        }
+        for operation in Operation::all() {
+            assert_eq!(
+                serde_json::to_value(operation).unwrap(),
+                serde_json::Value::String(operation.wire_name().to_owned()),
+                "{operation:?} drifted from its wire spelling"
+            );
+        }
     }
 
     #[test]

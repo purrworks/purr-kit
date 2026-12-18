@@ -38,6 +38,7 @@ Three rules outrank convenience. Two of them are checked by a test rather than r
 
 The layer is `src/tracing.rs`: two macros, `event!` and `span!`. With the `tracing` feature on they
 forward to `::tracing` — absolute, because the module is named after the crate — and with it off they
-expand to nothing, a unit-span value and no clock read. Spans are `info_span!` values created where the
-work starts rather than by `#[instrument]`: the attribute macro would put a procedural macro in every
+emit no event, hand back a disabled span value, evaluate none of their field or parent expressions
+(which are still type-checked) and read no clock. Spans are `info_span!` values created where the work
+starts rather than by `#[instrument]`: the attribute macro would put a procedural macro in every
 build, and a hand-written span can carry a field the driver already computed.

@@ -2138,6 +2138,52 @@ async fn a_source_whose_only_name_is_shadowed_serves_nothing_and_says_it_succeed
 }
 
 #[tokio::test]
+async fn status_counts_each_sources_served_names_in_source_order() {
+    let first = Arc::new(Controlled::new("first"));
+    first.serves([
+        says("alpha", "from the first source"),
+        says("alpha-2", "from the first source"),
+        says("beta", "from the first source"),
+    ]);
+    let second = Arc::new(Controlled::new("second"));
+    second.serves([
+        says("beta", "from the second source"),
+        says("gamma", "from the second source"),
+    ]);
+    let mut registry = Registry::new();
+    registry.register(says("local", "from this process"));
+    registry.add_source(Arc::clone(&first) as Arc<dyn Source>);
+    registry.add_source(Arc::clone(&second) as Arc<dyn Source>);
+    registry.refresh().await;
+
+    let status = registry.status();
+    assert_eq!(
+        status
+            .iter()
+            .map(|source| source.source.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"],
+        "status keeps source order"
+    );
+    assert_eq!(
+        status[0].tools, 2,
+        "beta moved to the later source, and the local tool is not a source's"
+    );
+    assert_eq!(
+        status[1].tools, 2,
+        "beta and gamma belong to the second source"
+    );
+
+    let clone = registry.clone();
+    assert_eq!(
+        clone.status()[0].tools,
+        2,
+        "a clone serves the same counted snapshot"
+    );
+    assert_eq!(clone.status()[1].tools, 2);
+}
+
+#[tokio::test]
 async fn a_first_listing_that_declares_a_capability_serves_nothing() {
     // The refusal where there is no previous listing to keep: nothing is served, and the failure is still
     // reported at the call and later. A refusal that only showed up as a missing tool would be retried as

@@ -97,6 +97,126 @@ fn as_text_excludes_media_data_and_tool_parts() {
 }
 
 #[test]
+fn inline_media_bytes_round_trip_as_a_compact_base64_string() {
+    for (bytes, encoded) in [
+        (&b""[..], ""),
+        (&b"f"[..], "Zg=="),
+        (&b"fo"[..], "Zm8="),
+        (&b"foo"[..], "Zm9v"),
+        (&b"foob"[..], "Zm9vYg=="),
+        (&b"fooba"[..], "Zm9vYmE="),
+        (&b"foobar"[..], "Zm9vYmFy"),
+        (&[0xfb, 0xff, 0xbf][..], "+/+/"),
+    ] {
+        let source = crate::MediaSource::Inline {
+            media_type: "application/octet-stream".to_owned(),
+            bytes: bytes.to_vec(),
+        };
+        let value = serde_json::to_value(&source).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "at": "inline",
+                "media_type": "application/octet-stream",
+                "bytes": encoded,
+            })
+        );
+        let back: crate::MediaSource = serde_json::from_value(value).unwrap();
+        assert_eq!(back, source);
+    }
+
+    let all_bytes: Vec<u8> = (0..=255).collect();
+    let source = crate::MediaSource::Inline {
+        media_type: "image/png".to_owned(),
+        bytes: all_bytes.clone(),
+    };
+    let json = serde_json::to_string(&source).unwrap();
+    assert!(json.contains("\"bytes\":\""), "{json}");
+    assert!(
+        !json.contains('['),
+        "the payload is not a byte array: {json}"
+    );
+    let back: crate::MediaSource = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, source);
+}
+
+#[test]
+fn an_inline_media_part_keeps_its_kind_tag_around_the_base64_payload() {
+    let part = Part::Image {
+        source: crate::MediaSource::Inline {
+            media_type: "image/png".to_owned(),
+            bytes: vec![1, 2, 3],
+        },
+    };
+    let value = serde_json::to_value(&part).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "kind": "image",
+            "source": {"at": "inline", "media_type": "image/png", "bytes": "AQID"},
+        })
+    );
+    assert_eq!(serde_json::from_value::<Part>(value).unwrap(), part);
+
+    let remote = crate::MediaSource::Url {
+        media_type: "image/png".to_owned(),
+        url: "https://example.com/a.png".to_owned(),
+    };
+    let value = serde_json::to_value(&remote).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "at": "url",
+            "media_type": "image/png",
+            "url": "https://example.com/a.png",
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<crate::MediaSource>(value).unwrap(),
+        remote
+    );
+}
+
+#[test]
+fn invalid_inline_media_base64_is_refused_at_its_field_coordinate() {
+    for (encoded, offset) in [
+        ("AQI", 3),
+        ("AQI!", 3),
+        ("AQ=A", 2),
+        ("A===", 1),
+        ("====", 0),
+        ("AR==", 1),
+        ("AQJ=", 2),
+        ("AQ I", 2),
+    ] {
+        let value = serde_json::json!({
+            "at": "inline",
+            "media_type": "image/png",
+            "bytes": encoded,
+        });
+        let error = serde_json::from_value::<crate::MediaSource>(value).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("MediaSource::Inline.bytes"),
+            "{encoded:?}: {message}"
+        );
+        assert!(
+            message.contains(&format!("byte {offset}")),
+            "{encoded:?}: {message}"
+        );
+    }
+
+    let legacy = serde_json::json!({
+        "at": "inline",
+        "media_type": "image/png",
+        "bytes": [1, 2, 3],
+    });
+    let error = serde_json::from_value::<crate::MediaSource>(legacy).unwrap_err();
+    assert!(error.to_string().contains("bytes"), "{error}");
+    assert!(error.to_string().contains("base64 string"), "{error}");
+}
+
+#[test]
 fn a_message_round_trips_with_its_kind_tag() {
     let message = Message::user("hi");
     let json = serde_json::to_string(&message).unwrap();

@@ -258,7 +258,7 @@ fn embedding(value: &Value, at: &str) -> Result<NativeEmbedding> {
         Some(Value::Array(entries)) => entries
             .iter()
             .enumerate()
-            .map(|(index, entry)| sparse_entry(entry, &format!("{at}.sparse_embedding[{index}]")))
+            .map(|(position, entry)| sparse_entry(entry, at, position))
             .collect::<Result<Vec<_>>>()?,
         Some(_) => {
             return Err(Error::new(
@@ -313,51 +313,51 @@ fn dense(values: &[Value], at: &str) -> Result<Vec<f32>> {
     values
         .iter()
         .enumerate()
-        .map(|(index, value)| coordinate(value, &format!("{at}.embedding[{index}]")))
+        .map(|(index, value)| {
+            coordinate(value).map_err(|message| {
+                Error::new(ErrorKind::Unusable, message).at(format!("{at}.embedding[{index}]"))
+            })
+        })
         .collect()
 }
 
-/// One finite coordinate.
-fn coordinate(value: &Value, at: &str) -> Result<f32> {
-    let number = value.as_f64().ok_or_else(|| {
-        Error::new(
-            ErrorKind::Unusable,
-            "an embedding coordinate is not a number",
-        )
-        .at(at)
-    })?;
+/// One finite coordinate, or the reason it is refused.
+fn coordinate(value: &Value) -> std::result::Result<f32, &'static str> {
+    let number = value
+        .as_f64()
+        .ok_or("an embedding coordinate is not a number")?;
     let narrowed = number as f32;
     if !number.is_finite() || !narrowed.is_finite() {
-        return Err(
-            Error::new(ErrorKind::Unusable, "an embedding coordinate is not finite").at(at),
-        );
+        return Err("an embedding coordinate is not finite");
     }
     Ok(narrowed)
 }
 
 /// One sparse entry.
-fn sparse_entry(value: &Value, at: &str) -> Result<SparseEmbedding> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| Error::new(ErrorKind::Unusable, "a sparse entry is not an object").at(at))?;
+fn sparse_entry(value: &Value, parent: &str, position: usize) -> Result<SparseEmbedding> {
+    let at = || format!("{parent}.sparse_embedding[{position}]");
+    let object = value.as_object().ok_or_else(|| {
+        Error::new(ErrorKind::Unusable, "a sparse entry is not an object").at(at())
+    })?;
     for key in object.keys() {
         if !matches!(key.as_str(), "index" | "value" | "token") {
             return Err(Error::new(
                 ErrorKind::Unusable,
                 format!("a sparse entry carries a {key:?} field this driver does not read"),
             )
-            .at(at));
+            .at(at()));
         }
     }
     let index = object
         .get("index")
         .and_then(Value::as_u64)
         .and_then(|index| u32::try_from(index).ok())
-        .ok_or_else(|| Error::new(ErrorKind::Unusable, "a sparse entry carries no index").at(at))?;
-    let value = coordinate(
-        object.get("value").unwrap_or(&Value::Null),
-        &format!("{at}.value"),
-    )?;
+        .ok_or_else(|| {
+            Error::new(ErrorKind::Unusable, "a sparse entry carries no index").at(at())
+        })?;
+    let value = coordinate(object.get("value").unwrap_or(&Value::Null)).map_err(|message| {
+        Error::new(ErrorKind::Unusable, message).at(format!("{}.value", at()))
+    })?;
     let token = match object.get("token") {
         None | Some(Value::Null) => None,
         Some(Value::String(token)) => Some(token.clone()),
@@ -366,7 +366,7 @@ fn sparse_entry(value: &Value, at: &str) -> Result<SparseEmbedding> {
                 ErrorKind::Unusable,
                 "a sparse entry's token is not a string",
             )
-            .at(format!("{at}.token")));
+            .at(format!("{}.token", at())));
         }
     };
     Ok(SparseEmbedding {
@@ -601,6 +601,66 @@ mod tests {
             "usage": {"total_tokens": 1}
         });
         assert_eq!(parse_body(sparse, 1).unwrap_err().kind, ErrorKind::Unusable);
+    }
+
+    #[test]
+    fn coordinate_errors_keep_the_exact_dimension_and_sparse_entry_field() {
+        let dense = json!({
+            "output": {"embeddings": [{"index": 0, "embedding": [1.0, "NaN"]}]},
+            "usage": {"total_tokens": 1}
+        });
+        let error = parse_body(dense, 1).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(
+            error.field.as_deref(),
+            Some("output.embeddings[0].embedding[1]")
+        );
+
+        let not_finite = json!({
+            "output": {"embeddings": [{"index": 0, "embedding": [1.0, null]}]},
+            "usage": {"total_tokens": 1}
+        });
+        let error = parse_body(not_finite, 1).unwrap_err();
+        assert_eq!(
+            error.field.as_deref(),
+            Some("output.embeddings[0].embedding[1]")
+        );
+
+        let sparse_without_index = json!({
+            "output": {"embeddings": [{"index": 0, "sparse_embedding": [
+                {"value": 1.0}
+            ]}]},
+            "usage": {"total_tokens": 1}
+        });
+        let error = parse_body(sparse_without_index, 1).unwrap_err();
+        assert_eq!(
+            error.field.as_deref(),
+            Some("output.embeddings[0].sparse_embedding[0]")
+        );
+
+        let sparse_value = json!({
+            "output": {"embeddings": [{"index": 0, "sparse_embedding": [
+                {"index": 0, "value": "NaN"}
+            ]}]},
+            "usage": {"total_tokens": 1}
+        });
+        let error = parse_body(sparse_value, 1).unwrap_err();
+        assert_eq!(
+            error.field.as_deref(),
+            Some("output.embeddings[0].sparse_embedding[0].value")
+        );
+
+        let sparse_token = json!({
+            "output": {"embeddings": [{"index": 0, "sparse_embedding": [
+                {"index": 0, "value": 1.0, "token": 7}
+            ]}]},
+            "usage": {"total_tokens": 1}
+        });
+        let error = parse_body(sparse_token, 1).unwrap_err();
+        assert_eq!(
+            error.field.as_deref(),
+            Some("output.embeddings[0].sparse_embedding[0].token")
+        );
     }
 
     #[test]

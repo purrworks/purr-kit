@@ -18,9 +18,10 @@ use crate::message::{Content, MediaSource, Message, Part, Role};
 ///
 /// The body is the audio itself, so everything a JSON answer would have said is taken from what was
 /// asked for or measured here: the answering model is the one the call named, and the meter is the
-/// character count of the text that was sent, because this endpoint reports none.
+/// character count of the text that was sent, because this endpoint reports none. The buffer is
+/// taken whole so the clip moves into the part instead of being copied.
 pub(crate) fn speech(
-    bytes: &[u8],
+    bytes: Vec<u8>,
     format: AudioResponseFormat,
     requested: &ModelRef,
     request_id: Option<String>,
@@ -46,7 +47,7 @@ pub(crate) fn speech(
             content: Content::new([Part::Audio {
                 source: MediaSource::Inline {
                     media_type: format.media_type().to_owned(),
-                    bytes: bytes.to_vec(),
+                    bytes,
                 },
                 format: Some(format.wire().to_owned()),
                 // A WAV header carries a length and an MP3 needs a decoder; a duration this crate
@@ -72,33 +73,40 @@ pub(crate) fn speech(
 ///
 /// `json` and `verbose_json` differ only in whether the timestamps are there, so this reads the
 /// prose and keeps the timestamps when they arrived rather than asking which shape was requested.
+/// The body is consumed so the timestamp lists move into the part instead of being copied.
 pub(crate) fn transcription(
-    body: &Value,
+    mut body: Value,
     requested: &ModelRef,
     request_id: Option<String>,
 ) -> Result<GenerateResponse> {
-    let text = body["text"].as_str().ok_or_else(|| {
-        Error::new(ErrorKind::Unusable, "the transcript carries no text").at("text")
-    })?;
-    let mut parts = vec![Part::Text {
-        text: text.to_owned(),
-    }];
+    let text = match body.get_mut("text").map(Value::take) {
+        Some(Value::String(text)) => text,
+        _ => {
+            return Err(
+                Error::new(ErrorKind::Unusable, "the transcript carries no text").at("text"),
+            );
+        }
+    };
+    let mut parts = vec![Part::Text { text }];
     let mut timestamps = Map::new();
     for key in ["segments", "words"] {
-        let value = &body[key];
+        let Some(slot) = body.get_mut(key) else {
+            continue;
+        };
+        let value = slot.take();
         if value.is_null() {
             continue;
         }
-        let entries = value.as_array().ok_or_else(|| {
-            Error::new(
+        let Value::Array(entries) = value else {
+            return Err(Error::new(
                 ErrorKind::Unusable,
                 format!("the transcript's {key} is not a list"),
             )
-            .at(key)
-        })?;
+            .at(key));
+        };
         // The timestamps are structure, and prose is the one thing they are not: one JSON part
         // keeps what the caller asked `verbose_json` for.
-        timestamps.insert(key.to_owned(), Value::Array(entries.clone()));
+        timestamps.insert(key.to_owned(), Value::Array(entries));
     }
     if !timestamps.is_empty() {
         parts.push(Part::Data {
