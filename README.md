@@ -110,7 +110,7 @@ questions differently.
 ## Examples
 
 Each directory under `examples/` is a program with its own README. The gate compiles every target, and
-`make examples` also runs `tools`, `skills` and `persona`, which need neither a key nor a network. The
+`make examples` also runs `tools`, `router`, `skills` and `persona`, which need neither a key nor a network. The
 examples that need a live key or an external package are compiled but not run in the gate.
 
 | Example                  | Command                                                                                                                               | What it shows                                                                                                                                                                                                                     |

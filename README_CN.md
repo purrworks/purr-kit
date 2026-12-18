@@ -99,7 +99,7 @@ feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也�
 ## 示例
 
 `examples/` 下的每个目录都是一个程序，各自带 README。检查会编译每一个目标，`make examples`
-还会实际运行 `tools`、`skills` 和 `persona`，因为它们不需要密钥或网络。需要真实密钥或外部安装包
+还会实际运行 `tools`、`router`、`skills` 和 `persona`，因为它们不需要密钥或网络。需要真实密钥或外部安装包
 的示例只编译，不在检查中运行。
 
 | 示例                     | 命令                                                                                                                                  | 展示什么                                                                                                                                                                      |

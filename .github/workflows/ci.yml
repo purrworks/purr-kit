@@ -23,8 +23,9 @@ permissions:
   contents: read
 
 jobs:
-  # Formatting, lints, documentation and dependency policy run once, on Linux: they read the same
-  # bytes on every platform, and running them three times would only make the queue longer.
+  # Formatting, lints, documentation and dependency policy run once, on Linux. The macOS-only
+  # Seatbelt host is compiled out there, so the macOS test job also runs the smaller
+  # `platform-lint-doc` target where that host exists.
   gate:
     name: Gate
     runs-on: ubuntu-latest
@@ -105,3 +106,9 @@ jobs:
         env:
           PURR_KIT_REQUIRE_TOOLS: "1"
         run: make test
+
+      - name: make platform-lint-doc
+        # Linux compiles the Seatbelt host out; check its lints and docs on macOS where it exists.
+        if: matrix.platform == 'macOS'
+        shell: bash
+        run: make platform-lint-doc

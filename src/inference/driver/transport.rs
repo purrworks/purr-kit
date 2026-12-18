@@ -11,12 +11,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::{Error, ErrorKind, Result};
+#[cfg(any(feature = "openai", feature = "dashscope", feature = "minimax"))]
 use crate::tracing::{Marked, Span, event, span};
 
 /// The span one request runs under: which provider, which resource, and whether the answer streams.
 ///
 /// A span rather than an event because the fact is an interval: no return value carries how long a
 /// call took, and a subscriber pairing a start with an end is the only thing that can report it.
+#[cfg(any(feature = "openai", feature = "dashscope", feature = "minimax"))]
 pub(crate) fn request_span(provider: &str, method: &str, streaming: bool) -> Span {
     span!(
         "driver.request",
@@ -35,6 +37,7 @@ pub(crate) fn request_span(provider: &str, method: &str, streaming: bool) -> Spa
 ///
 /// `bytes` is `None` for a streamed call: the body has not arrived yet, and the byte count of a stream
 /// is what `driver.stream.ended` reports when it ends rather than a zero claimed here.
+#[cfg(any(feature = "openai", feature = "dashscope", feature = "minimax"))]
 pub(crate) fn answered(
     request: &Span,
     status: u16,

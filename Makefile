@@ -25,7 +25,7 @@ export RUSTDOCFLAGS := -D warnings
 
 .DEFAULT_GOAL := help
 
-.PHONY: help fmt fmt-check fmt-rust fmt-docs lint test bench doc deny package msrv examples msrv-toolchain ci setup
+.PHONY: help fmt fmt-check fmt-rust fmt-docs lint test bench doc platform-lint-doc deny package msrv examples msrv-toolchain ci setup
 
 help:
 	@echo "make fmt        write formatting (Rust, then documents)"
@@ -37,6 +37,7 @@ help:
 	@echo "make package    the tarball a registry would receive, built and verified"
 	@echo "make msrv       the suite on the compiler `rust-version` promises"
 	@echo "make examples   the examples that need neither a key nor a network"
+	@echo "make platform-lint-doc  lint and document platform-gated hosts on this platform"
 	@echo "make ci         everything a pull request must pass"
 	@echo "make setup      install the tools these rules need"
 
@@ -59,13 +60,14 @@ fmt-docs: $(PRETTIER)
 
 # No features first: a lint that only fires without the implementations, or only with them, is a lint
 # about the feature set rather than about the code. The runs with one feature are the ones no other
-# covers: `--no-default-features` and `--all-features` both leave each host, `mcp` and `router-lua`
-# either off or in company, and a feature that no run compiles alone is a feature nobody knows is
-# broken. `sandbox-remote` and `sandbox-serve` get a run each for the same reason: they are the two
-# halves of one wire, and every other run compiles them together or not at all. The last two are
-# telemetry and the Lua policy: a macro layer that forwards to `tracing` when it is on and to nothing
-# when it is not has two shapes, and the Lua policy is the one feature that compiles a VM the core
-# does not carry.
+# covers: `--no-default-features` and `--all-features` both leave each host, driver, `mcp` and
+# `router-lua` either off or in company, and a feature that no run compiles alone is a feature nobody
+# knows is broken. `sandbox-remote` and `sandbox-serve` get a run each for the same reason: they are
+# the two halves of one wire, and every other run compiles them together or not at all. The drivers
+# and `skill-directory` get their own runs because `--all-features` would hide a missing dependency
+# or cfg in a single driver. The last two are telemetry and the Lua policy: a macro layer that
+# forwards to `tracing` when it is on and to nothing when it is not has two shapes, and the Lua
+# policy is the one feature that compiles a VM the core does not carry.
 lint:
 	cargo clippy --all-targets --no-default-features -- -D warnings
 	cargo clippy --all-targets --all-features -- -D warnings
@@ -77,12 +79,17 @@ lint:
 	cargo clippy --all-targets --no-default-features --features mcp -- -D warnings
 	cargo clippy --all-targets --no-default-features --features tracing -- -D warnings
 	cargo clippy --all-targets --no-default-features --features router-lua -- -D warnings
+	cargo clippy --all-targets --no-default-features --features openai -- -D warnings
+	cargo clippy --all-targets --no-default-features --features anthropic -- -D warnings
+	cargo clippy --all-targets --no-default-features --features dashscope -- -D warnings
+	cargo clippy --all-targets --no-default-features --features minimax -- -D warnings
+	cargo clippy --all-targets --no-default-features --features skill-directory -- -D warnings
 
 # Twice, on purpose: the first run is what proves the core stands alone, and it is the run that a
 # gate over the full feature set would not make. A core module that reached for a feature-gated
 # dependency compiles with every feature on and fails here. The runs after those are each host
-# alone, then each half of the wire on its own, then the MCP source, the macro layer and the Lua
-# policy alone, for the reason `lint` gives.
+# alone, then each half of the wire on its own, then the MCP source, the macro layer, the Lua
+# policy, each driver and the skill directory alone, for the reason `lint` gives.
 test:
 	cargo test --no-default-features
 	cargo test --all-features
@@ -94,6 +101,11 @@ test:
 	cargo test --no-default-features --features mcp
 	cargo test --no-default-features --features tracing
 	cargo test --no-default-features --features router-lua
+	cargo test --no-default-features --features openai
+	cargo test --no-default-features --features anthropic
+	cargo test --no-default-features --features dashscope
+	cargo test --no-default-features --features minimax
+	cargo test --no-default-features --features skill-directory
 
 # Twice, for the same reason as the tests: a broken intra-doc link or a missing document is a property
 # of one feature set, and the core's set is the one that has to stand alone. A link to a gated module
@@ -105,6 +117,7 @@ test:
 bench:
 	cargo bench --bench tool
 	cargo bench --bench registry
+	cargo bench --bench router
 	cargo bench --features skill-directory --bench skill
 	cargo bench --features openai --bench openai
 	cargo bench --features anthropic --bench anthropic
@@ -130,6 +143,20 @@ doc:
 	cargo doc --no-deps --no-default-features --features mcp
 	cargo doc --no-deps --no-default-features --features tracing
 	cargo doc --no-deps --no-default-features --features router-lua
+	cargo doc --no-deps --no-default-features --features openai
+	cargo doc --no-deps --no-default-features --features anthropic
+	cargo doc --no-deps --no-default-features --features dashscope
+	cargo doc --no-deps --no-default-features --features minimax
+	cargo doc --no-deps --no-default-features --features skill-directory
+
+# The gate's lint and doc rules run on Linux, where the macOS Seatbelt host is compiled out. The CI
+# test job runs this target on macOS so that host's code, docs and cfg-gated paths are checked where
+# they exist.
+platform-lint-doc:
+	cargo clippy --all-targets --all-features -- -D warnings
+	cargo clippy --all-targets --no-default-features --features sandbox-seatbelt -- -D warnings
+	cargo doc --no-deps --all-features
+	cargo doc --no-deps --no-default-features --features sandbox-seatbelt
 
 # Licenses, advisories and duplicate crates. The configuration is `deny.toml`, which
 # states what this crate will ship rather than what it happens to resolve today.
@@ -157,10 +184,11 @@ msrv:
 	cargo +$(MSRV) test --all-features
 
 # The examples that need neither a key nor a network. `openai`, `anthropic` and `mcp` are built by
-# `make lint` and run by hand: a live key and an npm package are not a gate's business. These three
+# `make lint` and run by hand: a live key and an npm package are not a gate's business. These four
 # run in the gate because an example that compiles and panics is still a broken example.
 examples:
 	cargo run -q --example tools
+	cargo run -q --example router
 	cargo run -q --example skills --features skill-directory
 	cargo run -q --example persona --features sandbox-local,skill-directory
 
