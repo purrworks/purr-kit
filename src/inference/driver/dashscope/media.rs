@@ -133,6 +133,15 @@ fn from_object(object: &Map<String, Value>, kind: MediaKind, at: &str) -> Result
             .at(at));
         }
     }
+    if let Some(Value::String(url)) = object.get("url")
+        && url.is_empty()
+    {
+        return Err(Error::new(
+            ErrorKind::Unusable,
+            format!("a {kind:?} content item carries an empty URL"),
+        )
+        .at(at));
+    }
     let format = object.get("format").and_then(Value::as_str);
     let encoded = object
         .get("data")
@@ -337,6 +346,22 @@ mod tests {
             "{media:?}"
         );
         assert_eq!(media.format.as_deref(), Some("wav"));
+    }
+
+    #[test]
+    fn an_object_with_an_empty_url_is_unusable_like_the_string_form() {
+        for value in [
+            json!({"url": ""}),
+            json!({"data": "AQID", "url": ""}),
+            json!({"b64_json": "AQID", "url": ""}),
+        ] {
+            let error = read(&value, MediaKind::Image, "output[0]").unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{value}");
+            assert_eq!(error.field.as_deref(), Some("output[0]"));
+        }
+        let error = read(&json!(""), MediaKind::Image, "output[0]").unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("output[0]"));
     }
 
     #[test]

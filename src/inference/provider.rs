@@ -207,15 +207,19 @@ impl Provider {
         generation_output(&request)?;
         accept(&request.options, self.generator.accepts())?;
         let stream = self.generator.generate_stream(model, request).await?;
-        Ok(Box::new(CheckedStream { inner: stream }))
+        Ok(Box::new(CheckedStream {
+            inner: stream,
+            failure: None,
+        }))
     }
 
     /// Embed, with the options, the vector count and the requested width checked.
     ///
     /// # Errors
     ///
-    /// This vendor serves no embeddings, the request carries an unknown option, the provider failed,
-    /// or it answered a different number of documents than it was given
+    /// This vendor serves no embeddings, the request asks for zero dimensions
+    /// ([`ErrorKind::Invalid`](crate::ErrorKind::Invalid) at `dimensions`), carries an unknown
+    /// option, the provider failed, or it answered a different number of documents than it was given
     /// ([`ErrorKind::Unusable`](crate::ErrorKind::Unusable) at `vectors`), or a vector is not the
     /// width the request asked for ([`ErrorKind::Unusable`](crate::ErrorKind::Unusable) at
     /// `vectors`).
@@ -223,6 +227,11 @@ impl Provider {
         let embedder = self.embedder.as_ref().ok_or_else(|| {
             Error::new(ErrorKind::Unsupported, "this vendor serves no embeddings")
         })?;
+        if request.dimensions == Some(0) {
+            return Err(
+                Error::invalid("an embedding dimension must be at least 1").at("dimensions")
+            );
+        }
         accept(&request.options, embedder.accepts())?;
         let expected = request.input.len();
         let width = request.dimensions;
@@ -310,26 +319,40 @@ fn generation_output(request: &ModelRequest) -> Result<()> {
 /// call has no such door until the stream ends, so the check happens in [`Stream::result`].
 struct CheckedStream {
     inner: Box<dyn Stream>,
+    /// The first failure, so a later event or answer cannot make a refused stream pass.
+    failure: Option<Error>,
 }
 
 #[async_trait]
 impl Stream for CheckedStream {
     async fn next(&mut self) -> Option<Result<StreamEvent>> {
+        if self.failure.is_some() {
+            return None;
+        }
         match self.inner.next().await {
             Some(Ok(event)) => {
                 if let StreamEvent::Usage { usage } = &event
                     && let Err(error) = usage.validate()
                 {
+                    self.failure = Some(error.clone());
                     return Some(Err(error));
                 }
                 Some(Ok(event))
             }
-            other => other,
+            Some(Err(error)) => {
+                self.failure = Some(error.clone());
+                Some(Err(error))
+            }
+            None => None,
         }
     }
 
     fn result(self: Box<Self>) -> Result<GenerateResponse> {
-        let response = self.inner.result()?;
+        let CheckedStream { inner, failure } = *self;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let response = inner.result()?;
         response.validate()?;
         Ok(response)
     }
@@ -945,6 +968,74 @@ mod tests {
         let mut stream = provider.generate_stream(&model(), request()).await.unwrap();
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
+        assert!(stream.next().await.is_none());
+        assert_eq!(stream.result().unwrap_err(), error);
+    }
+
+    #[tokio::test]
+    async fn a_latched_usage_failure_ends_the_stream_and_wins_over_a_later_answer() {
+        let provider = Provider::new(Arc::new(Streaming {
+            events: vec![
+                Ok(StreamEvent::Usage {
+                    usage: Usage {
+                        input_tokens: 1,
+                        input: crate::inference::InputTokenUsage {
+                            cache_read_tokens: Some(50),
+                            ..Default::default()
+                        },
+                        ..Usage::default()
+                    },
+                }),
+                Ok(StreamEvent::Text {
+                    index: 0,
+                    text: "never delivered".to_owned(),
+                }),
+            ],
+            answer: Some(Ok(answer())),
+        }));
+
+        let mut stream = provider.generate_stream(&model(), request()).await.unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert!(
+            stream.next().await.is_none(),
+            "a stream whose interim usage failed does not resume"
+        );
+        assert_eq!(stream.result().unwrap_err(), error);
+    }
+
+    struct CountingEmbedder(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl Embedder for CountingEmbedder {
+        async fn embed(&self, _model: &ModelRef, _request: EmbedRequest) -> Result<EmbedResponse> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(EmbedResponse {
+                model: ModelRef::new("test/embed").unwrap(),
+                vectors: vec![vec![0.0]],
+                outcome: Outcome::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_embedding_dimensions_are_refused_before_the_driver_is_called() {
+        let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Provider::new(Arc::new(Quiet))
+            .with_embedder(Arc::new(CountingEmbedder(Arc::clone(&reached))));
+        let request = EmbedRequest {
+            input: vec![crate::message::Content::text("a document")],
+            dimensions: Some(0),
+            ..EmbedRequest::default()
+        };
+        let error = provider.embed(&model(), request).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("dimensions"));
+        assert_eq!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the driver must not see a request with zero dimensions"
+        );
     }
 
     #[tokio::test]

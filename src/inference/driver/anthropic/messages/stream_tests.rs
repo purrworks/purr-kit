@@ -691,6 +691,63 @@ fn a_tool_call_whose_arguments_are_not_json_is_remembered() {
 }
 
 #[test]
+fn a_tool_call_whose_arguments_are_not_an_object_emits_no_part_end() {
+    for arguments in ["[1,2]", "\"text\"", "42", "null", "true"] {
+        let mut assembler = assembler();
+        let shown = feed(
+            &mut assembler,
+            [message_start(), tool_start(0), json_delta(0, arguments)],
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|event| matches!(event, StreamEvent::PartEnd { .. })),
+            "{arguments}: {shown:?}"
+        );
+        let error = assembler.apply(&block_stop(0).to_string()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{arguments}");
+        assert_eq!(error.field.as_deref(), Some("content[0]"), "{arguments}");
+        assert!(error.message.contains("object"), "{error:?}");
+        assert_eq!(assembler.into_answer().unwrap_err(), error);
+    }
+}
+
+#[test]
+fn a_delta_for_a_closed_block_is_refused() {
+    let mut assembler = assembler();
+    let shown = feed(
+        &mut assembler,
+        [
+            message_start(),
+            text_start(0),
+            text_delta(0, "hi"),
+            block_stop(0),
+        ],
+    );
+    assert!(
+        matches!(shown.last(), Some(StreamEvent::PartEnd { index: 0 })),
+        "{shown:?}"
+    );
+    for delta in [
+        text_delta(0, "more"),
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "x"}
+        }),
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "unknown_delta"}
+        }),
+    ] {
+        let error = assembler.apply(&delta.to_string()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{delta}");
+        assert_eq!(error.field.as_deref(), Some("content[0]"), "{delta}");
+    }
+}
+
+#[test]
 fn a_usage_frame_that_cannot_be_read_is_remembered() {
     let mut assembler = assembler();
     feed(&mut assembler, [message_start()]);

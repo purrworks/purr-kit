@@ -69,7 +69,12 @@ fn refused(
     fallback: &str,
     status: Option<u16>,
 ) -> Error {
-    let message = message.unwrap_or(fallback);
+    // A blank message says nothing a caller can act on, so it falls back like an absent one rather
+    // than swallowing the status or the generic sentence behind it.
+    let message = message
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .unwrap_or(fallback);
     let mut message = message.to_owned();
     // The host's own words are kept when the prose does not carry them: a caller matching on a
     // dashboard needs the code, and losing it turns every unknown refusal into one line of prose.
@@ -264,5 +269,35 @@ mod tests {
     fn a_success_body_with_no_code_is_not_an_error() {
         assert!(body_error(&serde_json::json!({"output": {"choices": []}})).is_none());
         assert!(body_error(&serde_json::json!({"code": ""})).is_none());
+    }
+
+    #[test]
+    fn a_blank_message_falls_back_without_adding_spaces() {
+        let body = r#"{"code":"Throttling.RateQuota","message":"   \t ","request_id":"r1"}"#;
+        let error = status_error(429, body);
+        assert_eq!(error.kind, ErrorKind::Budget);
+        assert_eq!(
+            error.message,
+            "the provider refused the request with HTTP 429 (Throttling.RateQuota) (request_id: r1)"
+        );
+
+        let error = body_error(&serde_json::json!({
+            "code": "DataInspectionFailed",
+            "message": "",
+            "request_id": "r2"
+        }))
+        .unwrap();
+        assert_eq!(error.kind, ErrorKind::Denied);
+        assert_eq!(
+            error.message,
+            "the provider reported a failure (DataInspectionFailed) (request_id: r2)"
+        );
+    }
+
+    #[test]
+    fn a_padded_message_is_trimmed_before_the_code_is_appended() {
+        let body = r#"{"code":"InvalidParameter","message":"  bad parameter  "}"#;
+        let error = status_error(400, body);
+        assert_eq!(error.message, "bad parameter (InvalidParameter)");
     }
 }

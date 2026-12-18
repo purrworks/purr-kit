@@ -92,7 +92,7 @@ pub(crate) fn build(
         return Err(Error::invalid("a message request needs at least one message").at("messages"));
     }
     let options = request.options.get::<MessagesOptions>();
-    let (messages, mut warnings) = conversation(&request.messages)?;
+    let (messages, mut warnings) = conversation(&request.messages, config.vendor())?;
 
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(model.name()));
@@ -392,7 +392,7 @@ fn output_config_value(options: &MessagesOptions) -> Result<Map<String, Value>> 
 }
 
 /// The `messages` array, and what had to be left behind to build it.
-fn conversation(messages: &[Message]) -> Result<(Vec<Value>, Vec<Warning>)> {
+fn conversation(messages: &[Message], vendor: &str) -> Result<(Vec<Value>, Vec<Warning>)> {
     let mut wire = Vec::with_capacity(messages.len());
     let mut warnings = Vec::new();
     for (index, message) in messages.iter().enumerate() {
@@ -407,7 +407,7 @@ fn conversation(messages: &[Message]) -> Result<(Vec<Value>, Vec<Warning>)> {
                 .at(format!("messages[{index}]")));
             }
             Role::User | Role::Assistant => {
-                let blocks = blocks(message, index, &mut warnings)?;
+                let blocks = blocks(message, index, vendor, &mut warnings)?;
                 if !blocks.is_empty() {
                     let role = match message.role {
                         Role::Assistant => "assistant",
@@ -418,7 +418,7 @@ fn conversation(messages: &[Message]) -> Result<(Vec<Value>, Vec<Warning>)> {
             }
             Role::Tool => wire.push(json!({
                 "role": "user",
-                "content": tool_results(message, index, &mut warnings)?,
+                "content": tool_results(message, index, vendor, &mut warnings)?,
             })),
         }
     }
@@ -429,11 +429,16 @@ fn conversation(messages: &[Message]) -> Result<(Vec<Value>, Vec<Warning>)> {
 ///
 /// A message whose only part was dropped is left out: an empty `content` array is a request the host
 /// refuses, and a turn that carried nothing but unusable reasoning carried nothing to send.
-fn blocks(message: &Message, index: usize, warnings: &mut Vec<Warning>) -> Result<Vec<Value>> {
+fn blocks(
+    message: &Message,
+    index: usize,
+    vendor: &str,
+    warnings: &mut Vec<Warning>,
+) -> Result<Vec<Value>> {
     let mut blocks = Vec::with_capacity(message.content.0.len());
     for (part_index, part) in message.content.0.iter().enumerate() {
         let at = format!("messages[{index}].content[{part_index}]");
-        if let Some(block) = block(message.role, part, &at, warnings)? {
+        if let Some(block) = block(message.role, part, &at, vendor, warnings)? {
             blocks.push(block);
         }
     }
@@ -448,6 +453,7 @@ fn blocks(message: &Message, index: usize, warnings: &mut Vec<Warning>) -> Resul
 fn tool_results(
     message: &Message,
     index: usize,
+    vendor: &str,
     warnings: &mut Vec<Warning>,
 ) -> Result<Vec<Value>> {
     let mut results = Vec::with_capacity(message.content.0.len());
@@ -459,7 +465,7 @@ fn tool_results(
         let mut content = Vec::with_capacity(result.content.0.len());
         for (inner, part) in result.content.0.iter().enumerate() {
             let inside = format!("{at}.content[{inner}]");
-            if let Some(block) = block(Role::User, part, &inside, warnings)? {
+            if let Some(block) = block(Role::User, part, &inside, vendor, warnings)? {
                 content.push(block);
             }
         }
@@ -478,7 +484,13 @@ fn tool_results(
 }
 
 /// One part, as the block this wire carries it in, or `None` when it cannot be replayed.
-fn block(role: Role, part: &Part, at: &str, warnings: &mut Vec<Warning>) -> Result<Option<Value>> {
+fn block(
+    role: Role,
+    part: &Part,
+    at: &str,
+    vendor: &str,
+    warnings: &mut Vec<Warning>,
+) -> Result<Option<Value>> {
     let block = match part {
         Part::Text { text } => text_block(text),
         // The wire has no field for a JSON value, and a serialised one is what a model reads: the
@@ -490,42 +502,62 @@ fn block(role: Role, part: &Part, at: &str, warnings: &mut Vec<Warning>) -> Resu
         }
         Part::ToolCall { call } if role == Role::Assistant => tool_use(call, at)?,
         Part::Reasoning {
-            text, signature, ..
-        } if role == Role::Assistant => match signature.as_deref() {
-            // A block with no prose and a signature is a redacted trace: the wire has a shape for it,
-            // and replaying its data as a thinking signature would be a block about a thought nobody
-            // had.
-            Some("") => {
+            text,
+            signature,
+            source,
+            ..
+        } if role == Role::Assistant => {
+            if let Some(source) = source.as_deref()
+                && source != vendor
+            {
+                // A signature is the vendor's own opaque blob. Sending another vendor's blob as this
+                // host's thinking signature would replay a trace this host never issued.
                 warnings.push(Warning {
                     field: Field::Messages,
                     code: "reasoning_not_replayable".to_owned(),
                     message: format!(
-                        "{at} carries reasoning with an empty signature, so it was not replayed"
+                        "{at} carries reasoning from {source:?}, not {vendor:?}, so it was not \
+                         replayed"
                     ),
                 });
                 return Ok(None);
             }
-            Some(signature) if text.is_empty() => {
-                json!({"type": "redacted_thinking", "data": signature})
+            match signature.as_deref() {
+                // A block with no prose and a signature is a redacted trace: the wire has a shape for it,
+                // and replaying its data as a thinking signature would be a block about a thought nobody
+                // had.
+                Some("") => {
+                    warnings.push(Warning {
+                        field: Field::Messages,
+                        code: "reasoning_not_replayable".to_owned(),
+                        message: format!(
+                            "{at} carries reasoning with an empty signature, so it was not replayed"
+                        ),
+                    });
+                    return Ok(None);
+                }
+                Some(signature) if text.is_empty() => {
+                    json!({"type": "redacted_thinking", "data": signature})
+                }
+                Some(signature) => json!({
+                    "type": "thinking",
+                    "thinking": text,
+                    "signature": signature,
+                }),
+                None => {
+                    // Without its signature a trace is a fragment the host refuses, so it is dropped and
+                    // reported rather than sent and rejected. An empty signature is no signature.
+                    warnings.push(Warning {
+                        field: Field::Messages,
+                        code: "reasoning_not_replayable".to_owned(),
+                        message: format!(
+                            "{at} carries reasoning with no signature, so it was not replayed"
+                        ),
+                    });
+                    return Ok(None);
+                }
             }
-            Some(signature) => json!({
-                "type": "thinking",
-                "thinking": text,
-                "signature": signature,
-            }),
-            None => {
-                // Without its signature a trace is a fragment the host refuses, so it is dropped and
-                // reported rather than sent and rejected. An empty signature is no signature.
-                warnings.push(Warning {
-                    field: Field::Messages,
-                    code: "reasoning_not_replayable".to_owned(),
-                    message: format!(
-                        "{at} carries reasoning with no signature, so it was not replayed"
-                    ),
-                });
-                return Ok(None);
-            }
-        },
+        }
         other => return Err(cannot_carry(other, at)),
     };
     Ok(Some(block))

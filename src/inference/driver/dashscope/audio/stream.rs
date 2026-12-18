@@ -313,10 +313,24 @@ impl Assembler {
             self.model.as_deref(),
         )?;
         let finish = answer.finish;
-        self.answer = Some(Ok(answer));
         if self.chunked {
             self.pending.push_back(StreamEvent::PartEnd { index: 0 });
         }
+        // A whole part never streamed an increment — a URL-only audio part or the word-timestamp
+        // data appended beside it — so its `Part` and `PartEnd` are emitted here, before `End` and
+        // in the same order the final message carries them.
+        for (index, part) in answer.message.content.0.iter().enumerate() {
+            let index = u32::try_from(index).unwrap_or(u32::MAX);
+            if self.chunked && index == 0 {
+                continue;
+            }
+            self.pending.push_back(StreamEvent::Part {
+                index,
+                part: part.clone(),
+            });
+            self.pending.push_back(StreamEvent::PartEnd { index });
+        }
+        self.answer = Some(Ok(answer));
         self.pending.push_back(StreamEvent::End { finish });
         Ok(())
     }
@@ -432,6 +446,17 @@ mod tests {
         assert_eq!(event, StreamEvent::PartEnd { index: 0 });
         assert!(matches!(
             assembler.drain().unwrap().unwrap(),
+            StreamEvent::Part {
+                index: 1,
+                part: Part::Data { .. }
+            }
+        ));
+        assert_eq!(
+            assembler.drain().unwrap().unwrap(),
+            StreamEvent::PartEnd { index: 1 }
+        );
+        assert!(matches!(
+            assembler.drain().unwrap().unwrap(),
             StreamEvent::End {
                 finish: FinishReason::Stop
             }
@@ -537,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn a_url_only_speech_stream_has_no_chunk_part_to_end() {
+    fn a_url_only_speech_stream_hands_over_the_whole_audio_part_before_end() {
         let mut assembler = assembler(false);
         let url = frame(json!({
             "output": {"audio": {"url": "https://example.com/a.mp3", "format": "mp3"}}
@@ -550,15 +575,90 @@ mod tests {
         let event = assembler.apply(&finished).unwrap().unwrap();
         assert!(
             matches!(
-                event,
-                StreamEvent::End {
-                    finish: FinishReason::Stop
+                &event,
+                StreamEvent::Part {
+                    index: 0,
+                    part: Part::Audio {
+                        source: MediaSource::Url { .. },
+                        ..
+                    }
                 }
             ),
-            "no PartEnd for a part that never streamed a chunk: {event:?}"
+            "the URL audio part is not a streamed chunk: {event:?}"
         );
+        assert_eq!(
+            assembler.drain().unwrap().unwrap(),
+            StreamEvent::PartEnd { index: 0 }
+        );
+        assert!(matches!(
+            assembler.drain().unwrap().unwrap(),
+            StreamEvent::End {
+                finish: FinishReason::Stop
+            }
+        ));
         assert!(assembler.drain().is_none());
         assert!(assembler.result().is_ok());
+    }
+
+    #[test]
+    fn a_url_audio_part_and_word_timestamps_are_both_whole_parts_before_end() {
+        let mut assembler = assembler(true);
+        let url = frame(json!({
+            "output": {
+                "audio": {"url": "https://example.com/a.mp3", "format": "mp3"},
+                "words": [{"word": "hi", "start": 0, "end": 1}]
+            }
+        }));
+        assert!(matches!(
+            assembler.apply(&url).unwrap().unwrap(),
+            StreamEvent::Start { .. }
+        ));
+        let finished = frame(json!({"output": {"type": "finished"}}));
+        let event = assembler.apply(&finished).unwrap().unwrap();
+        assert!(matches!(
+            &event,
+            StreamEvent::Part {
+                index: 0,
+                part: Part::Audio {
+                    source: MediaSource::Url { .. },
+                    ..
+                }
+            }
+        ));
+        assert_eq!(
+            assembler.drain().unwrap().unwrap(),
+            StreamEvent::PartEnd { index: 0 }
+        );
+        assert!(matches!(
+            assembler.drain().unwrap().unwrap(),
+            StreamEvent::Part {
+                index: 1,
+                part: Part::Data { .. }
+            }
+        ));
+        assert_eq!(
+            assembler.drain().unwrap().unwrap(),
+            StreamEvent::PartEnd { index: 1 }
+        );
+        assert!(matches!(
+            assembler.drain().unwrap().unwrap(),
+            StreamEvent::End {
+                finish: FinishReason::Stop
+            }
+        ));
+        assert!(assembler.drain().is_none());
+        let answer = assembler.result().unwrap();
+        assert!(matches!(
+            &answer.message.content.0[0],
+            Part::Audio {
+                source: MediaSource::Url { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &answer.message.content.0[1],
+            Part::Data { value, .. } if value.as_array().is_some_and(|words| words.len() == 1)
+        ));
     }
 
     #[test]
@@ -601,7 +701,55 @@ mod tests {
         }));
         let error = assembler.apply(&stop).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unusable);
+        let mut events = Vec::new();
+        while let Some(event) = assembler.drain() {
+            events.push(event.unwrap());
+        }
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                StreamEvent::Part { .. } | StreamEvent::PartEnd { .. }
+            )),
+            "a failed settle emits no whole part: {events:?}"
+        );
         assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Unusable);
+    }
+
+    #[test]
+    fn a_truncated_url_and_word_timestamp_stream_emits_no_whole_part() {
+        let mut assembler = assembler(true);
+        assembler
+            .apply(&frame(json!({
+                "output": {
+                    "audio": {"url": "https://example.com/a.mp3", "format": "mp3"},
+                    "words": [{"word": "hi", "start": 0, "end": 1}]
+                }
+            })))
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = assembler.drain() {
+            events.push(event.unwrap());
+        }
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                StreamEvent::Part { .. } | StreamEvent::PartEnd { .. }
+            )),
+            "a truncated stream emits no whole part: {events:?}"
+        );
+        assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Truncated);
+    }
+
+    #[test]
+    fn an_empty_url_audio_frame_is_unusable() {
+        let mut assembler = assembler(false);
+        let error = assembler
+            .apply(&frame(json!({
+                "output": {"audio": {"url": ""}}
+            })))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("output.audio"));
     }
 
     #[test]

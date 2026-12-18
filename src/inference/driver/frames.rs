@@ -19,6 +19,7 @@ use futures_util::StreamExt;
 use tokio::time::timeout;
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::inference::driver::transport::transport;
 use crate::inference::{GenerateResponse, StreamEvent};
 use crate::tracing::event;
 
@@ -220,21 +221,31 @@ impl Source for Network {
         Box::pin(async move {
             match self.stream.next().await {
                 Some(Ok(event)) => Ok(event),
-                Some(Err(EventStreamError::Transport(SseFailure::Limit(what, limit)))) => {
-                    Err(Error::new(
-                        ErrorKind::Unusable,
-                        format!("the event stream exceeded its {what} limit of {limit} bytes"),
-                    )
-                    .at("stream"))
-                }
-                Some(Err(error)) => Err(Error::new(
-                    ErrorKind::Unusable,
-                    format!("the event stream broke: {error}"),
-                )
-                .at("stream")),
+                Some(Err(error)) => Err(stream_error(error)),
                 None => Err(Error::new(ErrorKind::Truncated, "the stream ended").at("stream")),
             }
         })
+    }
+}
+
+/// One eventsource failure, classified the way the failure itself is.
+///
+/// The HTTP body's own failure is a transport failure and keeps its kind, so a timed-out stream is
+/// `Timeout` and a dropped connection is `Unavailable`. The byte limits and malformed SSE are this
+/// crate's own refusal to read the stream and stay `Unusable`.
+fn stream_error(error: EventStreamError<SseFailure>) -> Error {
+    match error {
+        EventStreamError::Transport(SseFailure::Limit(what, limit)) => Error::new(
+            ErrorKind::Unusable,
+            format!("the event stream exceeded its {what} limit of {limit} bytes"),
+        )
+        .at("stream"),
+        EventStreamError::Transport(SseFailure::Request(error)) => transport(error).at("stream"),
+        error => Error::new(
+            ErrorKind::Unusable,
+            format!("the event stream broke: {error}"),
+        )
+        .at("stream"),
     }
 }
 
@@ -337,6 +348,7 @@ where
                         return Some(event);
                     }
                     if self.assembler.settled() {
+                        self.finish();
                         return None;
                     }
                     continue;
@@ -596,6 +608,103 @@ mod tests {
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unavailable);
         assert_eq!(Box::new(stream).result().unwrap_err(), error);
+    }
+
+    #[tokio::test]
+    async fn a_done_frame_that_settles_without_an_event_finishes_the_stream() {
+        struct SettledOnDone {
+            done: bool,
+        }
+
+        impl StreamAssembler for SettledOnDone {
+            fn apply(&mut self, _data: &str) -> Result<Option<StreamEvent>> {
+                Ok(None)
+            }
+
+            fn done(&mut self) -> Result<()> {
+                self.done = true;
+                Ok(())
+            }
+
+            fn settled(&self) -> bool {
+                self.done
+            }
+
+            fn result(self: Box<Self>) -> Result<GenerateResponse> {
+                Ok(GenerateResponse {
+                    model: ModelRef::new("openai/gpt-5").unwrap(),
+                    message: crate::message::Message::assistant("done"),
+                    finish: FinishReason::Stop,
+                    outcome: Outcome::default(),
+                    warnings: Vec::new(),
+                })
+            }
+        }
+
+        let frames = vec![Event {
+            data: "[DONE]".to_owned(),
+            ..Event::default()
+        }];
+        let mut stream = ResponseStream::new(
+            SettledOnDone { done: false },
+            List::new(frames),
+            Duration::from_secs(1),
+        );
+        assert!(stream.next().await.is_none());
+        assert!(
+            stream.ended,
+            "a done frame that settles without a queued event still finishes the stream"
+        );
+    }
+
+    #[test]
+    fn a_non_transport_sse_failure_stays_unusable() {
+        let utf8 = String::from_utf8(vec![0xff]).unwrap_err();
+        let error = stream_error(EventStreamError::Utf8(utf8));
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("stream"));
+
+        let error = stream_error(EventStreamError::Transport(SseFailure::Limit("event", 64)));
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("stream"));
+        assert!(
+            error.message.contains("event") && error.message.contains("64"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_sse_transport_timeout_is_a_timeout_not_unusable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .timeout(Duration::from_millis(100))
+            .send()
+            .await
+            .unwrap();
+
+        let mut network = Network::new(response);
+        let error = network.next().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout, "{error}");
+        assert_eq!(error.field.as_deref(), Some("stream"));
+        server.abort();
     }
 
     #[test]

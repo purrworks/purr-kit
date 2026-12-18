@@ -119,6 +119,13 @@ pub(crate) fn read_audio(
             let url = object.get("url").and_then(Value::as_str);
             if data.is_some_and(str::is_empty) {
                 if let Some(url) = url {
+                    if url.is_empty() {
+                        return Err(Error::new(
+                            ErrorKind::Unusable,
+                            "a speech audio value carries an empty URL",
+                        )
+                        .at(at));
+                    }
                     return Ok(SpeechAudio::Url {
                         url: url.to_owned(),
                         format: object
@@ -491,6 +498,20 @@ mod tests {
             }
         ));
         assert!(answer.warnings.is_empty());
+    }
+
+    #[test]
+    fn an_empty_url_in_any_object_shape_is_unusable() {
+        for audio in [
+            json!({"url": ""}),
+            json!({"data": "", "url": ""}),
+            json!({"b64_json": "", "url": ""}),
+        ] {
+            let body = json!({"output": {"audio": audio}, "usage": {"characters": 2}});
+            let error = parse(&body, "dashscope", &requested(), None, false).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{audio}");
+            assert_eq!(error.field.as_deref(), Some("output.audio"));
+        }
     }
 
     #[test]

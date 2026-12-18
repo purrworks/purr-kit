@@ -202,7 +202,7 @@ impl Assembler {
                 let output = index_of(&event, "output_index");
                 let index = match event["item"]["type"].as_str().unwrap_or_default() {
                     "function_call" => {
-                        validate_call_arguments(&event["item"], &format!("output[{output}]"))?;
+                        validate_call(&event["item"], &format!("output[{output}]"))?;
                         self.indexer.end(output, 0)
                     }
                     // A message closes one content part at a time on `content_part.done`; its item
@@ -308,6 +308,33 @@ impl Assembler {
         )
         .at("stream"))
     }
+}
+
+/// Validate a function call before its part closes.
+///
+/// The terminal parser refuses a call with no id, a malformed name or unusable arguments; checking
+/// the same three facts here means a `PartEnd` is emitted only for a call the final answer can
+/// carry.
+fn validate_call(item: &Value, at: &str) -> Result<()> {
+    if !item
+        .get("call_id")
+        .and_then(Value::as_str)
+        .is_some_and(|call_id| !call_id.is_empty())
+    {
+        return Err(Error::new(ErrorKind::Unusable, "a tool call carries no call_id").at(at));
+    }
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new(ErrorKind::Unusable, "a tool call carries no name").at(at))?;
+    crate::message::ToolName::new(name).map_err(|error| {
+        Error::new(
+            ErrorKind::Unusable,
+            format!("the model called a tool by a name this crate cannot carry: {error}"),
+        )
+        .at(at)
+    })?;
+    validate_call_arguments(item, at)
 }
 
 /// Validate a function call's assembled arguments before its part closes.
@@ -1320,6 +1347,82 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unavailable);
         assert!(error.message.contains("boom"), "{error:?}");
+    }
+
+    #[test]
+    fn a_function_call_without_an_id_or_a_usable_name_emits_no_part_end() {
+        for item in [
+            json!({"type": "function_call", "name": "read", "arguments": "{}"}),
+            json!({"type": "function_call", "call_id": "", "name": "read", "arguments": "{}"}),
+            json!({"type": "function_call", "call_id": "call_1", "arguments": "{}"}),
+            json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "not a tool name",
+                "arguments": "{}"
+            }),
+        ] {
+            let mut assembler = assembler();
+            let error = assembler
+                .apply(
+                    &json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": item
+                    })
+                    .to_string(),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{item}");
+            assert_eq!(error.field.as_deref(), Some("output[0]"), "{item}");
+            assert!(assembler.into_answer().is_err(), "{item}");
+        }
+    }
+
+    #[test]
+    fn a_raw_reasoning_delta_matches_the_content_text_the_answer_carries() {
+        let mut assembler = assembler();
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "gAAA",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "raw"}]
+        });
+        let frames = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1"}
+            }),
+            json!({
+                "type": "response.reasoning_text.delta",
+                "output_index": 0,
+                "item_id": "rs_1",
+                "delta": "raw"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": item
+            }),
+            completed(json!([item])),
+        ];
+        let shown: Vec<StreamEvent> = frames
+            .into_iter()
+            .filter_map(|frame| feed(&mut assembler, frame))
+            .collect();
+        assert!(
+            matches!(&shown[0], StreamEvent::Reasoning { index: 0, text, .. } if text == "raw"),
+            "{shown:?}"
+        );
+        let answer = assembler.into_answer().unwrap();
+        match &answer.message.content.0[0] {
+            crate::message::Part::Reasoning { text, .. } => {
+                assert_eq!(text, "raw", "the streamed raw trace is the answer's trace")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

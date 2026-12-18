@@ -74,7 +74,7 @@ fn add_meter_sums_the_cache_split_and_drops_the_breakdowns() {
 
 #[test]
 fn fold_keeps_an_unreported_price_unreported() {
-    let total = Usage::default().fold(&billed(20, 5, 3));
+    let total = Usage::default().fold(&billed(20, 5, 3)).unwrap();
     assert!(
         total.billing.is_none(),
         "one reported half does not make an unknown whole known"
@@ -83,11 +83,53 @@ fn fold_keeps_an_unreported_price_unreported() {
 
 #[test]
 fn fold_adds_two_prices_in_the_same_money() {
-    let total = billed(10, 1, 7).fold(&billed(10, 1, 5));
+    let total = billed(10, 1, 7).fold(&billed(10, 1, 5)).unwrap();
     assert_eq!(
         total.billing.and_then(|billing| billing.cost),
         Some(Money::micro_usd(12))
     );
+}
+
+#[test]
+fn fold_refuses_prices_that_cannot_be_added_instead_of_dropping_the_cost() {
+    let eur = Usage {
+        input_tokens: 1,
+        billing: Some(Billing {
+            input_tokens: None,
+            output_tokens: None,
+            cost: Some(Money {
+                currency: "EUR".to_owned(),
+                units: 10,
+                scale: 6,
+            }),
+        }),
+        ..Usage::default()
+    };
+    let error = billed(1, 0, 10).fold(&eur).unwrap_err();
+    assert_eq!(error.kind, crate::error::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("billing.cost"));
+
+    let coarse = Usage {
+        input_tokens: 1,
+        billing: Some(Billing {
+            input_tokens: None,
+            output_tokens: None,
+            cost: Some(Money {
+                currency: "USD".to_owned(),
+                units: 1,
+                scale: 2,
+            }),
+        }),
+        ..Usage::default()
+    };
+    let error = billed(1, 0, 10).fold(&coarse).unwrap_err();
+    assert_eq!(error.kind, crate::error::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("billing.cost"));
+
+    let error = billed(1, 0, i64::MAX).fold(&billed(1, 0, 1)).unwrap_err();
+    assert_eq!(error.kind, crate::error::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("billing.cost"));
+    assert!(error.message.contains("overflow"), "{error:?}");
 }
 
 #[test]
@@ -151,6 +193,46 @@ fn add_meter_keeps_one_unknown_bucket_unknown() {
 }
 
 #[test]
+fn add_meter_keeps_an_unknown_work_meter_unknown() {
+    let left = Usage {
+        work: [(WorkKind::ImagesGenerated, 3)].into_iter().collect(),
+        ..Usage::default()
+    };
+    let right = Usage {
+        work: [
+            (WorkKind::ImagesGenerated, 2),
+            (WorkKind::VideosGenerated, 4),
+        ]
+        .into_iter()
+        .collect(),
+        ..Usage::default()
+    };
+    let total = left.add_meter(&right);
+    assert_eq!(total.work_value(WorkKind::ImagesGenerated), Some(5));
+    assert_eq!(
+        total.work_value(WorkKind::VideosGenerated),
+        None,
+        "a meter one side never reported is unknown, not zero plus four"
+    );
+    assert!(!total.work.contains_key(&WorkKind::VideosGenerated));
+
+    let neither = Usage::default().add_meter(&Usage::default());
+    assert!(neither.work.is_empty());
+}
+
+#[test]
+fn a_measured_zero_survives_when_both_sides_reported_it() {
+    let zero = Usage {
+        work: [(WorkKind::ImagesGenerated, 0)].into_iter().collect(),
+        ..Usage::default()
+    };
+    assert_eq!(
+        zero.add_meter(&zero).work_value(WorkKind::ImagesGenerated),
+        Some(0)
+    );
+}
+
+#[test]
 fn uncached_tokens_are_part_of_the_bounded_input_bucket_sum() {
     let usage = Usage {
         input_tokens: 10,
@@ -175,6 +257,62 @@ fn uncached_tokens_are_part_of_the_bounded_input_bucket_sum() {
         ..Usage::default()
     };
     fitting.validate().unwrap();
+}
+
+#[test]
+fn cache_bucket_sums_that_overflow_u64_are_refused_rather_than_saturated() {
+    let usage = Usage {
+        input_tokens: u64::MAX,
+        input: InputTokenUsage {
+            cache_read_tokens: Some(u64::MAX),
+            cache_write_tokens: Some(1),
+            uncached_tokens: None,
+        },
+        ..Usage::default()
+    };
+    let error = usage.validate().unwrap_err();
+    assert_eq!(error.kind, crate::error::ErrorKind::Invalid);
+    assert!(error.message.contains("cache and uncached"), "{error}");
+
+    let exact = Usage {
+        input_tokens: u64::MAX,
+        input: InputTokenUsage {
+            cache_read_tokens: Some(u64::MAX),
+            cache_write_tokens: Some(0),
+            uncached_tokens: None,
+        },
+        ..Usage::default()
+    };
+    assert_eq!(exact.validate(), Ok(()));
+}
+
+#[test]
+fn a_cache_write_breakdown_that_overflows_u64_is_refused_rather_than_saturated() {
+    let usage = Usage {
+        input_tokens: u64::MAX,
+        details: Details {
+            cache_writes: [(CacheTtl::FiveMinutes, u64::MAX), (CacheTtl::OneHour, 1)]
+                .into_iter()
+                .collect(),
+            ..Details::default()
+        },
+        ..Usage::default()
+    };
+    let error = usage.validate().unwrap_err();
+    assert_eq!(error.kind, crate::error::ErrorKind::Invalid);
+    assert!(error.message.contains("cache write breakdown"), "{error}");
+}
+
+#[test]
+fn a_total_that_overflows_u64_is_refused_rather_than_saturated() {
+    let usage = Usage {
+        input_tokens: u64::MAX,
+        output_tokens: 1,
+        ..Usage::default()
+    };
+    let error = usage.validate().unwrap_err();
+    assert_eq!(error.kind, crate::error::ErrorKind::Invalid);
+    assert!(error.message.contains("overflow"), "{error}");
 }
 
 #[test]

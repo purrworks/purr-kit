@@ -428,7 +428,9 @@ fn read_capped(manifest: &Path) -> Result<Option<String>> {
 /// `is_absolute` rather than `has_root`, which is the opposite of the choice in [`Skill::resource`]: a
 /// path that is rooted without a drive — `/srv/skills` on Windows — is relative to the current drive,
 /// and joining the working directory is exactly the right reading of it. There, the question was
-/// whether the path escapes; here it is whether the path is complete.
+/// whether the path escapes; here it is whether the path is complete. A path that is still not
+/// absolute after joining — a Windows drive-relative `C:skills`, which replaces the base instead of
+/// extending it — is refused rather than read against a drive's current directory later.
 pub(super) fn absolute(root: PathBuf) -> Result<PathBuf> {
     let root = if root.is_absolute() {
         root
@@ -439,6 +441,13 @@ pub(super) fn absolute(root: PathBuf) -> Result<PathBuf> {
             })?
             .join(root)
     };
+    if !root.is_absolute() {
+        return Err(Error::invalid(format!(
+            "the skills root {} does not resolve to an absolute path",
+            root.display()
+        ))
+        .at("directory"));
+    }
     if root.to_str().is_none() {
         return Err(Error::invalid(format!(
             "the skills root {} is not valid UTF-8",
@@ -1046,9 +1055,25 @@ mod tests {
             "absolute is unchanged"
         );
 
-        let relative_root = absolute(PathBuf::from("skills")).unwrap();
-        assert!(relative_root.is_absolute(), "{relative_root:?}");
-        assert_eq!(relative_root, here.join("skills"));
+        for relative in ["skills", "./skills", "some/../skills"] {
+            let relative_root = absolute(PathBuf::from(relative)).unwrap();
+            assert!(relative_root.is_absolute(), "{relative_root:?}");
+            assert_eq!(relative_root, here.join(relative));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_root_is_refused_rather_than_left_unresolved() {
+        // `C:skills` has a drive prefix but no root, and joining it replaces the working directory
+        // instead of extending it. The result names something relative to that drive's current
+        // directory, which is the drift `absolute` exists to remove.
+        for root in ["C:skills", "c:skills\\nested"] {
+            let error = absolute(PathBuf::from(root)).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Invalid, "{root}");
+            assert_eq!(error.field.as_deref(), Some("directory"), "{root}");
+            assert!(error.message.contains("absolute"), "{error:?}");
+        }
     }
 
     #[test]

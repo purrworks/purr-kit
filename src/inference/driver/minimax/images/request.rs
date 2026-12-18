@@ -56,6 +56,16 @@ pub(crate) struct PreparedImages {
     pub(crate) output_format: Option<ImageOutputFormat>,
 }
 
+/// The one user turn: its prompt, where that prompt sits, and its reference images.
+struct Conversation {
+    /// The prompt text.
+    prompt: String,
+    /// The prompt's content coordinate in `messages[0]`.
+    prompt_index: usize,
+    /// Reference images and their content coordinates.
+    images: Vec<(usize, MediaSource)>,
+}
+
 /// Build one H3 image request.
 pub(crate) fn build(
     model: &ModelRef,
@@ -64,25 +74,33 @@ pub(crate) fn build(
     streaming: bool,
 ) -> Result<PreparedImages> {
     crate::inference::driver::model::check_model(model, config.vendor())?;
-    let (prompt, images) = conversation(request)?;
+    let conversation = conversation(request)?;
     let options = request
         .options
         .get::<ImagesOptions>()
         .cloned()
         .ok_or_else(|| Error::invalid("an image call needs its own options").at("options"))?;
-    let mut wires = Vec::with_capacity(images.len());
-    for (part_index, source) in &images {
+    // Cheap option and shape checks come before any inline image is base64-encoded.
+    check_shape(
+        &conversation.prompt,
+        conversation.prompt_index,
+        &conversation.images,
+        &options,
+        streaming,
+    )?;
+    check_extensions(&options)?;
+    let mut wires = Vec::with_capacity(conversation.images.len());
+    for (part_index, source) in &conversation.images {
         wires.push(media::wire_image(
             source,
             &format!("messages[0].content[{part_index}]"),
         )?);
     }
-    check_shape(&prompt, &images, &options, streaming)?;
-    let comparison_prompt = prompt.trim().to_owned();
+    let comparison_prompt = conversation.prompt.trim().to_owned();
 
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(model.name()));
-    body.insert("prompt".to_owned(), json!(prompt.clone()));
+    body.insert("prompt".to_owned(), json!(conversation.prompt));
     if !wires.is_empty() {
         let images = wires
             .iter()
@@ -122,6 +140,32 @@ pub(crate) fn build(
         body.insert("stream".to_owned(), json!(true));
     }
     for (key, value) in &options.additional_parameters {
+        body.insert(key.clone(), value.clone());
+    }
+
+    let resource = if conversation.images.is_empty() {
+        Resource::ImagesGenerations
+    } else {
+        Resource::ImageEdits
+    };
+    let prepared = Prepared::from_value(resource, Value::Object(body), model.clone())?;
+    let size = prepared.body.len() as u64;
+    if size > BODY_LIMIT {
+        return Err(Error::invalid(format!(
+            "an image request body is at most {BODY_LIMIT} bytes, and this one is {size}"
+        ))
+        .at("messages[0].content"));
+    }
+    Ok(PreparedImages {
+        prepared,
+        prompt: comparison_prompt,
+        output_format: options.output_format,
+    })
+}
+
+/// Refuse an extension that would replace one of the fields this driver owns.
+fn check_extensions(options: &ImagesOptions) -> Result<()> {
+    for key in options.additional_parameters.keys() {
         if OWNED.contains(&key.as_str()) {
             return Err(Error::invalid(format!(
                 "{key:?} is a field this driver owns, and an extension may not replace it"
@@ -131,39 +175,12 @@ pub(crate) fn build(
                 ImagesOptions::ID
             )));
         }
-        body.insert(key.clone(), value.clone());
     }
-
-    let body = Value::Object(body);
-    let size = serde_json::to_vec(&body)
-        .map_err(|error| {
-            Error::invalid(format!("the image request body cannot be encoded: {error}"))
-                .at("messages")
-        })?
-        .len() as u64;
-    if size > BODY_LIMIT {
-        return Err(Error::invalid(format!(
-            "an image request body is at most {BODY_LIMIT} bytes, and this one is {size}"
-        ))
-        .at("messages[0].content"));
-    }
-    Ok(PreparedImages {
-        prepared: Prepared {
-            resource: if images.is_empty() {
-                Resource::ImagesGenerations
-            } else {
-                Resource::ImageEdits
-            },
-            body,
-            model: model.clone(),
-        },
-        prompt: comparison_prompt,
-        output_format: options.output_format,
-    })
+    Ok(())
 }
 
 /// The one user turn: exactly one prompt, plus reference images with their content coordinates.
-fn conversation(request: &ModelRequest) -> Result<(String, Vec<(usize, MediaSource)>)> {
+fn conversation(request: &ModelRequest) -> Result<Conversation> {
     if request.instructions.is_some() {
         return Err(
             Error::invalid("an image operation has no instructions field").at("instructions"),
@@ -198,7 +215,7 @@ fn conversation(request: &ModelRequest) -> Result<(String, Vec<(usize, MediaSour
                         Error::invalid("an image operation takes exactly one text prompt").at(at),
                     );
                 }
-                prompt = Some(text.clone());
+                prompt = Some((text.clone(), index));
             }
             Part::Image { source } => images.push((index, source.clone())),
             other => {
@@ -210,15 +227,20 @@ fn conversation(request: &ModelRequest) -> Result<(String, Vec<(usize, MediaSour
             }
         }
     }
-    let prompt = prompt.ok_or_else(|| {
+    let (prompt, prompt_index) = prompt.ok_or_else(|| {
         Error::invalid("an image operation takes exactly one text prompt").at("messages[0].content")
     })?;
-    Ok((prompt, images))
+    Ok(Conversation {
+        prompt,
+        prompt_index,
+        images,
+    })
 }
 
 /// Every rule the typed options and the conversation must agree on.
 fn check_shape(
     prompt: &str,
+    prompt_index: usize,
     images: &[(usize, MediaSource)],
     options: &ImagesOptions,
     streaming: bool,
@@ -234,7 +256,7 @@ fn check_shape(
         return Err(Error::invalid(format!(
             "an image prompt carries at most {PROMPT_LIMIT} characters, and this one has {characters}"
         ))
-        .at("messages[0].content[0]"));
+        .at(format!("messages[0].content[{prompt_index}]")));
     }
     if images.len() > REFERENCE_LIMIT {
         return Err(Error::invalid(format!(
@@ -357,6 +379,10 @@ mod tests {
         request
     }
 
+    fn body(prepared: &PreparedImages) -> Value {
+        serde_json::from_slice(&prepared.prepared.body).unwrap()
+    }
+
     fn options() -> ImagesOptions {
         ImagesOptions {
             n: Some(2),
@@ -378,7 +404,7 @@ mod tests {
         let prepared = build(&model(), &request, &config(), false).unwrap();
         assert_eq!(prepared.prepared.resource, Resource::ImagesGenerations);
         assert_eq!(prepared.prompt, "an orange cat");
-        let body = &prepared.prepared.body;
+        let body = body(&prepared);
         assert_eq!(body["model"], "MiniMax-H3-Image");
         assert_eq!(body["prompt"], "an orange cat");
         assert_eq!(body["n"], 2);
@@ -440,7 +466,8 @@ mod tests {
         request.options.insert(ImagesOptions::default());
         let prepared = build(&model(), &request, &config(), false).unwrap();
         assert_eq!(prepared.prepared.resource, Resource::ImageEdits);
-        let images = prepared.prepared.body["images"].as_array().unwrap();
+        let body = body(&prepared);
+        let images = body["images"].as_array().unwrap();
         assert_eq!(images.len(), 2);
         assert_eq!(images[0]["image_url"], "data:image/png;base64,AQID");
         assert_eq!(images[1]["image_url"], "https://example.com/ref.png");
@@ -450,8 +477,9 @@ mod tests {
     fn a_streaming_build_sets_the_driver_owned_stream_flag_and_url_format() {
         let request = request(Content::text("a cat"));
         let prepared = build(&model(), &request, &config(), true).unwrap();
-        assert_eq!(prepared.prepared.body["stream"], true);
-        assert_eq!(prepared.prepared.body["response_format"], "url");
+        let body = body(&prepared);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["response_format"], "url");
     }
 
     #[test]
@@ -463,6 +491,24 @@ mod tests {
         let long = request(Content::text("x".repeat(PROMPT_LIMIT + 1)));
         let error = build(&model(), &long, &config(), false).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("messages[0].content[0]"));
+
+        let image_first = request(Content::new([
+            Part::Image {
+                source: MediaSource::Url {
+                    media_type: "image/png".to_owned(),
+                    url: "https://example.com/ref.png".to_owned(),
+                },
+            },
+            Part::Text {
+                text: "x".repeat(PROMPT_LIMIT + 1),
+            },
+        ]));
+        let error = build(&model(), &image_first, &config(), false).unwrap_err();
+        assert_eq!(
+            error.field.as_deref(),
+            Some("messages[0].content[1]"),
+            "the coordinate is the prompt's own part, not always the first"
+        );
 
         let two_prompts = request(Content::new([
             Part::Text {
@@ -696,7 +742,31 @@ mod tests {
             ..ImagesOptions::default()
         });
         let prepared = build(&model(), &extension, &config(), false).unwrap();
-        assert_eq!(prepared.prepared.body["output_compression"], 80);
+        assert_eq!(body(&prepared)["output_compression"], 80);
+    }
+
+    #[test]
+    fn options_are_checked_before_an_inline_image_is_encoded() {
+        // The image source is unusable, and the option is invalid too. Checking shape first must
+        // report the option, rather than spending the base64 encode and failing on the image.
+        let mut request = request(Content::new([
+            Part::Text {
+                text: "edit".to_owned(),
+            },
+            Part::Image {
+                source: MediaSource::Inline {
+                    media_type: "audio/mpeg".to_owned(),
+                    bytes: vec![1, 2, 3],
+                },
+            },
+        ]));
+        request.options.insert(ImagesOptions {
+            n: Some(11),
+            ..ImagesOptions::default()
+        });
+        let error = build(&model(), &request, &config(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert!(error.field.as_deref().unwrap().ends_with(".n"), "{error:?}");
     }
 
     #[test]

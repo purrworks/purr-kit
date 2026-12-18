@@ -144,12 +144,17 @@ impl Usage {
     /// and deliberately **not** `details` or `billing`: a breakdown and a price
     /// have no provider-independent sum, and a price describes one call rather
     /// than an amount to add up.
+    ///
+    /// A work meter survives only when both sides reported it: an absent meter is
+    /// unknown rather than zero, so adding it as zero would turn an unknown into a
+    /// measured total.
     #[must_use]
     pub fn add_meter(&self, other: &Self) -> Self {
-        let mut work = self.work.clone();
-        for (kind, value) in &other.work {
-            let entry = work.entry(*kind).or_insert(0);
-            *entry = entry.saturating_add(*value);
+        let mut work = BTreeMap::new();
+        for (kind, value) in &self.work {
+            if let Some(other) = other.work.get(kind) {
+                work.insert(*kind, value.saturating_add(*other));
+            }
         }
         Self {
             input_tokens: self.input_tokens.saturating_add(other.input_tokens),
@@ -179,22 +184,42 @@ impl Usage {
     ///
     /// An unknown price stays unknown unless **both** sides reported one, in the
     /// same currency and scale: one known half does not make an unknown whole
-    /// known, and a currency conversion is not this type's decision.
-    #[must_use]
-    pub fn fold(&self, other: &Self) -> Self {
+    /// known, and a currency conversion is not this type's decision. Two reported
+    /// prices that cannot be added — a currency or scale mismatch, or an integer
+    /// overflow — are refused rather than silently turned into no price.
+    ///
+    /// # Errors
+    ///
+    /// Both sides reported a price and the two cannot be added: mismatched currency
+    /// or scale, or units that overflow `i64`. The error is
+    /// [`ErrorKind::Invalid`](crate::ErrorKind::Invalid) at `billing.cost`.
+    pub fn fold(&self, other: &Self) -> Result<Self> {
         let mut total = self.add_meter(other);
         total.billing = match (&self.billing, &other.billing) {
             (Some(mine), Some(theirs)) => Some(Billing {
                 input_tokens: sum_options(mine.input_tokens, theirs.input_tokens),
                 output_tokens: sum_options(mine.output_tokens, theirs.output_tokens),
                 cost: match (&mine.cost, &theirs.cost) {
-                    (Some(a), Some(b)) => a.checked_add(b),
+                    (Some(a), Some(b)) => Some(a.checked_add(b).ok_or_else(|| {
+                        if a.currency != b.currency || a.scale != b.scale {
+                            Error::invalid(format!(
+                                "cannot add a price in {} at scale {} to one in {} at scale {}",
+                                a.currency, a.scale, b.currency, b.scale
+                            ))
+                        } else {
+                            Error::invalid(format!(
+                                "adding prices in {} at scale {} overflows the integer unit range",
+                                a.currency, a.scale
+                            ))
+                        }
+                        .at("billing.cost")
+                    })?),
                     _ => None,
                 },
             }),
             _ => None,
         };
-        total
+        Ok(total)
     }
 
     /// The consistency rules, run where a response is validated rather than on
@@ -202,16 +227,24 @@ impl Usage {
     ///
     /// Two shapes: a bucket may not exceed the total it is a subset of, and a
     /// breakdown may not exceed its total either. Over-reporting is a
-    /// contradiction; under-reporting is merely unattributed.
+    /// contradiction; under-reporting is merely unattributed. A sum that would
+    /// overflow `u64` is refused rather than saturated.
     pub fn validate(&self) -> Result<()> {
+        if self.input_tokens.checked_add(self.output_tokens).is_none() {
+            return Err(Error::invalid(format!(
+                "prompt tokens ({}) and generated tokens ({}) overflow the total",
+                self.input_tokens, self.output_tokens
+            )));
+        }
         // Not `sum_options`: an unknown half must not hide a known bucket. Summing two meters keeps
-        // an unknown, but checking a bound only needs the parts that were reported.
+        // an unknown, but checking a bound only needs the parts that were reported. The sum is in
+        // `u128` because saturating at `u64::MAX` would let an over-report equal the total.
         let cache_sum = known_sum(
             self.input.cache_read_tokens,
             self.input.cache_write_tokens,
             self.input.uncached_tokens,
         );
-        if cache_sum > self.input_tokens {
+        if cache_sum > u128::from(self.input_tokens) {
             return Err(Error::invalid(format!(
                 "cache and uncached input tokens ({cache_sum}) exceed the prompt total ({})",
                 self.input_tokens
@@ -221,9 +254,9 @@ impl Usage {
             .details
             .cache_writes
             .values()
-            .copied()
-            .fold(0u64, u64::saturating_add);
-        if writes_sum > self.input_tokens {
+            .try_fold(0u128, |sum, value| sum.checked_add(u128::from(*value)))
+            .ok_or_else(|| Error::invalid("cache write breakdown overflows the prompt total"))?;
+        if writes_sum > u128::from(self.input_tokens) {
             return Err(Error::invalid(format!(
                 "cache write breakdown ({writes_sum}) exceeds the prompt total ({})",
                 self.input_tokens
@@ -265,10 +298,8 @@ impl Usage {
 /// [`sum_options`] keeps an unknown half unknown because adding an unknown as zero is a quieter
 /// lie. That rule is right for a total and wrong for a bound: a cache bucket that *was* reported and
 /// exceeds the prompt total is a contradiction whether or not its sibling was reported.
-fn known_sum(left: Option<u64>, middle: Option<u64>, right: Option<u64>) -> u64 {
-    left.unwrap_or(0)
-        .saturating_add(middle.unwrap_or(0))
-        .saturating_add(right.unwrap_or(0))
+fn known_sum(left: Option<u64>, middle: Option<u64>, right: Option<u64>) -> u128 {
+    u128::from(left.unwrap_or(0)) + u128::from(middle.unwrap_or(0)) + u128::from(right.unwrap_or(0))
 }
 
 fn sum_options(left: Option<u64>, right: Option<u64>) -> Option<u64> {

@@ -5,8 +5,21 @@ caller has to act on is named with the shape it changed.
 
 ## Unreleased
 
+### Changed
+
+- **Breaking:** `Usage::fold` returns `Result<Usage>` and refuses prices that cannot be added — a
+  currency or scale mismatch, or units that overflow `i64` — rather than silently dropping the cost.
+  `Usage::add_meter` keeps a work meter only when both sides reported it, and `Usage::validate`
+  refuses token totals or cache sums that overflow instead of saturating them into a passing check.
+
 ### Fixed
 
+- DashScope streams report a JSON refusal carried by HTTP 200 rather than a truncated stream, close
+  URL audio and word-timestamp parts before `End`, refuse malformed tool indices, blank error
+  messages and empty media URLs, and request `result_format: "message"` for transcription. `Message`
+  equality treats empty metadata as absent, a skills root that cannot resolve to an absolute path is
+  invalid, `Provider::embed` refuses zero dimensions before dispatch, and `CheckedStream` latches an
+  interim usage failure through to `result`.
 - MCP connections and requests are bounded by timeouts; expired HTTP sessions are not replayed,
   response caching is disabled, 401/403 map to `Denied`, URL credentials are redacted from transport
   errors, and failed-call summaries are bounded. Tool argument decoding no longer repeats unexpected

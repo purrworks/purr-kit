@@ -57,7 +57,7 @@ use reqwest::header::HeaderMap;
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::anthropic::config::Resource;
 use crate::inference::driver::transport::{
-    Client, body_text, header, insert, now, request_id, retry_after_millis,
+    Client, body_text, body_text_within, header, insert, now, request_id, retry_after_millis,
 };
 use crate::inference::{
     GenerateResponse, Generator, ModelRef, ModelRequest, Provider, ProviderOptions, Stream,
@@ -184,7 +184,7 @@ impl Anthropic {
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
         if !status.is_success() {
-            let text = body_text(response).await?;
+            let text = body_text_within(response, self.config.timeout).await?;
             let mut error = status_error(status.as_u16(), &text);
             if let Some(delay) = retry_after
                 .as_deref()
@@ -280,6 +280,54 @@ mod tests {
             Extra::default(),
         );
         Anthropic::new(config).unwrap().provider()
+    }
+
+    #[tokio::test]
+    async fn a_stream_refusal_whose_body_stalls_is_bounded_by_the_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let config = Config {
+            endpoint: Endpoint::Compatible {
+                base_url: format!("http://{address}"),
+            },
+            auth: Auth::Header {
+                name: "x-api-key".to_owned(),
+                value: "sk-ant-1".to_owned(),
+            },
+            timeout: std::time::Duration::from_millis(100),
+            ..Config::default()
+        };
+        let built = Anthropic::new(config).unwrap();
+        let request = ModelRequest {
+            messages: std::sync::Arc::from([crate::message::Message::user("hi")]),
+            ..ModelRequest::default()
+        };
+        let started = std::time::Instant::now();
+        let error = built
+            .generate_stream(&model(), request)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, ErrorKind::Timeout, "{error}");
+        assert_eq!(error.field.as_deref(), Some("body"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the refusal body wait was not bounded by the configured timeout"
+        );
+        server.abort();
     }
 
     #[tokio::test]

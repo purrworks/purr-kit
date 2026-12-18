@@ -274,6 +274,46 @@ fn a_thinking_block_with_prose_is_replayed_as_thinking() {
 }
 
 #[test]
+fn reasoning_from_another_vendor_is_not_replayed() {
+    for text in ["thinking", ""] {
+        let prepared = build(
+            &requested(),
+            &request(vec![
+                Message::user("hi"),
+                assistant([
+                    Part::Reasoning {
+                        text: text.to_owned(),
+                        signature: Some("gAAA".to_owned()),
+                        id: Some("rs_1".to_owned()),
+                        source: Some("openai".to_owned()),
+                    },
+                    Part::Text {
+                        text: "answer".to_owned(),
+                    },
+                ]),
+            ]),
+            &config(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(prepared.warnings.len(), 1, "{text:?}");
+        assert_eq!(
+            prepared.warnings[0].code, "reasoning_not_replayable",
+            "{text:?}"
+        );
+        assert!(
+            prepared.warnings[0].message.contains("openai"),
+            "the warning names the vendor whose signature was dropped: {:?}",
+            prepared.warnings[0]
+        );
+        let content = prepared.body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "{text:?}: {content:?}");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "answer");
+    }
+}
+
+#[test]
 fn a_missing_max_tokens_defaults_and_says_so() {
     // The wire cannot express "no ceiling", so a refusal here would fail the most ordinary call
     // there is; the substitution is reported instead.

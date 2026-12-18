@@ -180,6 +180,23 @@ async fn a_decision_answers_unsupported_and_an_empty_embedding_is_invalid() {
 }
 
 #[tokio::test]
+async fn zero_embedding_dimensions_are_refused_before_the_driver_is_called() {
+    let driver = driver("http://127.0.0.1:1/api/v1");
+    let request = EmbedRequest {
+        input: vec![Content::text("one")],
+        dimensions: Some(0),
+        ..EmbedRequest::default()
+    };
+    let error = driver
+        .provider()
+        .embed(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("dimensions"));
+}
+
+#[tokio::test]
 async fn a_default_pure_text_call_uses_the_multimodal_route() {
     let (base, server) = serve("200 OK", "application/json", text_answer());
     let driver = driver(&base);
@@ -364,6 +381,91 @@ async fn a_stream_that_ends_without_a_terminal_frame_is_truncated() {
     }
     assert_eq!(failure.unwrap().kind, ErrorKind::Truncated);
     assert_eq!(stream.result().unwrap_err().kind, ErrorKind::Truncated);
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_streamed_success_with_a_json_error_body_keeps_the_providers_refusal() {
+    let body = json!({
+        "code": "Throttling.RateQuota",
+        "message": "slow down",
+        "request_id": "body-rx"
+    })
+    .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nRetry-After: 5\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0u8; 4096];
+        let _ = stream.read(&mut buffer).unwrap();
+        stream.write_all(response.as_bytes()).unwrap();
+    });
+    let driver = driver(&format!("http://{address}/api/v1"));
+    let error = driver
+        .provider()
+        .generate_stream(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::Budget);
+    assert_eq!(error.retry_after_millis, Some(5_000));
+    assert!(error.is_retryable());
+    assert!(error.message.contains("slow down"), "{error:?}");
+    assert!(error.message.contains("body-rx"), "{error:?}");
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_streamed_success_that_is_not_an_event_stream_is_not_reported_as_truncated() {
+    let (base, server) = serve(
+        "200 OK",
+        "application/json",
+        json!({"output": {"choices": []}}).to_string(),
+    );
+    let driver = driver(&base);
+    let error = driver
+        .provider()
+        .generate_stream(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    assert!(error.message.contains("200"), "{error:?}");
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_streamed_success_with_an_event_stream_content_type_parameter_is_still_read() {
+    let body = format!("{}{}", text_frame("hel"), terminal_frame());
+    let (base, server) = serve("200 OK", "text/event-stream; charset=utf-8", body);
+    let driver = driver(&base);
+    let mut stream = driver
+        .provider()
+        .generate_stream(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request(),
+        )
+        .await
+        .unwrap();
+    let mut text = String::new();
+    while let Some(event) = stream.next().await {
+        if let StreamEvent::Text { text: fragment, .. } = event.unwrap() {
+            text.push_str(&fragment);
+        }
+    }
+    assert_eq!(text, "hel");
+    assert_eq!(stream.result().unwrap().message.content.as_text(), "hel");
     server.join().unwrap();
 }
 

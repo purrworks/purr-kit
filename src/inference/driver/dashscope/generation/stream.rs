@@ -470,10 +470,13 @@ impl Assembler {
         let object = call.as_object().ok_or_else(|| {
             Error::new(ErrorKind::Unusable, "a tool call is not an object").at(&at)
         })?;
-        let wire_index = object
-            .get("index")
-            .and_then(Value::as_u64)
-            .unwrap_or(position as u64);
+        let wire_index = match object.get("index") {
+            None => position as u64,
+            Some(value) => value.as_u64().ok_or_else(|| {
+                Error::new(ErrorKind::Unusable, "a tool call's index is not an integer")
+                    .at(format!("{at}.index"))
+            })?,
+        };
         let id = match object.get("id") {
             None | Some(Value::Null) => None,
             Some(Value::String(id)) => Some(id.clone()),
@@ -990,6 +993,53 @@ mod tests {
             matches!(second, StreamEvent::ToolCall { ref id, .. } if id.as_deref() == Some("call_2"))
         );
         assert!(assembler.drain().is_none());
+    }
+
+    #[test]
+    fn a_malformed_tool_call_index_is_refused_rather_than_treated_as_missing() {
+        let mut assembler = assembler();
+        assembler.apply(&text_frame("")).unwrap();
+        let bad = frame(json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {"role": "assistant", "content": "", "tool_calls": [{
+                    "index": "zero", "id": "call_1",
+                    "function": {"name": "read", "arguments": "{}"}
+                }]}
+            }]}
+        }));
+        let error = assembler.apply(&bad).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(
+            error.field.as_deref(),
+            Some("output.choices[0].message.tool_calls[0].index")
+        );
+        assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Unusable);
+    }
+
+    #[test]
+    fn a_tool_call_without_an_index_falls_back_to_its_position() {
+        let mut assembler = assembler();
+        assembler.apply(&text_frame("")).unwrap();
+        let calls = frame(json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call_1", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "call_2", "function": {"name": "b", "arguments": "{}"}}
+                ]}
+            }]}
+        }));
+        let first = assembler.apply(&calls).unwrap().unwrap();
+        assert!(
+            matches!(&first, StreamEvent::ToolCall { id, .. } if id.as_deref() == Some("call_1"))
+        );
+        let second = assembler.drain().unwrap().unwrap();
+        assert!(
+            matches!(&second, StreamEvent::ToolCall { id, .. } if id.as_deref() == Some("call_2"))
+        );
     }
 
     #[test]

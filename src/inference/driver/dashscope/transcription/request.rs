@@ -51,6 +51,9 @@ pub(crate) fn build(
         asr.insert(key.clone(), value.clone());
     }
     let mut parameters = Map::new();
+    // This driver reads the conversation's message result shape, whole or streamed; the default
+    // text shape carries neither annotations nor a message to accumulate.
+    parameters.insert("result_format".to_owned(), json!("message"));
     if streaming {
         parameters.insert("incremental_output".to_owned(), json!(true));
     }
@@ -203,6 +206,7 @@ mod tests {
             prepared.body["input"]["messages"][0]["content"][0]["audio"],
             "data:audio/wav;base64,AQID"
         );
+        assert_eq!(prepared.body["parameters"]["result_format"], "message");
         assert_eq!(prepared.body["parameters"]["asr_options"]["language"], "en");
         assert_eq!(
             prepared.body["parameters"]["asr_options"]["enable_itn"],
@@ -234,6 +238,7 @@ mod tests {
         let prepared = build(&model(), &request, &config(), true).unwrap();
         assert_eq!(prepared.body["input"]["messages"][0]["role"], "system");
         assert_eq!(prepared.body["input"]["messages"][1]["role"], "user");
+        assert_eq!(prepared.body["parameters"]["result_format"], "message");
         assert_eq!(prepared.body["parameters"]["incremental_output"], true);
         assert_eq!(
             prepared.body["parameters"]["asr_options"]["enable_itn"],

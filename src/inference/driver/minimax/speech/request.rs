@@ -160,11 +160,7 @@ pub(crate) fn build(
     }
 
     Ok(PreparedSpeech {
-        prepared: Prepared {
-            resource: Resource::Speech,
-            body: Value::Object(body),
-            model: model.clone(),
-        },
+        prepared: Prepared::from_value(Resource::Speech, Value::Object(body), model.clone())?,
         format: options
             .audio_setting
             .as_ref()
@@ -411,11 +407,15 @@ mod tests {
         }
     }
 
+    fn body(prepared: &PreparedSpeech) -> Value {
+        serde_json::from_slice(&prepared.prepared.body).unwrap()
+    }
+
     #[test]
     fn a_whole_request_posts_the_typed_groups_without_a_stream_flag() {
         let prepared = build(&model(), &request("say this", full()), &config(), false).unwrap();
         assert_eq!(prepared.prepared.resource, Resource::Speech);
-        let body = &prepared.prepared.body;
+        let body = body(&prepared);
         assert_eq!(body["model"], "speech-2.8-hd");
         assert_eq!(body["text"], "say this");
         assert!(body.get("stream").is_none());
@@ -446,9 +446,10 @@ mod tests {
         options.subtitle_enable = Some(true);
         options.subtitle_type = Some(super::super::options::SubtitleType::WordStreaming);
         let prepared = build(&model(), &request("say this", options), &config(), true).unwrap();
-        assert_eq!(prepared.prepared.body["stream"], true);
-        assert_eq!(prepared.prepared.body["output_format"], "hex");
-        assert_eq!(prepared.prepared.body["subtitle_type"], "word_streaming");
+        let body = body(&prepared);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["output_format"], "hex");
+        assert_eq!(body["subtitle_type"], "word_streaming");
     }
 
     #[test]
@@ -625,7 +626,7 @@ mod tests {
             .additional_parameters
             .insert("timbre_weights".to_owned(), json!([]));
         let prepared = build(&model(), &request("say this", options), &config(), false).unwrap();
-        assert_eq!(prepared.prepared.body["timbre_weights"], json!([]));
+        assert_eq!(body(&prepared)["timbre_weights"], json!([]));
     }
 
     #[test]

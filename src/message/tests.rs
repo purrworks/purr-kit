@@ -275,6 +275,9 @@ fn metadata_round_trips_and_stays_out_of_the_payload_when_empty() {
     };
     let json = serde_json::to_string(&empty).unwrap();
     assert!(!json.contains("metadata"), "{json}");
+    let back: Message = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, plain, "round trip agrees with the absent form");
+    assert_eq!(plain, empty, "empty metadata is the same message as none");
 
     let annotated = Message {
         metadata: Some(Metadata {
@@ -286,6 +289,10 @@ fn metadata_round_trips_and_stays_out_of_the_payload_when_empty() {
         }),
         ..Message::user("hi")
     };
+    assert_ne!(
+        annotated, plain,
+        "non-empty metadata still distinguishes two messages"
+    );
     let json = serde_json::to_string(&annotated).unwrap();
     let back: Message = serde_json::from_str(&json).unwrap();
     assert_eq!(back, annotated);

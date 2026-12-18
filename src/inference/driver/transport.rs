@@ -174,6 +174,25 @@ pub(crate) async fn body_text(response: reqwest::Response) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Read one response body within the call's deadline.
+///
+/// A streamed request deliberately carries no total `reqwest` deadline, because its body belongs to
+/// the driver's idle window. A non-success answer's body is not a stream, so reading it is bounded
+/// by the configured deadline instead of waiting for as long as the peer holds the socket open.
+pub(crate) async fn body_text_within(
+    response: reqwest::Response,
+    timeout: Duration,
+) -> Result<String> {
+    match tokio::time::timeout(timeout, body_text(response)).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::new(
+            ErrorKind::Timeout,
+            format!("no response body arrived within {timeout:?}"),
+        )
+        .at("body")),
+    }
+}
+
 /// Read one response body into memory, never accumulating past `limit` bytes.
 async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     if let Some(length) = response.content_length()
@@ -618,6 +637,40 @@ mod tests {
         assert!(
             error.message.contains("1024") && error.message.contains("16"),
             "{error:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_response_body_that_never_arrives_is_bounded_by_its_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\nConnection: close\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let response = direct_client()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = body_text_within(response, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout, "{error}");
+        assert_eq!(error.field.as_deref(), Some("body"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the body wait was not bounded by the call's deadline"
         );
         server.abort();
     }
