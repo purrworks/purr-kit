@@ -24,6 +24,11 @@ pub struct Refresh {
     pub added: Vec<ToolName>,
     /// Names whose definition changed, compared by value: the same schema written twice is not a change,
     /// and a caller that invalidated its prompt over one would be paying for nothing.
+    ///
+    /// Only source-owned tools are compared here. A tool registered through
+    /// [`register`](super::Registry::register) or [`extend`](super::Registry::extend) is published
+    /// immediately and its definition is not read by a refresh, so a local tool whose definition is
+    /// computed dynamically is not reported as changed.
     pub changed: Vec<ToolName>,
     /// Names that disappeared.
     ///

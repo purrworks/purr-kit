@@ -1,7 +1,8 @@
 //! A catalogue that can be replaced while it is being read.
 
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::Directory;
 use crate::error::Result;
@@ -52,16 +53,22 @@ impl Refresh {
 /// **outside** the lock and swapped in whole — a search already in progress never waits for it. What
 /// waits is the next read, for the duration of moving an `Arc`.
 ///
-/// Two concurrent refreshes both rebuild outside the lock, and the comparison and swap happen under
-/// one write lock: the first to take it reports changes from the snapshot it replaced, and the second
-/// reports changes from the snapshot the first installed. Neither can leave a half-built catalogue,
-/// and the two reports together describe one serial chain rather than both claiming the same change.
+/// Two concurrent refreshes may rebuild at the same time, but their comparisons and swaps are
+/// serialized apart from readers: each build carries a sequence taken before it reads the filesystem,
+/// and a build that finishes after a later one has already landed is dropped rather than replacing
+/// the newer snapshot with an older read. While the comparison walks the skills it holds only that
+/// refresh ordering lock, not the snapshot's write lock, so readers keep serving from the snapshot
+/// already in place; the write lock is taken only to move the new `Arc` in. The reports together
+/// describe one serial chain rather than both claiming the same change.
 ///
 /// A refresh that fails keeps the previous snapshot serving. An agent whose skills failed to re-read is
 /// degraded; an agent whose skills vanished because a file was half-written is broken.
 pub struct Live {
     root: PathBuf,
     current: RwLock<Arc<Directory>>,
+    sequence: AtomicU64,
+    /// Serializes comparison and swap, and carries the sequence of the snapshot installed last.
+    installing: Mutex<u64>,
 }
 
 impl Live {
@@ -78,6 +85,8 @@ impl Live {
         Ok(Self {
             root,
             current: RwLock::new(Arc::new(directory)),
+            sequence: AtomicU64::new(0),
+            installing: Mutex::new(0),
         })
     }
 
@@ -88,18 +97,46 @@ impl Live {
     /// The same as [`Directory::open`]. The previous snapshot keeps serving, so a transient failure
     /// degrades the catalogue rather than emptying it.
     pub fn refresh(&self) -> Result<Refresh> {
-        // Outside the lock: a rebuild takes as long as the filesystem does, and holding the write lock
-        // for it would make every reader wait on a disk.
-        let next = Directory::open(&self.root)?;
-        // The comparison and the swap take the same write lock, so two concurrent refreshes cannot
-        // both diff against the same old snapshot and report the same change twice.
-        let mut current = self
+        self.rebuild(|| Directory::open(&self.root), || {})
+    }
+
+    /// Rebuild and swap, with the build and the pre-comparison step injectable so a test can pause at
+    /// either point without touching the snapshot lock a reader uses.
+    fn rebuild<F, H>(&self, build: F, before_comparison: H) -> Result<Refresh>
+    where
+        F: FnOnce() -> Result<Directory>,
+        H: FnOnce(),
+    {
+        // Taken before the build reads anything, so a refresh that started earlier cannot overwrite the
+        // result of one that started later and landed first.
+        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        // Outside every lock: a rebuild takes as long as the filesystem does, and readers only touch
+        // `current`.
+        let next = build()?;
+        // The comparison and the swap are serialized separately from readers, so two refreshes report
+        // one serial chain without holding the snapshot's write lock while diffing.
+        let mut installed = self
+            .installing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Cloned under the read lock, which is released before the skills are walked.
+        let previous = self.snapshot();
+        if sequence < *installed {
+            // A refresh that started later has already installed its snapshot: keep it serving and
+            // report the serving snapshot's warnings as an unchanged refresh would.
+            return Ok(Refresh {
+                warnings: previous.warnings().to_vec(),
+                ..Refresh::default()
+            });
+        }
+        before_comparison();
+        let refresh = difference(&previous, &next);
+        // The write lock is held only to move the whole snapshot in.
+        *self
             .current
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = Arc::clone(&current);
-        let refresh = difference(&previous, &next);
-        *current = Arc::new(next);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(next);
+        *installed = sequence;
         Ok(refresh)
     }
 
@@ -421,6 +458,92 @@ mod tests {
         // Rename the directory so the name agrees, and the warning goes away.
         fs::rename(root.path().join("review-copy"), root.path().join("review")).unwrap();
         assert!(live.refresh().unwrap().warnings.is_empty());
+    }
+
+    #[test]
+    fn an_older_refresh_finishing_late_does_not_replace_a_newer_snapshot() {
+        let root = Root::new();
+        root.write("review", "Check a diff");
+        let live = Live::open(root.path()).unwrap();
+        let (built_tx, built_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let live = &live;
+            let root = &root;
+            let older = scope.spawn(move || {
+                live.rebuild(
+                    || {
+                        let old = Directory::open(root.path())?;
+                        built_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(old)
+                    },
+                    || {},
+                )
+                .unwrap()
+            });
+
+            built_rx.recv().unwrap();
+            root.write("release", "Cut a version");
+            let newer = live.refresh().unwrap();
+            assert_eq!(
+                newer
+                    .added
+                    .iter()
+                    .map(SkillName::as_str)
+                    .collect::<Vec<_>>(),
+                ["release"],
+                "the newer refresh installs the snapshot it built"
+            );
+            release_tx.send(()).unwrap();
+            let older = older.join().unwrap();
+            assert!(
+                older.is_empty(),
+                "a late build does not report changes it did not install: {older:?}"
+            );
+        });
+
+        assert_eq!(
+            names(&live.list().unwrap()),
+            ["release", "review"],
+            "the newer snapshot keeps serving after the older build finishes"
+        );
+    }
+
+    #[test]
+    fn a_reader_is_not_gated_while_a_refresh_compares_snapshots() {
+        let root = Root::new();
+        root.write("review", "Check a diff");
+        let live = Live::open(root.path()).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let live = &live;
+            let root = &root;
+            let refresh = scope.spawn(move || {
+                live.rebuild(
+                    || Directory::open(root.path()),
+                    || {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    },
+                )
+                .unwrap()
+            });
+
+            entered_rx.recv().unwrap();
+            assert_eq!(
+                names(&live.list().unwrap()),
+                ["review"],
+                "a reader still gets the serving snapshot while a refresh is comparing"
+            );
+            assert_eq!(live.snapshot().skills().len(), 1);
+            assert_eq!(live.search(Query::new("diff")).unwrap().len(), 1);
+            release_tx.send(()).unwrap();
+            assert!(refresh.join().unwrap().is_empty());
+        });
     }
 
     #[test]

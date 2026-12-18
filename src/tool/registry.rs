@@ -19,7 +19,9 @@
 //! [`meta`](Registry::meta) and [`call`](Registry::call) read one `Arc` of what is serving, and
 //! [`refresh`](Registry::refresh) builds the next snapshot outside the lock and swaps it in whole. A
 //! source that takes a second to answer therefore delays the next prompt and never a reader, and a
-//! query answers from one snapshot even if a refresh lands while it runs.
+//! query answers from one snapshot even if a refresh lands while it runs. A batch takes its snapshot
+//! once when it begins, so a refresh landing between two calls replaces what the next batch sees
+//! rather than mixing two catalogues into one batch.
 //!
 //! [`Clone`] copies that snapshot rather than sharing it. A clone starts out serving the same tools and
 //! the two are independent afterwards: sharing the cell would be sharing half a registry, because a
@@ -339,6 +341,9 @@ impl Registry {
     /// tool messages correspond to its calls, and a reordering is a conversation that no longer lines
     /// up.
     ///
+    /// Every call resolves from the snapshot serving when the batch began, so a refresh that lands
+    /// between two calls does not mix two catalogues into the same batch.
+    ///
     /// A call that cannot run becomes a [`ToolResult`] with `is_error` set — an unknown name, a
     /// capability this caller does not carry, a tool that failed. Returning an error for the batch
     /// instead would hide the calls that did work, and the model reads results rather than status
@@ -353,10 +358,11 @@ impl Registry {
 
     /// Run a batch of calls, reporting each call's progress to a sink.
     ///
-    /// Sequential and in the order received, exactly like [`call_batch`](Registry::call_batch). Each
-    /// call's binding carries `progress`, and every part it emits names the tool and the call's id as
-    /// `Some(call.id)`. A call that cannot run produces no progress; one that fails keeps the progress
-    /// it emitted before failing and becomes a [`ToolResult`] with `is_error` set.
+    /// Sequential and in the order received, exactly like [`call_batch`](Registry::call_batch),
+    /// including resolving every call from the snapshot the batch began with. Each call's binding
+    /// carries `progress`, and every part it emits names the tool and the call's id as `Some(call.id)`.
+    /// A call that cannot run produces no progress; one that fails keeps the progress it emitted
+    /// before failing and becomes a [`ToolResult`] with `is_error` set.
     pub async fn call_batch_with_progress(
         &self,
         calls: &[ToolCall],
@@ -377,7 +383,8 @@ impl Registry {
     pub fn meta(&self, name: &str) -> Option<ToolMeta> {
         // A string no `ToolName` can hold is a name no tool can be registered under.
         let name = ToolName::new(name).ok()?;
-        self.resolve(&name).map(|tool| tool.meta())
+        let snapshot = self.snapshot();
+        self.resolve(&snapshot, &name).map(|tool| tool.meta())
     }
 
     /// Run one call by name.
@@ -392,7 +399,9 @@ impl Registry {
         capabilities: &CapView<'_>,
         arguments: &ToolArguments,
     ) -> Result<Content> {
-        self.dispatch(name, capabilities, arguments, None).await
+        let snapshot = self.snapshot();
+        self.dispatch(&snapshot, name, capabilities, arguments, None)
+            .await
     }
 
     /// Run one call by name, reporting the progress the tool emits to a sink.
@@ -413,7 +422,9 @@ impl Registry {
         arguments: &ToolArguments,
         progress: &dyn ToolProgressSink,
     ) -> Result<Content> {
+        let snapshot = self.snapshot();
         self.dispatch(
+            &snapshot,
             name,
             capabilities,
             arguments,
@@ -431,6 +442,7 @@ impl Registry {
     /// before the check is what keeps a refused call from reaching the tool or reporting progress.
     async fn dispatch(
         &self,
+        snapshot: &Snapshot,
         name: &ToolName,
         capabilities: &CapView<'_>,
         arguments: &ToolArguments,
@@ -442,7 +454,7 @@ impl Registry {
         // Resolved and taken out of the snapshot before the await: an `Arc` is a value, so the lock is
         // released here and a refresh that lands while the tool runs replaces the snapshot rather than
         // waiting for the call.
-        let tool = self.resolve(name).ok_or_else(|| {
+        let tool = self.resolve(snapshot, name).ok_or_else(|| {
             Error::new(ErrorKind::NotFound, format!("no tool named {name}")).at("tool")
         })?;
 
@@ -490,6 +502,9 @@ impl Registry {
         capabilities: &CapView<'_>,
         progress: Option<&dyn ToolProgressSink>,
     ) -> Vec<ToolResult> {
+        // One snapshot for the whole batch: a refresh that lands while one call runs must not change
+        // which tool a later call in the same batch resolves to.
+        let snapshot = self.snapshot();
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
             let observer = progress.map(|sink| Observer {
@@ -497,7 +512,13 @@ impl Registry {
                 sink,
             });
             let result = match self
-                .dispatch(&call.name, capabilities, &call.arguments, observer)
+                .dispatch(
+                    &snapshot,
+                    &call.name,
+                    capabilities,
+                    &call.arguments,
+                    observer,
+                )
                 .await
             {
                 Ok(content) => ToolResult::ok(&call.id, content),
@@ -519,8 +540,7 @@ impl Registry {
     /// to a caller would be a way to run a tool while skipping the declared-needs check and the
     /// narrowing that [`call`](Registry::call) exists to perform. `call`, `meta` and `definitions`
     /// answer every question a caller had for a tool.
-    fn resolve(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
-        let snapshot = self.snapshot();
+    fn resolve(&self, snapshot: &Snapshot, name: &ToolName) -> Option<Arc<dyn Tool>> {
         snapshot
             .served
             .get(name)
@@ -742,6 +762,12 @@ fn declared_nothing(tools: &[Arc<dyn Tool>]) -> Result<()> {
 /// answers to it, and the snapshot serves one tool under that name before and after. A caller that
 /// rebuilds its prompt over the report pays a rebuild and learns nothing false; one that watched for a
 /// name disappearing sees a name that is still callable, which is the safe direction to be wrong in.
+///
+/// Only source-owned tools are compared by definition. A process tool is published immediately rather
+/// than swapped by a refresh, so its owner never changes here and its definition is not read: a
+/// dynamic definition would otherwise report `changed` on every refresh and deep-copy every local
+/// tool for a report that says nothing. A source listing that returns the same `Arc` is unchanged by
+/// the same reasoning; a new tool object under the same source name is compared by value.
 fn difference(local: &Local, previous: &Snapshot, next: &Snapshot) -> Refresh {
     let before = serving(local, previous);
     let after = serving(local, next);
@@ -767,7 +793,11 @@ fn difference(local: &Local, previous: &Snapshot, next: &Snapshot) -> Refresh {
         match before.get(name) {
             None => refresh.added.push(name.clone()),
             Some((before_owner, _)) if before_owner != owner => refresh.added.push(name.clone()),
-            Some((_, before_tool)) if before_tool.definition() != tool.definition() => {
+            Some((_, before_tool)) if Arc::ptr_eq(before_tool, tool) => {}
+            Some((_, before_tool))
+                if matches!(owner, Owner::Source(_))
+                    && before_tool.definition() != tool.definition() =>
+            {
                 refresh.changed.push(name.clone());
             }
             Some(_) => {}

@@ -48,6 +48,10 @@ struct Calls {
     start_released: Gate,
     /// Makes the next `wait` fail, so a failed exit collection can be observed over the wire.
     fail_wait: AtomicBool,
+    /// Held while a test wants a started session to look still running, with its watcher parked.
+    hold_wait: AtomicBool,
+    waiting: Notify,
+    wait_released: Gate,
 }
 
 /// A semaphore with no permits, which `Default` does not give and a test wants.
@@ -113,6 +117,7 @@ impl SessionManager for FakeManager {
         Ok(Box::new(FakeSession {
             calls: Arc::clone(&self.calls),
             id: spec.id,
+            hold_wait: self.calls.hold_wait.load(Ordering::Relaxed),
         }))
     }
 
@@ -133,6 +138,7 @@ impl SessionManager for FakeManager {
 struct FakeSession {
     calls: Arc<Calls>,
     id: String,
+    hold_wait: bool,
 }
 
 #[async_trait]
@@ -198,6 +204,10 @@ impl Session for FakeSession {
                 "the fake host could not collect the exit",
             )
             .at("wait"));
+        }
+        if self.hold_wait {
+            self.calls.waiting.notify_waiters();
+            self.calls.wait_released.0.acquire().await.unwrap().forget();
         }
         Ok(SessionExit {
             code: Some(0),
@@ -749,6 +759,56 @@ async fn an_id_whose_session_ended_is_free_again() {
     assert_eq!(status(&again), 200);
     let answer: SessionAnswer = serde_json::from_str(body(&again)).unwrap();
     assert_eq!(answer.id, "once");
+}
+
+#[tokio::test]
+async fn a_session_that_ended_before_its_watcher_recorded_is_replaced_not_refused() {
+    let (endpoint, calls) = endpoint();
+    open(&endpoint, "build").await;
+    assert_eq!(status(&start(&endpoint, "build", "once").await), 200);
+    wait_for_exit(&endpoint, "once").await;
+
+    // Put the entry back in the window between the session's exit and the watcher recording it: the
+    // manager already treats the id as free and the exit is known, but the slot is still empty.
+    let ending = {
+        let sessions = endpoint.state.sessions.lock().await;
+        Arc::clone(&sessions.get("once").unwrap().ending)
+    };
+    *ending.lock().unwrap() = None;
+
+    let again = start(&endpoint, "build", "once").await;
+    assert_eq!(status(&again), 200, "{again}");
+    assert_eq!(
+        calls.closes.load(Ordering::Relaxed),
+        0,
+        "the endpoint killed a new session for an id whose previous session had already ended"
+    );
+    assert_eq!(calls.started.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_running_session_under_the_same_id_is_still_refused() {
+    let (endpoint, calls) = endpoint();
+    open(&endpoint, "build").await;
+    calls.hold_wait.store(true, Ordering::Relaxed);
+    let waiting = calls.waiting.notified();
+    tokio::pin!(waiting);
+    waiting.as_mut().enable();
+    assert_eq!(status(&start(&endpoint, "build", "once").await), 200);
+    waiting.await;
+    calls.hold_wait.store(false, Ordering::Relaxed);
+
+    let again = start(&endpoint, "build", "once").await;
+    assert_eq!(status(&again), 409, "{again}");
+    assert_eq!(failure(&again).field.as_deref(), Some("id"));
+    assert_eq!(
+        calls.closes.load(Ordering::Relaxed),
+        1,
+        "the conflicting new session must be closed rather than left running"
+    );
+
+    calls.wait_released.0.add_permits(1);
+    wait_for_exit(&endpoint, "once").await;
 }
 
 #[tokio::test]

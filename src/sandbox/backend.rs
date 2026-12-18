@@ -156,48 +156,66 @@ impl dyn Session {
     /// another page would be the hang this loop exists to avoid.
     pub async fn collect(self: Box<Self>) -> Result<(SessionExit, SessionOutput)> {
         let mut collected = SessionOutput::default();
-        let exit = loop {
-            let asked = collected.next_seq;
-            let page = self.read(asked, PAGE_BYTES).await?;
+        // The drain and the close are separated so a read or wait failure still releases the handle:
+        // returning early through `?` used to leave the process or the remote session behind.
+        let drained: Result<(SessionExit, SessionOutput)> = async {
+            let exit = loop {
+                let asked = collected.next_seq;
+                let page = self.read(asked, PAGE_BYTES).await?;
 
-            // A backend that dropped output says so on the page. It is carried up rather than
-            // discarded: an output that reports no gap is an output a caller believes is whole.
-            if let Some(before) = page.dropped_before {
-                collected.dropped_before = Some(
-                    collected
-                        .dropped_before
-                        .map_or(before, |seen| seen.max(before)),
-                );
-            }
+                // A backend that dropped output says so on the page. It is carried up rather than
+                // discarded: an output that reports no gap is an output a caller believes is whole.
+                if let Some(before) = page.dropped_before {
+                    collected.dropped_before = Some(
+                        collected
+                            .dropped_before
+                            .map_or(before, |seen| seen.max(before)),
+                    );
+                }
 
-            // A page that names a tail is an end even when the backend did not also claim `eof`:
-            // it has stopped keeping output, so there is no page after it to wait for.
-            let ended = page.eof || page.tail_lost.is_some();
+                // A page that names a tail is an end even when the backend did not also claim `eof`:
+                // it has stopped keeping output, so there is no page after it to wait for.
+                let ended = page.eof || page.tail_lost.is_some();
 
-            // Reading forever is worse than failing: a backend that returns neither output nor a new
-            // cursor has nothing to say, and looping would hang the caller with no diagnosis.
-            if !ended && page.next_seq == asked && page.chunks.is_empty() {
-                return Err(Error::internal(
-                    "the session returned neither output nor a new cursor",
-                )
-                .at("read"));
-            }
+                // Reading forever is worse than failing: a page that does not advance the cursor —
+                // whether or not it carried chunks — would append without bound, and `<=` also
+                // catches one that walked backwards.
+                if !ended && page.next_seq <= asked {
+                    let message = if page.chunks.is_empty() {
+                        "the session returned neither output nor a new cursor"
+                    } else {
+                        "the session returned chunks without advancing its cursor"
+                    };
+                    return Err(Error::internal(message).at("read"));
+                }
 
-            collected.next_seq = page.next_seq;
-            // The earliest loss is the one that describes the whole: a later page cannot lose output
-            // that an earlier one already reported as gone.
-            collected.tail_lost = match (collected.tail_lost, page.tail_lost) {
-                (Some(seen), Some(lost)) => Some(seen.min(lost)),
-                (seen, lost) => seen.or(lost),
+                collected.next_seq = page.next_seq;
+                // The earliest loss is the one that describes the whole: a later page cannot lose output
+                // that an earlier one already reported as gone.
+                collected.tail_lost = match (collected.tail_lost, page.tail_lost) {
+                    (Some(seen), Some(lost)) => Some(seen.min(lost)),
+                    (seen, lost) => seen.or(lost),
+                };
+                collected.chunks.extend(page.chunks);
+                if ended {
+                    break self.wait().await?;
+                }
             };
-            collected.chunks.extend(page.chunks);
-            if ended {
-                break self.wait().await?;
+            collected.eof = true;
+            Ok((exit, collected))
+        }
+        .await;
+        match drained {
+            Ok((exit, output)) => {
+                self.close().await?;
+                Ok((exit, output))
             }
-        };
-        collected.eof = true;
-        self.close().await?;
-        Ok((exit, collected))
+            Err(error) => {
+                // Attempt cleanup without letting a cleanup failure replace the original error.
+                let _ = self.close().await;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -616,5 +634,202 @@ mod tests {
         let error = session.collect().await.unwrap_err();
         assert_eq!(error.field.as_deref(), Some("read"));
         assert!(error.message.contains("neither output"), "{error:?}");
+    }
+
+    /// A session whose read, wait and close outcomes a test chooses.
+    struct Failing {
+        counted: Arc<Counted>,
+        read: bool,
+        wait: bool,
+        close: bool,
+    }
+
+    #[async_trait]
+    impl Session for Failing {
+        fn id(&self) -> &str {
+            "failing"
+        }
+
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+
+        async fn read(&self, after_seq: u64, _max: usize) -> Result<SessionOutput> {
+            self.counted.reads.fetch_add(1, Ordering::SeqCst);
+            if self.read {
+                return Err(Error::new(ErrorKind::Unavailable, "read failed").at("read"));
+            }
+            Ok(SessionOutput {
+                next_seq: after_seq,
+                chunks: Vec::new(),
+                eof: true,
+                dropped_before: None,
+                tail_lost: None,
+            })
+        }
+
+        async fn write(&self, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        async fn close_input(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn terminate(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn wait(&self) -> Result<SessionExit> {
+            self.counted.waits.fetch_add(1, Ordering::SeqCst);
+            if self.wait {
+                return Err(Error::new(ErrorKind::Unavailable, "wait failed").at("wait"));
+            }
+            Ok(SessionExit {
+                code: Some(0),
+                signal: None,
+                reason: ExitReason::Exited,
+            })
+        }
+
+        async fn close(&self) -> Result<()> {
+            self.counted.closes.fetch_add(1, Ordering::SeqCst);
+            if self.close {
+                return Err(Error::internal("close failed").at("close"));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_failure_still_closes_the_session_and_keeps_its_own_error() {
+        let counted = Arc::new(Counted::default());
+        let session: Box<dyn Session> = Box::new(Failing {
+            counted: Arc::clone(&counted),
+            read: true,
+            wait: false,
+            close: true,
+        });
+
+        let error = session.collect().await.unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("read"), "{error:?}");
+        assert!(error.message.contains("read failed"), "{error:?}");
+        assert_eq!(
+            counted.closes.load(Ordering::SeqCst),
+            1,
+            "a failed read still releases the session handle"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wait_failure_still_closes_the_session_and_keeps_its_own_error() {
+        let counted = Arc::new(Counted::default());
+        let session: Box<dyn Session> = Box::new(Failing {
+            counted: Arc::clone(&counted),
+            read: false,
+            wait: true,
+            close: true,
+        });
+
+        let error = session.collect().await.unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("wait"), "{error:?}");
+        assert!(error.message.contains("wait failed"), "{error:?}");
+        assert_eq!(
+            counted.closes.load(Ordering::SeqCst),
+            1,
+            "a failed wait still releases the session handle"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_close_failure_is_returned_when_collection_succeeded() {
+        let counted = Arc::new(Counted::default());
+        let session: Box<dyn Session> = Box::new(Failing {
+            counted: Arc::clone(&counted),
+            read: false,
+            wait: false,
+            close: true,
+        });
+
+        let error = session.collect().await.unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::Internal, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("close"), "{error:?}");
+        assert_eq!(counted.closes.load(Ordering::SeqCst), 1);
+    }
+
+    /// A session that keeps returning chunks without ever advancing its cursor.
+    struct EndlessChunks(Arc<Counted>);
+
+    #[async_trait]
+    impl Session for EndlessChunks {
+        fn id(&self) -> &str {
+            "endless"
+        }
+
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+
+        async fn read(&self, _after_seq: u64, _max: usize) -> Result<SessionOutput> {
+            self.0.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(SessionOutput {
+                next_seq: 0,
+                chunks: vec![OutputChunk {
+                    seq: 0,
+                    stream: SessionStream::Stdout,
+                    bytes: b"stuck".to_vec(),
+                }],
+                eof: false,
+                dropped_before: None,
+                tail_lost: None,
+            })
+        }
+
+        async fn write(&self, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        async fn close_input(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn terminate(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn wait(&self) -> Result<SessionExit> {
+            Ok(SessionExit {
+                code: Some(0),
+                signal: None,
+                reason: ExitReason::Exited,
+            })
+        }
+
+        async fn close(&self) -> Result<()> {
+            self.0.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_with_chunks_but_no_new_cursor_fails_instead_of_appending() {
+        let counted = Arc::new(Counted::default());
+        let session: Box<dyn Session> = Box::new(EndlessChunks(Arc::clone(&counted)));
+
+        let error = session.collect().await.unwrap_err();
+
+        assert_eq!(error.field.as_deref(), Some("read"), "{error:?}");
+        assert!(error.message.contains("advancing"), "{error:?}");
+        assert_eq!(
+            counted.reads.load(Ordering::SeqCst),
+            1,
+            "the first page that does not advance the cursor ends the drain"
+        );
+        assert_eq!(counted.closes.load(Ordering::SeqCst), 1);
     }
 }

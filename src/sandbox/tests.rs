@@ -126,6 +126,88 @@ fn an_absent_list_is_unrestricted_and_so_is_not_a_subset() {
 }
 
 #[test]
+fn normalization_keeps_a_prefix_sibling_and_drops_only_covered_subtrees() {
+    let normalized = files(
+        &[
+            "/srv/a/b", "/srv/a", "/srv-a", "/srv/a/b", "/srv/./a", "/srv-a/c",
+        ],
+        &[],
+        true,
+    )
+    .normalized()
+    .unwrap();
+    assert_eq!(
+        normalized.read,
+        vec!["/srv-a".to_owned(), "/srv/a".to_owned()],
+        "a shared prefix is not a parent unless it ends at a component boundary"
+    );
+}
+
+#[test]
+fn write_roots_are_checked_against_read_roots_at_component_boundaries() {
+    let normalized = files(&["/srv", "/other"], &["/srv/a", "/other/b"], false)
+        .normalized()
+        .unwrap();
+    assert_eq!(
+        normalized.write,
+        vec!["/other/b".to_owned(), "/srv/a".to_owned()]
+    );
+
+    let error = files(&["/srv"], &["/srv-a"], false)
+        .normalized()
+        .unwrap_err();
+    assert!(error.message.contains("not readable"), "{error:?}");
+}
+
+#[test]
+fn a_large_root_list_normalizes_and_compares_without_quadratic_pairing() {
+    let mut roots: Vec<String> = Vec::with_capacity(10_001);
+    for index in 0..5_000 {
+        let root = format!("/data/{index:05}");
+        roots.push(format!("{root}/leaf"));
+        roots.push(root);
+    }
+    roots.push("/data/00000".to_owned());
+    let normalized = Files {
+        read: roots,
+        write: Vec::new(),
+        read_only: true,
+    }
+    .normalized()
+    .unwrap();
+    assert_eq!(normalized.read.len(), 5_000);
+    assert_eq!(
+        normalized.read.first().map(String::as_str),
+        Some("/data/00000")
+    );
+    assert_eq!(
+        normalized.read.last().map(String::as_str),
+        Some("/data/04999")
+    );
+
+    let allowed: Vec<String> = (0..5_000)
+        .map(|index| format!("/root/{index:05}"))
+        .collect();
+    assert!(subset_or_all(&allowed, &allowed));
+    let mut missing = allowed.clone();
+    missing[4_999] = "/root/50000".to_owned();
+    assert!(!subset_or_all(&allowed, &missing));
+
+    let wide = Files {
+        read: allowed.clone(),
+        write: Vec::new(),
+        read_only: true,
+    };
+    let narrow = Files {
+        read: allowed[..4_999].to_vec(),
+        write: Vec::new(),
+        read_only: true,
+    };
+    assert!(wide.narrows_to(&narrow));
+    assert!(!narrow.narrows_to(&wide));
+}
+
+#[test]
 fn rules_and_a_proxy_are_refused_when_the_mode_cannot_carry_them() {
     let rule = NetRule {
         action: NetAction::Allow,

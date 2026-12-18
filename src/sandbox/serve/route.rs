@@ -365,9 +365,12 @@ async fn start_session<B: Backend + 'static>(
     let replaced = !boundaries
         .get(&boundary)
         .is_some_and(|open| Arc::ptr_eq(&open.manager, &manager));
+    // The watcher records an ending asynchronously, so its slot can still be empty just after the
+    // process ended. Ask the session's own `wait` whether the exit is already known instead of
+    // refusing a new session for an id the manager has already accepted as free.
     let taken = sessions
         .get(&id)
-        .is_some_and(|open| open.ending().is_none());
+        .is_some_and(|open| open.ending().is_none() && !has_ended(open.session.as_ref()));
     if replaced || taken {
         drop(sessions);
         drop(boundaries);
@@ -622,6 +625,19 @@ async fn owns<B: Backend + 'static>(
         Some(boundary) if Arc::ptr_eq(&boundary.manager, &found.manager) => Ok(()),
         _ => Err(not_found_boundary(&found.boundary)),
     }
+}
+
+/// Whether a session's exit is already known, without parking on one still running.
+///
+/// A first poll that is ready means the session has ended; a pending poll is dropped rather than
+/// awaited, so a duplicate id that is genuinely still running still conflicts. This is the state the
+/// background watcher is waiting on, just read before its slot has caught up.
+fn has_ended(session: &dyn Session) -> bool {
+    use std::task::{Context, Poll, Waker};
+
+    let mut wait = session.wait();
+    let mut context = Context::from_waker(Waker::noop());
+    matches!(wait.as_mut().poll(&mut context), Poll::Ready(_))
 }
 
 fn not_found_boundary(id: &str) -> Error {

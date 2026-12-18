@@ -44,7 +44,7 @@ use hyper::http::request::Parts;
 use hyper::service::service_fn;
 use hyper::upgrade::OnUpgrade;
 use hyper::{Method, Request, Response, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -57,6 +57,13 @@ const HEADER_LIMIT: usize = 64 * 1024;
 
 /// How long a dial may take before it is a failure rather than a parked task.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a client may take to finish sending its request head.
+///
+/// A client that sends less than a full head and then parks would otherwise hold a task and a
+/// descriptor for as long as it stays connected; hyper enforces this only when a timer is installed
+/// beside it, which `serve` does.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most of a request body this proxy holds.
 ///
@@ -312,6 +319,10 @@ pub(in crate::sandbox::host) async fn serve(
         // to write, which a caller sees as a connection closed with nothing in it.
         .half_close(true)
         .max_header_size(HEADER_LIMIT)
+        // hyper needs a timer for a configured header timeout, and panics at `serve_connection`
+        // without one; the timeout is what stops an idle client from parking here forever.
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
         .serve_connection(TokioIo::new(client), service)
         // A `CONNECT` ends by handing the socket over rather than by answering twice, and this is
         // what leaves it upgraded for the tunnel to take.

@@ -56,7 +56,9 @@ working skills; a reader that drops it makes the oddity invisible.
 
 A running application needs its catalogue to follow the filesystem, and the schedule is the caller's:
 `Live` answers _how_ to refresh, not _when_. `refresh()` rebuilds outside the lock and swaps the snapshot
-in whole, so a search already running never waits for a disk — the next read waits for moving an `Arc`.
+in whole, so a search already running never waits for a disk or a comparison — the next read waits for
+moving an `Arc`. Concurrent refreshes are serialized at the swap, and a build that started earlier
+cannot replace a snapshot from a later build that already landed.
 It reports the added, changed and removed names, because a prompt that carries the catalogue is a cache
 key and "something changed" does not say whether the prompt is now wrong. Warnings come from the new
 snapshot rather than accumulating, so a warning about a skill that has since been fixed does not outlive

@@ -14,6 +14,10 @@ caller has to act on is named with the shape it changed.
 
 ### Fixed
 
+- Skill catalogue refreshes serialize their swap so an older build cannot overwrite a newer snapshot,
+  and compare outside the snapshot lock so readers are not gated by a large diff. Tool batches resolve
+  every call from the snapshot they began with, and refresh reports compare only source tools, so
+  dynamic local definitions are not reported as changed or deep-copied on every refresh.
 - DashScope streams report a JSON refusal carried by HTTP 200 rather than a truncated stream, close
   URL audio and word-timestamp parts before `End`, refuse malformed tool indices, blank error
   messages and empty media URLs, and request `result_format: "message"` for transcription. `Message`

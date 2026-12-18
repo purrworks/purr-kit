@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -61,10 +63,12 @@ impl Files {
                 "files: read is narrowed but write is unrestricted; declare write or read_only",
             ));
         }
-        // An empty read list means all, so every write root is covered by it.
+        // An empty read list means all, so every write root is covered by it. Both lists are
+        // normalized (sorted and deduplicated), so finding a covering root is a binary search over
+        // the component ancestors rather than a scan of every read root for every write root.
         if !read.is_empty() {
             for root in &write {
-                if !read.iter().any(|parent| covers(parent, root)) {
+                if !covered_by_sorted(&read, root) {
                     return Err(Error::invalid(format!(
                         "files: {root:?} is writable but not readable; write must be a subset of read"
                     )));
@@ -115,15 +119,41 @@ fn normalize_roots(roots: &[String]) -> Result<Vec<String>> {
         // A filesystem root folds the whole list: everything is covered.
         return Ok(Vec::new());
     }
-    let mut out: Vec<String> = Vec::with_capacity(cleaned.len());
+    // Sorting puts a parent before every descendant, so a root that covers a later path is already
+    // in the set. The set itself is ordered and keyed by exact spelling, so duplicates collapse and
+    // the output is sorted without a second pass.
+    cleaned.sort_unstable();
+    let mut out: BTreeSet<String> = BTreeSet::new();
     for path in cleaned {
-        if !out.iter().any(|parent| covers(parent, &path)) {
-            out.retain(|existing| !covers(&path, existing));
-            out.push(path);
+        if !covered(|candidate| out.contains(candidate), &path) {
+            out.insert(path);
         }
     }
-    out.sort();
-    Ok(out)
+    Ok(out.into_iter().collect())
+}
+
+/// Whether `path` is one of a set's roots or lies under one on a `/` boundary.
+///
+/// The closure answers exact membership, so the same rule serves a `BTreeSet` being built and the
+/// sorted `read` list a write root is checked against. A parent covers only a whole component, never
+/// a name that merely starts with its bytes: `/srv` covers `/srv/a` and never `/srv-a`.
+fn covered(contains: impl Fn(&str) -> bool, path: &str) -> bool {
+    contains(path)
+        || path
+            .match_indices('/')
+            .any(|(index, _)| index > 0 && contains(&path[..index]))
+}
+
+/// Whether one of the sorted, normalized `roots` covers `path`.
+fn covered_by_sorted(roots: &[String], path: &str) -> bool {
+    covered(
+        |candidate| {
+            roots
+                .binary_search_by(|root| root.as_str().cmp(candidate))
+                .is_ok()
+        },
+        path,
+    )
 }
 
 /// Lexically clean an absolute path, resolving `.` and `..` components.
@@ -145,20 +175,18 @@ pub(in crate::sandbox) fn clean(path: &str) -> String {
     }
 }
 
-/// Whether `parent` covers `child` as a subtree.
-pub(in crate::sandbox) fn covers(parent: &str, child: &str) -> bool {
-    child == parent
-        || (child.starts_with(parent)
-            && (parent.ends_with('/') || child.as_bytes().get(parent.len()) == Some(&b'/')))
-}
-
 /// Subset semantics where an empty list means "all".
 pub(super) fn subset_or_all(allowed: &[String], narrower: &[String]) -> bool {
     if narrower.is_empty() && !allowed.is_empty() {
         // An absent list means everything, so it is not a subset of a list.
         return false;
     }
+    if allowed.is_empty() {
+        return true;
+    }
+    let mut sorted: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
     narrower
         .iter()
-        .all(|item| allowed.is_empty() || allowed.contains(item))
+        .all(|item| sorted.binary_search(&item.as_str()).is_ok())
 }

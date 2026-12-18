@@ -71,7 +71,8 @@ call, `call_batch` for the calls a model returned together, and `call_with_progr
 [Streaming progress](#streaming-progress)). The batch is sequential and answers in the order it was
 given, because a model's tool messages correspond to its calls; a call that cannot run becomes a
 result with `is_error` set rather than an error for the batch, because failing the whole batch would
-hide the calls that worked.
+hide the calls that worked. Every call in one batch resolves from the snapshot that was serving when
+the batch began, so a refresh landing between two calls cannot mix two catalogues into one batch.
 
 A registry is also where tools from elsewhere arrive. `Source` is that seam: it answers what it offers
 right now, and `Registry::refresh` asks every source, in the order they were added, and swaps in the
@@ -107,7 +108,9 @@ contributor replaces an earlier one's tool of the same name — which is the rul
 applies within the process's own list. A source therefore wins over a registered tool of the same name,
 whichever of the two was added first, and a caller that wants a name a source offers to be somebody
 else's filters it out of that source's `list`. A name that changes hands appears in both `removed` and
-`added`, because what changed is which contributor answers to it.
+`added`, because what changed is which contributor answers to it. A refresh report compares source
+definitions; a tool registered through `register` or `extend` is published immediately and is not read
+by a refresh, so a local tool whose definition is computed dynamically is not reported as `changed`.
 
 A catalogue that outgrows a prompt has to be searchable, and `ToolIndex` is the seam: `search` takes a
 `Query` and the definitions, and answers with names. What matching means is the implementation's
