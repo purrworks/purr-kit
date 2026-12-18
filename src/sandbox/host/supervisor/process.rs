@@ -438,13 +438,14 @@ pub(super) async fn reap(mut child: Child, mut kill: mpsc::UnboundedReceiver<()>
     run.record(exit);
 }
 
-/// Read what is already available after a pump was asked to stop, without waiting for more.
+/// Read what is already available after a pump was asked to stop, giving the pipe a bounded
+/// chance to report readiness and EOF.
 ///
 /// Answers the reason to record for the pump's stop event, and whether the pipe was still open
 /// when the drain finished: the kernel may hold bytes a cancelled pump has not taken yet, and a
-/// descendant may still hold the write end so a clean end of output cannot be claimed. The read
-/// is one non-blocking poll per turn because `select!` is biased and the ready branch wins when
-/// the pipe has nothing to give.
+/// descendant may still hold the write end so a clean end of output cannot be claimed. A read may
+/// first return pending while the runtime delivers readiness for data or EOF that is already in
+/// the kernel, so the drain waits up to [`TAIL_GRACE`] before deciding the tail is open.
 async fn drain_cancelled(
     pipe: &mut (impl AsyncRead + Unpin),
     buffer: &mut [u8],
@@ -456,17 +457,15 @@ async fn drain_cancelled(
         if run.abandoned() {
             return ("abandoned", false);
         }
-        let read = tokio::select! {
-            biased;
-            read = pipe.read(&mut *buffer) => Some(read),
-            _ = std::future::ready(()) => None,
+        let read = match tokio::time::timeout(TAIL_GRACE, pipe.read(&mut *buffer)).await {
+            Ok(read) => read,
+            // Nothing became readable within the grace: a descendant may still hold the write
+            // end, so the tail is possibly truncated.
+            Err(_) => return ("cancelled", true),
         };
         match read {
-            // Nothing is readable now, and the pipe has not reached EOF: a descendant may still
-            // hold the write end, so the tail is possibly truncated.
-            None => return ("cancelled", true),
-            Some(Ok(0)) => return ("cancelled", false),
-            Some(Ok(read)) => {
+            Ok(0) => return ("cancelled", false),
+            Ok(read) => {
                 carry.extend_from_slice(&buffer[..read]);
                 let cut = boundary(carry);
                 if cut > 0 {
@@ -474,8 +473,8 @@ async fn drain_cancelled(
                     carry.drain(..cut);
                 }
             }
-            Some(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
-            Some(Err(_)) => return ("read failed", true),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return ("read failed", true),
         }
     }
 }
