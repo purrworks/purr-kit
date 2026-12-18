@@ -471,7 +471,7 @@ impl Assembler {
             Error::new(ErrorKind::Unusable, "a tool call is not an object").at(&at)
         })?;
         let wire_index = match object.get("index") {
-            None => position as u64,
+            None | Some(Value::Null) => position as u64,
             Some(value) => value.as_u64().ok_or_else(|| {
                 Error::new(ErrorKind::Unusable, "a tool call's index is not an integer")
                     .at(format!("{at}.index"))
@@ -999,25 +999,27 @@ mod tests {
 
     #[test]
     fn a_malformed_tool_call_index_is_refused_rather_than_treated_as_missing() {
-        let mut assembler = assembler();
-        assembler.apply(&text_frame("")).unwrap();
-        let bad = frame(json!({
-            "output": {"choices": [{
-                "index": 0,
-                "finish_reason": null,
-                "message": {"role": "assistant", "content": "", "tool_calls": [{
-                    "index": "zero", "id": "call_1",
-                    "function": {"name": "read", "arguments": "{}"}
+        for bad_index in [json!("zero"), json!(1.5), json!(-1)] {
+            let mut assembler = assembler();
+            assembler.apply(&text_frame("")).unwrap();
+            let bad = frame(json!({
+                "output": {"choices": [{
+                    "index": 0,
+                    "finish_reason": null,
+                    "message": {"role": "assistant", "content": "", "tool_calls": [{
+                        "index": bad_index, "id": "call_1",
+                        "function": {"name": "read", "arguments": "{}"}
+                    }]}
                 }]}
-            }]}
-        }));
-        let error = assembler.apply(&bad).unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Unusable);
-        assert_eq!(
-            error.field.as_deref(),
-            Some("output.choices[0].message.tool_calls[0].index")
-        );
-        assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Unusable);
+            }));
+            let error = assembler.apply(&bad).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{bad_index}");
+            assert_eq!(
+                error.field.as_deref(),
+                Some("output.choices[0].message.tool_calls[0].index")
+            );
+            assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Unusable);
+        }
     }
 
     #[test]
@@ -1041,6 +1043,30 @@ mod tests {
         let second = assembler.drain().unwrap().unwrap();
         assert!(
             matches!(&second, StreamEvent::ToolCall { id, .. } if id.as_deref() == Some("call_2"))
+        );
+    }
+
+    #[test]
+    fn a_null_tool_call_index_falls_back_to_its_position_like_a_missing_one() {
+        let mut assembler = assembler();
+        assembler.apply(&text_frame("")).unwrap();
+        let calls = frame(json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"index": null, "id": "call_1", "function": {"name": "a", "arguments": "{}"}},
+                    {"index": null, "id": "call_2", "function": {"name": "b", "arguments": "{}"}}
+                ]}
+            }]}
+        }));
+        let first = assembler.apply(&calls).unwrap().unwrap();
+        assert!(
+            matches!(&first, StreamEvent::ToolCall { index: 0, id, .. } if id.as_deref() == Some("call_1"))
+        );
+        let second = assembler.drain().unwrap().unwrap();
+        assert!(
+            matches!(&second, StreamEvent::ToolCall { index: 1, id, .. } if id.as_deref() == Some("call_2"))
         );
     }
 

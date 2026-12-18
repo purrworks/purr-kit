@@ -242,6 +242,17 @@ impl Run {
         self.pump_stop.subscribe()
     }
 
+    /// Record that a cancelled pump could not reach end of file.
+    ///
+    /// The bytes already read are kept, but a descendant may still hold the write end, so the log
+    /// must report a possibly lost tail rather than a clean end of output.
+    fn mark_truncated(&self) {
+        if let Ok(mut log) = self.log.lock() {
+            log.mark_truncated();
+        }
+        let _ = self.changes.send(());
+    }
+
     /// Stop keeping what the pipes deliver, and tell a reader parked on the log.
     fn abandon(&self) {
         self.abandoned.store(true, Ordering::SeqCst);
@@ -341,11 +352,20 @@ impl Run {
         // Ending the session must release a write parked behind a descendant that inherited the
         // input's read end, as well as the pumps a descendant can keep parked on the output pipes.
         self.cancel_stdin();
-        if self.exit()?.is_some() {
-            // Already gone, but a descendant may still hold a pipe open: stopping the pumps here is
-            // what releases the read ends and the log a close would otherwise leave behind.
-            self.stop_pumps();
-            return Ok(());
+        match self.exit() {
+            Ok(Some(_)) => {
+                // Already gone, but a descendant may still hold a pipe open: stopping the pumps here
+                // is what releases the read ends and the log a close would otherwise leave behind.
+                self.stop_pumps();
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // A recorded wait failure is still a session that is over: no pump may keep a pipe
+                // and the log alive behind it.
+                self.stop_pumps();
+                return Err(error);
+            }
         }
         // A send that fails means the task has already finished, and the exit it recorded is what the
         // wait below answers.
@@ -418,12 +438,55 @@ pub(super) async fn reap(mut child: Child, mut kill: mpsc::UnboundedReceiver<()>
     run.record(exit);
 }
 
+/// Read what is already available after a pump was asked to stop, without waiting for more.
+///
+/// Answers the reason to record for the pump's stop event, and whether the pipe was still open
+/// when the drain finished: the kernel may hold bytes a cancelled pump has not taken yet, and a
+/// descendant may still hold the write end so a clean end of output cannot be claimed. The read
+/// is one non-blocking poll per turn because `select!` is biased and the ready branch wins when
+/// the pipe has nothing to give.
+async fn drain_cancelled(
+    pipe: &mut (impl AsyncRead + Unpin),
+    buffer: &mut [u8],
+    stream: SessionStream,
+    run: &Run,
+    carry: &mut Vec<u8>,
+) -> (&'static str, bool) {
+    loop {
+        if run.abandoned() {
+            return ("abandoned", false);
+        }
+        let read = tokio::select! {
+            biased;
+            read = pipe.read(&mut *buffer) => Some(read),
+            _ = std::future::ready(()) => None,
+        };
+        match read {
+            // Nothing is readable now, and the pipe has not reached EOF: a descendant may still
+            // hold the write end, so the tail is possibly truncated.
+            None => return ("cancelled", true),
+            Some(Ok(0)) => return ("cancelled", false),
+            Some(Ok(read)) => {
+                carry.extend_from_slice(&buffer[..read]);
+                let cut = boundary(carry);
+                if cut > 0 {
+                    run.push(stream, &carry[..cut]);
+                    carry.drain(..cut);
+                }
+            }
+            Some(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+            Some(Err(_)) => return ("read failed", true),
+        }
+    }
+}
+
 /// Read one pipe to its end, cutting what arrives into chunks.
 pub(super) async fn pump(mut pipe: impl AsyncRead + Unpin, stream: SessionStream, run: Arc<Run>) {
     let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut carry: Vec<u8> = Vec::new();
     let mut stopped = run.pumps_cancelled();
     let mut reason = "eof";
+    let mut cancelled = false;
     loop {
         if run.abandoned() {
             // The reader has stopped, so this pipe has no consumer. Dropping it — which `break` does —
@@ -433,8 +496,17 @@ pub(super) async fn pump(mut pipe: impl AsyncRead + Unpin, stream: SessionStream
             reason = "abandoned";
             break;
         }
-        if *stopped.borrow_and_update() {
-            reason = "cancelled";
+        if cancelled || *stopped.borrow_and_update() {
+            // Cancellation happens after the process was ended or reaped, so whatever is already in
+            // the kernel pipe belongs to output the caller asked for. Drain it without waiting for
+            // a descendant that may still hold the write end, and mark a pipe that never reached
+            // EOF so the page reports the loss instead of a clean end.
+            let (drained_reason, truncated) =
+                drain_cancelled(&mut pipe, &mut buffer, stream, &run, &mut carry).await;
+            reason = drained_reason;
+            if truncated {
+                run.mark_truncated();
+            }
             break;
         }
         run.reading.fetch_add(1, Ordering::SeqCst);
@@ -442,8 +514,8 @@ pub(super) async fn pump(mut pipe: impl AsyncRead + Unpin, stream: SessionStream
             biased;
             _ = stopped.changed() => {
                 run.reading.fetch_sub(1, Ordering::SeqCst);
-                reason = if run.abandoned() { "abandoned" } else { "cancelled" };
-                break;
+                cancelled = true;
+                continue;
             }
             read = pipe.read(&mut buffer) => read,
         };
@@ -630,5 +702,127 @@ mod tests {
             Some(9),
             "a poisoned lock must not drop a recorded exit"
         );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_pump_drains_bytes_already_in_the_pipe_and_marks_the_open_tail() {
+        let (run, _killed) = Run::new(None, 4096, "drain".to_owned());
+        let (mut writer, reader) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"kept")
+            .await
+            .unwrap();
+        // Keep `writer` alive so the pipe never reaches EOF, and cancel before the pump runs: the
+        // bytes are already readable and must not be discarded with the cancellation.
+        let (empty_writer, empty_reader) = tokio::io::duplex(64);
+        drop(empty_writer);
+        run.stop_pumps();
+        let stdout = tokio::spawn(pump(reader, SessionStream::Stdout, Arc::clone(&run)));
+        let stderr = tokio::spawn(pump(empty_reader, SessionStream::Stderr, Arc::clone(&run)));
+        stdout.await.unwrap();
+        stderr.await.unwrap();
+
+        let page = run.wait_for_output(0, 4096).await.unwrap();
+        assert_eq!(page.chunks.len(), 1, "{page:?}");
+        assert_eq!(page.chunks[0].bytes, b"kept".to_vec());
+        assert!(page.eof, "{page:?}");
+        assert_eq!(
+            page.tail_lost,
+            Some(1),
+            "a pipe a writer still holds cannot report a clean end: {page:?}"
+        );
+        let after = run.wait_for_output(1, 4096).await.unwrap();
+        assert!(after.chunks.is_empty(), "{after:?}");
+        assert_eq!(after.tail_lost, Some(1), "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_pump_that_reaches_eof_is_not_marked_truncated() {
+        let (run, _killed) = Run::new(None, 4096, "eof".to_owned());
+        let (mut writer, reader) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"done")
+            .await
+            .unwrap();
+        drop(writer);
+        let (empty, empty_reader) = tokio::io::duplex(64);
+        drop(empty);
+        run.stop_pumps();
+        let stdout = tokio::spawn(pump(reader, SessionStream::Stdout, Arc::clone(&run)));
+        let stderr = tokio::spawn(pump(empty_reader, SessionStream::Stderr, Arc::clone(&run)));
+        stdout.await.unwrap();
+        stderr.await.unwrap();
+
+        let page = run.wait_for_output(0, 4096).await.unwrap();
+        assert_eq!(page.chunks.len(), 1, "{page:?}");
+        assert_eq!(page.chunks[0].bytes, b"done".to_vec());
+        assert!(page.eof, "{page:?}");
+        assert_eq!(
+            page.tail_lost, None,
+            "a pipe already at EOF has no tail to lose: {page:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminate_that_finds_a_failed_exit_still_stops_the_pumps() {
+        let (run, _killed) = Run::new(None, 4096, "failed".to_owned());
+        let (_writer, reader) = tokio::io::duplex(64);
+        let task = tokio::spawn(pump(reader, SessionStream::Stdout, Arc::clone(&run)));
+        wait_until_parked(&run).await;
+        run.record(Err(io::Error::other("the wait failed")));
+
+        let error = run.terminate().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal, "{error:?}");
+        assert!(
+            error.message.contains("waiting for a session failed"),
+            "{error:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("a failed terminate must still stop the pump")
+            .unwrap();
+        assert_eq!(
+            Arc::strong_count(&run),
+            1,
+            "the pump released the run and its log"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_close_that_cannot_end_the_process_still_closes_the_input() {
+        use std::process::Stdio;
+
+        use super::super::session::Session as Handle;
+        use crate::sandbox::Session as _;
+
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (run, _killed) = Run::new(Some(stdin), 4096, "failed-close".to_owned());
+        let session = Handle::new(
+            "failed-close".to_owned(),
+            vec!["sleep".to_owned()],
+            pid,
+            Arc::clone(&run),
+        );
+        run.record(Err(io::Error::other("the wait failed")));
+
+        let error = session.close().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal, "{error:?}");
+        assert!(
+            error.message.contains("waiting for a session failed"),
+            "{error:?}"
+        );
+        assert!(
+            matches!(*run.lock_stdin().await, Input::Closed),
+            "a close that could not end the process must still release its input"
+        );
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 }

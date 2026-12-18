@@ -301,6 +301,19 @@ pub(in crate::sandbox::host) async fn serve(
     config: Arc<ProxyConfig>,
     token: Arc<str>,
 ) -> io::Result<()> {
+    serve_with_header_timeout(client, config, token, HEADER_READ_TIMEOUT).await
+}
+
+/// Serve one connection with an explicit request-head deadline.
+///
+/// `serve` passes the production ten-second limit; naming the deadline in the signature keeps the
+/// timeout testable without holding a test open for ten seconds.
+pub(in crate::sandbox::host) async fn serve_with_header_timeout(
+    client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    config: Arc<ProxyConfig>,
+    token: Arc<str>,
+    header_read_timeout: Duration,
+) -> io::Result<()> {
     let (tunnels, pending) = mpsc::channel::<Tunnel>(1);
     let service = service_fn(move |request: Request<Incoming>| {
         let config = Arc::clone(&config);
@@ -322,7 +335,7 @@ pub(in crate::sandbox::host) async fn serve(
         // hyper needs a timer for a configured header timeout, and panics at `serve_connection`
         // without one; the timeout is what stops an idle client from parking here forever.
         .timer(TokioTimer::new())
-        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .header_read_timeout(header_read_timeout)
         .serve_connection(TokioIo::new(client), service)
         // A `CONNECT` ends by handing the socket over rather than by answering twice, and this is
         // what leaves it upgraded for the tunnel to take.
@@ -1028,10 +1041,9 @@ pub(super) fn head_end(buffer: &[u8]) -> Option<usize> {
         })
 }
 
-// Transport-neutral, but gated as it arrived: the shared half's tests run in the bwrap suite, and a
-// seatbelt-only build carries none of them.
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-#[cfg(test)]
+// Transport-neutral, and the proxy module exists only where a host that reaches it compiles; a
+// Unix pair or socket keeps the fixtures to those Unix platforms.
+#[cfg(all(test, unix))]
 mod tests {
     #![expect(
         clippy::unwrap_used,
@@ -1387,5 +1399,64 @@ mod tests {
         // The refusal is also a failure of the connection, so a host that logs `serve`'s result
         // sees a head it could not parse rather than a request it answered.
         assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_half_head_is_closed_at_the_header_timeout_and_a_full_head_is_answered() {
+        assert_eq!(
+            HEADER_READ_TIMEOUT,
+            Duration::from_secs(10),
+            "the production header deadline is the documented ten seconds"
+        );
+        let short = Duration::from_millis(100);
+        let config = allowed("other.test");
+
+        // A connection that sends less than a full head must be closed once its deadline passes
+        // rather than holding a task and descriptor forever.
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(serve_with_header_timeout(
+            server,
+            Arc::clone(&config),
+            Arc::from(TOKEN),
+            short,
+        ));
+        client
+            .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n")
+            .await
+            .unwrap();
+        let mut chunk = [0u8; 64];
+        match timeout(Duration::from_secs(2), client.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(read)) => panic!(
+                "a partial head was answered instead of timed out: {}",
+                String::from_utf8_lossy(&chunk[..read])
+            ),
+            Err(_) => panic!("a partial request head stayed open past the header timeout"),
+        }
+        assert!(
+            task.await.unwrap().is_err(),
+            "the timed-out connection reports its failure"
+        );
+
+        // A head that arrives whole inside the same deadline still gets the policy's answer.
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(serve_with_header_timeout(
+            server,
+            config,
+            Arc::from(TOKEN),
+            short,
+        ));
+        let credential = basic_credential(TOKEN);
+        let head = format!(
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {credential}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 403 "),
+            "a complete head inside the deadline is answered by the policy: {}",
+            String::from_utf8_lossy(&response)
+        );
+        task.await.unwrap().unwrap();
     }
 }

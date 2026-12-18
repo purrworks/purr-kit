@@ -83,12 +83,12 @@ impl crate::sandbox::Session for Session {
 
     async fn write(&self, bytes: &[u8]) -> Result<()> {
         let mut input = self.run.lock_stdin().await;
-        let mut cancelled = self.run.stdin_cancelled();
-        if *cancelled.borrow_and_update() {
-            return Err(cancelled_input());
-        }
         match &mut *input {
             Input::Open(stdin) => {
+                let mut cancelled = self.run.stdin_cancelled();
+                if *cancelled.borrow_and_update() {
+                    return Err(cancelled_input());
+                }
                 // A write parks in a full pipe while it holds this lock, so `close` cancels first: a
                 // descendant that keeps the read end open cannot make the handle wait forever.
                 tokio::select! {
@@ -137,8 +137,9 @@ impl crate::sandbox::Session for Session {
         self.run.cancel_stdin();
         // The process is ended before the input is closed, because a `write` parked in `write_all`
         // holds the input side: closing it first would wait for a child that never reads, while
-        // ending the process drops the read end and releases the writer.
-        self.run.terminate().await?;
+        // ending the process drops the read end and releases the writer. A failure to end it still
+        // releases the input side rather than leaving the handle half-closed.
+        let outcome = self.run.terminate().await;
         // The input is waited for here rather than asked about, and that is the one difference from
         // `close_input`: answering `Conflict` is right for a caller who can choose to retry, and wrong
         // for a release that has already ended the process. The cancellation above wakes a writer
@@ -146,7 +147,7 @@ impl crate::sandbox::Session for Session {
         // bounded by a task the runtime will run rather than by the descendant's lifetime.
         let mut input = self.run.lock_stdin().await;
         input.close();
-        Ok(())
+        outcome
     }
 }
 

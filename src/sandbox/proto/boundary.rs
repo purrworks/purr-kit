@@ -15,6 +15,6 @@ pub struct BoundaryRequest {
 /// The id a boundary was stored under.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundaryAnswer {
-    /// The id every session request names.
+    /// The id every session route is scoped under.
     pub id: String,
 }

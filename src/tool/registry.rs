@@ -769,8 +769,9 @@ fn declared_nothing(tools: &[Arc<dyn Tool>]) -> Result<()> {
 /// Only source-owned tools are compared by definition. A process tool is published immediately rather
 /// than swapped by a refresh, so its owner never changes here and its definition is not read: a
 /// dynamic definition would otherwise report `changed` on every refresh and deep-copy every local
-/// tool for a report that says nothing. A source listing that returns the same `Arc` is unchanged by
-/// the same reasoning; a new tool object under the same source name is compared by value.
+/// tool for a report that says nothing. A source-owned tool is always compared by value, even when
+/// the listing returns the same `Arc`: a source may reuse a tool object whose definition has since
+/// changed, and pointer identity would hide that change from a cached prompt.
 fn difference(local: &Local, previous: &Snapshot, next: &Snapshot) -> Refresh {
     let before = serving(local, previous);
     let after = serving(local, next);
@@ -796,7 +797,8 @@ fn difference(local: &Local, previous: &Snapshot, next: &Snapshot) -> Refresh {
         match before.get(name) {
             None => refresh.added.push(name.clone()),
             Some((before_owner, _)) if before_owner != owner => refresh.added.push(name.clone()),
-            Some((_, before_tool)) if Arc::ptr_eq(before_tool, tool) => {}
+            Some((_, before_tool))
+                if matches!(owner, Owner::Process) && Arc::ptr_eq(before_tool, tool) => {}
             Some((_, before_tool))
                 if matches!(owner, Owner::Source(_))
                     && before_tool.definition() != tool.definition() =>

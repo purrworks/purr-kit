@@ -25,7 +25,10 @@ pub use output::{OutputPage, WireChunk, WireStream};
 pub use session::{SessionAnswer, SessionRequest, SessionState};
 
 /// The version both halves speak, and the value of [`PROTOCOL_HEADER`].
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Version 2 scopes every session route under the boundary that owns it, so a session id is no
+/// longer a global address and an old handle cannot reach a session that reused its id.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The header every request and response carries.
 ///

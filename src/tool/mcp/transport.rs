@@ -6,14 +6,12 @@
 //!
 //! The three transports differ in one thing only — what a connection is made of — so they differ here
 //! rather than in three modules. A child is a process whose two pipes are the wire, a stream pair is a
-//! wire somebody else opened, and an HTTP endpoint is a session the client keeps for us; all three end
-//! as the same client service, and everything above this file treats them the same.
+//! wire somebody else opened and the first connection attempt consumes, and an HTTP endpoint is a
+//! session the client keeps for us; all three end as the same client service, and everything above
+//! this file treats them the same.
 
-use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use rmcp::RoleClient;
@@ -21,7 +19,7 @@ use rmcp::ServiceExt;
 use rmcp::service::{ClientCacheConfig, Peer, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, Command};
 
 use crate::error::{Error, ErrorKind, Result};
@@ -56,7 +54,7 @@ impl Default for Timeouts {
 pub(super) enum Target {
     /// A command this process starts, and starts again after a lost connection.
     Command(Mutex<Box<Command>>),
-    /// Two streams, which one connection consumes.
+    /// Two streams, which the first connection attempt consumes.
     Streams(Streams),
     /// A Streamable HTTP endpoint.
     Http(String),
@@ -64,17 +62,15 @@ pub(super) enum Target {
 
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
-type ReaderSlot = Arc<Mutex<Option<Reader>>>;
-type WriterSlot = Arc<Mutex<Option<Writer>>>;
 
 /// The pair of streams a server is already reachable over.
 ///
-/// The slots stay behind the wrappers handed to the service, so a connect cancelled or failed during
-/// the handshake returns both streams for a later attempt. Once a handshake completes the wrappers are
-/// committed and the pair is consumed for good.
+/// The pair is consumed by the first connection attempt, even one that is cancelled, times out or
+/// fails during the handshake: a framed wire may already have read part of a frame, so putting the
+/// same bytes back would splice a second handshake onto the first. A source that must reconnect is
+/// one this process starts or reaches over the network, or a new source built from a fresh pair.
 pub(super) struct Streams {
-    reader: ReaderSlot,
-    writer: WriterSlot,
+    pair: Mutex<Option<(Reader, Writer)>>,
 }
 
 impl Streams {
@@ -83,145 +79,12 @@ impl Streams {
         writer: impl AsyncWrite + Send + Unpin + 'static,
     ) -> Self {
         Self {
-            reader: Arc::new(Mutex::new(Some(Box::new(reader)))),
-            writer: Arc::new(Mutex::new(Some(Box::new(writer)))),
+            pair: Mutex::new(Some((Box::new(reader), Box::new(writer)))),
         }
     }
 
     fn take(&self) -> Result<Option<(Reader, Writer)>> {
-        let mut reader_slot = lock(&self.reader)?;
-        let mut writer_slot = lock(&self.writer)?;
-        match (reader_slot.take(), writer_slot.take()) {
-            (Some(reader), Some(writer)) => Ok(Some((reader, writer))),
-            (reader, writer) => {
-                // Two streams are one transport; never leave only half of the pair behind.
-                if let Some(reader) = reader {
-                    *reader_slot = Some(reader);
-                }
-                if let Some(writer) = writer {
-                    *writer_slot = Some(writer);
-                }
-                Ok(None)
-            }
-        }
-    }
-}
-
-/// One of the streams above, returning itself to its slot unless the connection was committed.
-struct GuardedReader {
-    inner: Option<Reader>,
-    slot: ReaderSlot,
-    committed: Arc<AtomicBool>,
-}
-
-impl GuardedReader {
-    fn new(inner: Reader, slot: ReaderSlot, committed: Arc<AtomicBool>) -> Self {
-        Self {
-            inner: Some(inner),
-            slot,
-            committed,
-        }
-    }
-}
-
-impl Drop for GuardedReader {
-    fn drop(&mut self) {
-        if self.committed.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some(inner) = self.inner.take() else {
-            return;
-        };
-        if let Ok(mut slot) = self.slot.lock()
-            && slot.is_none()
-        {
-            *slot = Some(inner);
-        }
-    }
-}
-
-impl AsyncRead for GuardedReader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let Some(inner) = self.as_mut().get_mut().inner.as_mut() else {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "the MCP stream was closed",
-            )));
-        };
-        Pin::new(inner.as_mut()).poll_read(cx, buf)
-    }
-}
-
-/// The writing half of a recoverable stream pair.
-struct GuardedWriter {
-    inner: Option<Writer>,
-    slot: WriterSlot,
-    committed: Arc<AtomicBool>,
-}
-
-impl GuardedWriter {
-    fn new(inner: Writer, slot: WriterSlot, committed: Arc<AtomicBool>) -> Self {
-        Self {
-            inner: Some(inner),
-            slot,
-            committed,
-        }
-    }
-}
-
-impl Drop for GuardedWriter {
-    fn drop(&mut self) {
-        if self.committed.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some(inner) = self.inner.take() else {
-            return;
-        };
-        if let Ok(mut slot) = self.slot.lock()
-            && slot.is_none()
-        {
-            *slot = Some(inner);
-        }
-    }
-}
-
-impl AsyncWrite for GuardedWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let Some(inner) = self.as_mut().get_mut().inner.as_mut() else {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "the MCP stream was closed",
-            )));
-        };
-        Pin::new(inner.as_mut()).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let Some(inner) = self.as_mut().get_mut().inner.as_mut() else {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "the MCP stream was closed",
-            )));
-        };
-        Pin::new(inner.as_mut()).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let Some(inner) = self.as_mut().get_mut().inner.as_mut() else {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "the MCP stream was closed",
-            )));
-        };
-        Pin::new(inner.as_mut()).poll_shutdown(cx)
+        Ok(lock(&self.pair)?.take())
     }
 }
 
@@ -355,23 +218,16 @@ impl Target {
                     return Err(Error::new(
                         ErrorKind::Unavailable,
                         format!(
-                            "{name} was built from a pair of streams, which the first connection \
-                             consumed: a stream source cannot be reconnected"
+                            "{name} was built from a pair of streams, which its first connection \
+                             attempt consumed: a stream source cannot be reconnected"
                         ),
                     )
                     .at("mcp"));
                 };
-                let committed = Arc::new(AtomicBool::new(false));
-                let reader =
-                    GuardedReader::new(reader, Arc::clone(&streams.reader), Arc::clone(&committed));
-                let writer =
-                    GuardedWriter::new(writer, Arc::clone(&streams.writer), Arc::clone(&committed));
-                let service = ().serve((reader, writer)).await.map_err(|error| {
-                    // The guards return both streams while `committed` is false, so a failed
-                    // handshake does not permanently swallow the one pair the source was given.
-                    error::connect(name, &error)
-                })?;
-                committed.store(true, Ordering::SeqCst);
+                let service =
+                    ().serve((reader, writer))
+                        .await
+                        .map_err(|error| error::connect(name, &error))?;
                 Ok(finish(service, None).await)
             }
             Self::Http(url) => {

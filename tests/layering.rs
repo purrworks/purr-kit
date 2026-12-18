@@ -212,6 +212,65 @@ fn a_grouped_import_in_a_forbidden_module_is_a_violation() {
     );
 }
 
+#[test]
+fn an_attribute_does_not_hide_a_forbidden_import() {
+    let mut edges = BTreeSet::new();
+    let mut violations = Vec::new();
+    scan_source(
+        "inference",
+        "fixture.rs",
+        "use crate::{\n    #[cfg(feature = \"tool\")]\n    tool::Tool,\n    message::Part,\n};\n",
+        &mut edges,
+        &mut violations,
+    );
+    assert!(
+        edges.contains(&("inference".to_owned(), "tool".to_owned())),
+        "the path after the attribute was swallowed: {edges:?}"
+    );
+    assert!(
+        edges.contains(&("inference".to_owned(), "message".to_owned())),
+        "the sibling import was swallowed: {edges:?}"
+    );
+    assert!(
+        !edges.contains(&("inference".to_owned(), "cfg".to_owned())),
+        "the attribute's first identifier was read as a module: {edges:?}"
+    );
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(
+        violations[0].contains("fixture.rs:3")
+            && violations[0].contains("`inference` names `tool`"),
+        "{}",
+        violations[0]
+    );
+}
+
+#[test]
+fn an_attribute_with_nested_delimiters_strings_and_comments_is_balanced() {
+    let mut edges = BTreeSet::new();
+    let mut violations = Vec::new();
+    scan_source(
+        "inference",
+        "fixture.rs",
+        "use crate::{\n    #[cfg(any(all(feature = \"a]\", not(feature = \"b\")), /* ] */ feature = r#\"]\"#))]\n    tool::Tool,\n};\n",
+        &mut edges,
+        &mut violations,
+    );
+    assert!(
+        edges.contains(&("inference".to_owned(), "tool".to_owned())),
+        "the attributed path was not read after the balanced attribute: {edges:?}"
+    );
+    assert!(
+        !edges.contains(&("inference".to_owned(), "cfg".to_owned())),
+        "the attribute leaked a module edge: {edges:?}"
+    );
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(
+        violations[0].contains("`inference` names `tool`"),
+        "{}",
+        violations[0]
+    );
+}
+
 /// One module name a source mentions, and where it appeared.
 struct Mention {
     line: usize,
@@ -297,10 +356,131 @@ impl Scanner<'_> {
     }
 
     fn skip_block_comment(&mut self) {
+        // Rust block comments nest, so a comment inside a comment must not end the outer one early.
+        self.bump();
+        self.bump();
+        let mut depth = 1usize;
         while let Some(byte) = self.bump() {
-            if byte == b'*' && self.peek() == Some(b'/') {
+            if byte == b'/' && self.peek() == Some(b'*') {
                 self.bump();
+                depth += 1;
+            } else if byte == b'*' && self.peek() == Some(b'/') {
+                self.bump();
+                depth -= 1;
+                if depth == 0 {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Skip a balanced outer attribute `#[...]`, including nested brackets, strings and comments.
+    fn skip_attribute(&mut self) {
+        if self.peek() != Some(b'#') {
+            return;
+        }
+        self.bump();
+        self.skip_group_trivia();
+        if self.peek() == Some(b'!') {
+            self.bump();
+            self.skip_group_trivia();
+        }
+        if self.peek() != Some(b'[') {
+            return;
+        }
+        self.bump();
+        let mut depth = 1usize;
+        while let Some(byte) = self.peek() {
+            match byte {
+                b'[' => {
+                    depth += 1;
+                    self.bump();
+                }
+                b']' => {
+                    self.bump();
+                    depth -= 1;
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                b'"' => self.skip_string(),
+                b'\'' => self.skip_char_literal(),
+                b'/' if self.bytes.get(self.pos + 1) == Some(&b'/') => self.skip_line_comment(),
+                b'/' if self.bytes.get(self.pos + 1) == Some(&b'*') => self.skip_block_comment(),
+                _ => {
+                    if let Some(hashes) = self.raw_string_start() {
+                        self.skip_raw_string(hashes);
+                    } else {
+                        self.bump();
+                    }
+                }
+            }
+        }
+    }
+
+    fn skip_string(&mut self) {
+        self.bump();
+        while let Some(byte) = self.bump() {
+            if byte == b'\\' {
+                self.bump();
+            } else if byte == b'"' {
+                return;
+            }
+        }
+    }
+
+    fn skip_char_literal(&mut self) {
+        self.bump();
+        if self.peek() == Some(b'\\') {
+            self.bump();
+            if self.peek().is_some() {
+                self.bump();
+            }
+        } else if self.peek().is_some() {
+            self.bump();
+        }
+        if self.peek() == Some(b'\'') {
+            self.bump();
+        }
+    }
+
+    /// The hash count of a raw string starting here, when one does.
+    fn raw_string_start(&self) -> Option<usize> {
+        let mut offset = 0usize;
+        if self.bytes.get(self.pos) == Some(&b'b') {
+            offset += 1;
+        }
+        if self.bytes.get(self.pos + offset) != Some(&b'r') {
+            return None;
+        }
+        offset += 1;
+        let mut hashes = 0usize;
+        while self.bytes.get(self.pos + offset) == Some(&b'#') {
+            hashes += 1;
+            offset += 1;
+        }
+        (self.bytes.get(self.pos + offset) == Some(&b'"')).then_some(hashes)
+    }
+
+    fn skip_raw_string(&mut self, hashes: usize) {
+        while let Some(byte) = self.bump() {
+            if byte == b'"' {
                 break;
+            }
+        }
+        loop {
+            let Some(byte) = self.bump() else {
+                return;
+            };
+            if byte == b'"' {
+                let mut matched = 0usize;
+                while matched < hashes && self.peek() == Some(b'#') {
+                    self.bump();
+                    matched += 1;
+                }
+                if matched == hashes {
+                    return;
+                }
             }
         }
     }
@@ -358,6 +538,10 @@ impl Scanner<'_> {
             if byte == b'{' {
                 self.bump();
                 self.parse_group(named);
+                continue;
+            }
+            if byte == b'#' {
+                self.skip_attribute();
                 continue;
             }
             let line = self.line;

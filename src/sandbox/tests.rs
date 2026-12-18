@@ -160,7 +160,7 @@ fn write_roots_are_checked_against_read_roots_at_component_boundaries() {
 }
 
 #[test]
-fn a_large_root_list_normalizes_and_compares_without_quadratic_pairing() {
+fn a_large_root_list_normalizes_and_compares_correctly() {
     let mut roots: Vec<String> = Vec::with_capacity(10_001);
     for index in 0..5_000 {
         let root = format!("/data/{index:05}");
@@ -175,14 +175,12 @@ fn a_large_root_list_normalizes_and_compares_without_quadratic_pairing() {
     }
     .normalized()
     .unwrap();
-    assert_eq!(normalized.read.len(), 5_000);
     assert_eq!(
-        normalized.read.first().map(String::as_str),
-        Some("/data/00000")
-    );
-    assert_eq!(
-        normalized.read.last().map(String::as_str),
-        Some("/data/04999")
+        normalized.read,
+        (0..5_000)
+            .map(|index| format!("/data/{index:05}"))
+            .collect::<Vec<_>>(),
+        "every covered leaf is dropped, duplicates collapse and roots stay sorted"
     );
 
     let allowed: Vec<String> = (0..5_000)

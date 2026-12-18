@@ -222,66 +222,67 @@ fn contains_status(message: &str, status: &str) -> bool {
 /// `reqwest` embeds the request URL in its display text, and a streamable HTTP endpoint may carry a
 /// token in that URL. The JSON-RPC paths keep their own text; everything else goes through here.
 fn redact_urls(message: &str) -> String {
-    let without_blocks = redact_url_blocks(message);
-    redact_scheme_urls(&without_blocks)
-}
-
-fn redact_url_blocks(message: &str) -> String {
-    let mut output = String::with_capacity(message.len());
-    let mut rest = message;
-    while let Some(index) = rest.find("for url (") {
-        output.push_str(&rest[..index]);
-        output.push_str("for url (redacted)");
-        rest = &rest[index + "for url (".len()..];
-        match rest.find(')') {
-            Some(end) => rest = &rest[end + 1..],
-            None => return output,
-        }
-    }
-    output.push_str(rest);
-    output
-}
-
-fn redact_scheme_urls(message: &str) -> String {
     let mut output = String::with_capacity(message.len());
     let mut cursor = 0usize;
     let mut last = 0usize;
     while cursor < message.len() {
-        let rest = &message[cursor..];
-        let scheme_len =
-            if rest.len() >= 8 && rest.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
-                8
-            } else if rest.len() >= 7 && rest.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
-                7
-            } else {
-                0
-            };
-        if scheme_len > 0 {
+        if message[cursor..].starts_with("for url (") {
             output.push_str(&message[last..cursor]);
-            output.push_str("<url>");
-            let mut end = cursor + scheme_len;
-            while end < message.len() {
-                let Some(character) = message[end..].chars().next() else {
-                    break;
-                };
-                if character.is_whitespace()
-                    || matches!(character, ')' | ']' | '}' | '"' | '\'' | '<' | '>')
-                {
-                    break;
-                }
-                end += character.len_utf8();
-            }
-            cursor = end;
-            last = end;
+            output.push_str("for url (redacted)");
+            cursor += "for url (".len();
+            cursor = url_end(message, cursor);
+            last = cursor;
             continue;
         }
-        let Some(character) = rest.chars().next() else {
+        if let Some(scheme_len) = url_scheme_at(&message[cursor..]) {
+            output.push_str(&message[last..cursor]);
+            output.push_str("<url>");
+            cursor = url_end(message, cursor + scheme_len);
+            last = cursor;
+            continue;
+        }
+        let Some(character) = message[cursor..].chars().next() else {
             break;
         };
         cursor += character.len_utf8();
     }
     output.push_str(&message[last..]);
     output
+}
+
+/// The length of an `http://` or `https://` prefix at the start of `rest`, when one is there.
+fn url_scheme_at(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        Some(8)
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+/// The end of the URL token starting at `start`.
+///
+/// A URL may contain `)` in its query or userinfo, so `for url (…)` cannot end at the first `)`:
+/// doing that would leave the rest of the token, including a query secret after the parenthesis, in
+/// the message. Only whitespace, control characters and characters a URL never carries unescaped
+/// end the token, which may over-redact a closing wrapper but cannot leak a suffix.
+fn url_end(message: &str, start: usize) -> usize {
+    let mut end = start;
+    for character in message[start..].chars() {
+        if character.is_control()
+            || character.is_whitespace()
+            || matches!(
+                character,
+                '"' | '\'' | '<' | '>' | '\\' | '`' | '{' | '}' | '|' | '^'
+            )
+        {
+            break;
+        }
+        end += character.len_utf8();
+    }
+    end
 }
 
 /// What a JSON-RPC error code means.
@@ -315,6 +316,25 @@ mod tests {
 
         let bare = redact_urls("failed https://host.invalid/mcp?token=secret now");
         assert!(!bare.contains("secret"), "{bare}");
+        assert!(bare.contains("<url>"), "{bare}");
+        assert!(bare.ends_with(" now"), "{bare}");
+    }
+
+    #[test]
+    fn a_parenthesis_in_a_url_does_not_leak_the_tail_of_the_url() {
+        const SECRET: &str = "abc)secret";
+        let block = redact_urls(&format!(
+            "Transport error: error sending request for url (http://user:pa)ss@127.0.0.1:1/mcp?token={SECRET}), when initialize"
+        ));
+        assert!(!block.contains("secret"), "{block}");
+        assert!(!block.contains("pa)ss"), "{block}");
+        assert!(block.contains("redacted"), "{block}");
+
+        let bare = redact_urls(&format!(
+            "failed https://host.invalid/mcp?token={SECRET} now"
+        ));
+        assert!(!bare.contains("secret"), "{bare}");
+        assert!(!bare.contains("abc"), "{bare}");
         assert!(bare.contains("<url>"), "{bare}");
         assert!(bare.ends_with(" now"), "{bare}");
     }

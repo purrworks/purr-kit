@@ -143,6 +143,15 @@ named here because a caller who assumed it is the one it would surprise:
   registered under the boundary that replaced it: a close removes its entry before awaiting, so an
   id can change hands while a process is being started, and what is compared is the manager that was
   authorized, not the id.
+- **A session id belongs to its boundary.** Every session route names its boundary and session id
+  (`/v1/boundaries/{boundary}/sessions/{id}/…`, with a start at
+  `/v1/boundaries/{boundary}/sessions`), and the endpoint finds the session by id only when the
+  boundary stamped on it is the one the route names, then checks the stamped owner and the manager
+  that registered it. When an old session ends and another boundary reuses its id, the old
+  boundary's manager and session handles still name the old boundary and answer `404` rather than
+  reaching the new session. Protocol version 2 carries this shape; a version-1 client or endpoint is
+  refused at the protocol header or capability report instead of being answered under the old
+  global session routes.
 - **The wire is not a security boundary by itself.** The endpoint compares a bearer token when it is
   given one, and plain HTTP is refused off loopback because a token and a boundary request must not
   cross a network in the clear; TLS, if it is wanted, is the caller's, by handing `Endpoint::serve_as`

@@ -81,7 +81,8 @@ use serde_json::Value;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::transport::{
-    Client, answered, body_text, header, insert, now, request_id, request_span, retry_after_millis,
+    Client, answered, body_text, body_text_within, header, insert, now, request_id, request_span,
+    retry_after_millis,
 };
 use crate::inference::{
     GenerateResponse, Generator, ModelRef, ModelRequest, Provider, ProviderOptions, Stream, accept,
@@ -220,7 +221,7 @@ impl MiniMax {
         let retry_after = header(response.headers(), "retry-after");
         answered(&span, status.as_u16(), None, request_id.as_deref(), marked);
         if !status.is_success() {
-            let text = body_text(response).await?;
+            let text = body_text_within(response, self.config.timeout).await?;
             let mut error = error::status_error(status.as_u16(), &text);
             if let Some(delay) = retry_after
                 .as_deref()

@@ -44,6 +44,11 @@ pub(super) struct Log {
     published: u64,
     /// Streams still writing; zero means the output has finished.
     open: usize,
+    /// Whether a cancelled pump stopped before its pipe reached end of file.
+    ///
+    /// The bytes it drained are kept, but a descendant may still hold the write end, so a page
+    /// must not report a clean end of output once every pump has finished.
+    truncated: bool,
 }
 
 impl Log {
@@ -56,6 +61,7 @@ impl Log {
             cap: usize::try_from(cap).unwrap_or(usize::MAX),
             published: 0,
             open: 2,
+            truncated: false,
         }
     }
 
@@ -128,6 +134,11 @@ impl Log {
         self.open = self.open.saturating_sub(1);
     }
 
+    /// Record that a pump was stopped before its pipe reached end of file.
+    pub(super) fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
     /// How many streams are still writing.
     pub(super) fn open_streams(&self) -> usize {
         self.open
@@ -170,8 +181,10 @@ impl Log {
         // The tail `abandoned` names is after every chunk this log still holds, so only a page that
         // drained them can carry it: naming it earlier would cut off chunks the caller has not read
         // yet. Once drained, the position is `next_seq`, at or after the page's cursor and with no
-        // chunk at or after it.
-        let tail_lost = (abandoned && drained).then_some(next_seq);
+        // chunk at or after it. A cancellation that never reached EOF names the same tail once all
+        // pumps have finished, so a clean `eof` never hides possibly missing output.
+        let lost = abandoned || (self.truncated && self.open == 0);
+        let tail_lost = (lost && drained).then_some(next_seq);
         SessionOutput {
             next_seq,
             // An abandoned tail ends the output as far as a caller is concerned: the pipes are still
@@ -533,5 +546,30 @@ mod tests {
         assert_eq!(after.tail_lost, Some(3), "{after:?}");
         assert!(after.eof, "{after:?}");
         assert_tail_contract(&after);
+    }
+
+    #[test]
+    fn a_truncated_log_hands_over_held_chunks_before_naming_its_tail() {
+        // A cancelled pump keeps what it drained, but a pipe that never reached EOF must not read
+        // as a clean end of output once every pump has finished.
+        let mut log = Log::new(1 << 20);
+        log.push(SessionStream::Stdout, b"kept");
+        log.mark_truncated();
+        log.end_stream();
+        let partial = log.page(0, usize::MAX, false);
+        assert_eq!(partial.chunks.len(), 1, "{partial:?}");
+        assert!(
+            !partial.eof,
+            "one pump is still open, so the output has not ended: {partial:?}"
+        );
+        assert_eq!(partial.tail_lost, None, "{partial:?}");
+
+        log.end_stream();
+        let page = log.page(0, usize::MAX, false);
+        assert_eq!(page.chunks.len(), 1, "{page:?}");
+        assert_eq!(page.next_seq, 1, "{page:?}");
+        assert_eq!(page.tail_lost, Some(1), "{page:?}");
+        assert!(page.eof, "{page:?}");
+        assert_tail_contract(&page);
     }
 }

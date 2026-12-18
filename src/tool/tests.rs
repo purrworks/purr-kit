@@ -2006,15 +2006,38 @@ async fn a_refresh_reports_added_changed_and_removed_across_two_calls() {
 #[tokio::test]
 async fn a_refresh_that_lists_the_same_tools_says_nothing_changed() {
     // A tool written back unchanged is not a change: comparing definitions by value is what lets a
-    // caller keep the prompt it built.
+    // caller keep the prompt it built, even when the source hands back a new tool object.
     let source = Arc::new(Controlled::new("remote"));
     source.serves([says("alpha", "the same")]);
     let mut registry = Registry::new();
     registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
     registry.refresh().await;
 
+    source.serves([says("alpha", "the same")]);
     let refresh = registry.refresh().await;
     assert!(refresh.is_empty(), "{refresh:?}");
+}
+
+#[tokio::test]
+async fn a_source_reusing_the_same_tool_reports_a_changed_definition() {
+    // A source may reuse one tool object whose definition is computed dynamically. Value
+    // comparison must still notice the change rather than skipping the same `Arc`.
+    let source = Arc::new(Controlled::new("remote"));
+    let dynamic: Arc<dyn Tool> = Arc::new(Drifting {
+        reads: Arc::new(AtomicU32::new(0)),
+    });
+    source.serves([Arc::clone(&dynamic)]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+
+    source.serves([dynamic]);
+    let refresh = registry.refresh().await;
+    assert_eq!(changed(&refresh), ["drifting"]);
+    assert!(
+        added(&refresh).is_empty() && removed(&refresh).is_empty(),
+        "{refresh:?}"
+    );
 }
 
 #[tokio::test]

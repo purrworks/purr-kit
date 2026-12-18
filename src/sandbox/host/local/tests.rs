@@ -774,6 +774,75 @@ async fn a_process_that_ends_still_hands_over_what_it_wrote() {
 }
 
 #[tokio::test]
+async fn a_terminate_after_the_exit_keeps_buffered_output_readable() {
+    // `terminate` stops the pumps even when the process is already gone; output the child wrote
+    // before exiting must still be readable afterwards rather than dropped with the cancellation.
+    let manager = open().await;
+    let session = manager
+        .start(spec_argv("buffered", shell("echo kept")))
+        .await
+        .unwrap();
+    let exit = session.wait().await.unwrap();
+    assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
+    session.terminate().await.unwrap();
+
+    let output = drain(session.as_ref()).await;
+    let printed = String::from_utf8(text(&output, SessionStream::Stdout)).unwrap();
+    assert!(
+        printed.contains("kept"),
+        "terminate dropped output the child had already written: {output:?}"
+    );
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_closed_manager_keeps_output_readable_through_a_held_handle() {
+    // Releasing the boundary drops the manager's entries, not the log a held handle still reads.
+    let manager = open().await;
+    let session = manager
+        .start(spec_argv("held", shell("echo held")))
+        .await
+        .unwrap();
+    session.wait().await.unwrap();
+    manager.close().await.unwrap();
+    assert!(manager.list().await.unwrap().is_empty());
+
+    let output = drain(session.as_ref()).await;
+    let printed = String::from_utf8(text(&output, SessionStream::Stdout)).unwrap();
+    assert!(
+        printed.contains("held"),
+        "a held handle lost the output the boundary closed over: {output:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_session_without_input_still_refuses_writes_as_unsupported_after_terminate() {
+    let manager = open().await;
+    let session = manager
+        .start(SessionSpec {
+            id: "quiet".to_owned(),
+            argv: idle(),
+            stdin: false,
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let before = session.write(b"early").await.unwrap_err();
+    assert_eq!(before.kind, ErrorKind::Unsupported, "{before:?}");
+    session.terminate().await.unwrap();
+
+    let after = session.write(b"late").await.unwrap_err();
+    assert_eq!(
+        after.kind,
+        ErrorKind::Unsupported,
+        "a session without an input side still has none after terminate: {after:?}"
+    );
+    assert_eq!(after.field.as_deref(), Some("stdin"));
+    assert!(after.message.contains("no input side"), "{after}");
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_local_session_can_be_closed() {
     let manager = open().await;
     let session = manager.start(spec_argv("sleep", idle())).await.unwrap();
@@ -802,6 +871,44 @@ mod processes {
 
     use super::*;
     use crate::sandbox::EnvPolicy;
+
+    #[tokio::test]
+    async fn a_terminated_session_whose_descendant_holds_a_pipe_marks_the_tail_lost() {
+        // A descendant inherited the write end, so the cancelled pump drains what is readable and
+        // then cannot reach EOF. That must be reported as a possibly lost tail, never as a clean
+        // end of output. The descendant writes a marker so the test terminates only after it is
+        // running and holding the pipe, rather than racing the shell's fork.
+        let manager = open().await;
+        let script = format!("echo early; (echo held; {} 5) & wait", program("sleep"));
+        let session = manager
+            .start(spec("held-tail", &["/bin/sh", "-c", &script]))
+            .await
+            .unwrap();
+
+        let mut cursor = 0;
+        let mut printed = Vec::new();
+        loop {
+            let page = session.read(cursor, 4096).await.unwrap();
+            cursor = page.next_seq;
+            printed.extend(page.chunks.iter().flat_map(|chunk| chunk.bytes.clone()));
+            let text = String::from_utf8_lossy(&printed);
+            if text.contains("early") && text.contains("held") {
+                break;
+            }
+        }
+        assert!(cursor > 0, "the child wrote output before termination");
+
+        session.terminate().await.unwrap();
+        let tail = session.read(cursor, 4096).await.unwrap();
+        assert!(tail.chunks.is_empty(), "{tail:?}");
+        assert!(tail.eof, "{tail:?}");
+        assert_eq!(
+            tail.tail_lost,
+            Some(cursor),
+            "cancellation with a descendant holding the pipe must mark the tail lost: {tail:?}"
+        );
+        manager.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn a_local_backend_can_enforce_an_environment_allow_list() {

@@ -241,7 +241,7 @@ impl DashScope {
         let retry_after = header(response.headers(), "retry-after");
         answered(&span, status.as_u16(), None, request_id.as_deref(), marked);
         if !status.is_success() {
-            let text = body_text(response).await?;
+            let text = body_text_within(response, self.config.timeout).await?;
             let mut error = error::status_error(status.as_u16(), &text);
             if let Some(delay) = retry_after
                 .as_deref()

@@ -31,12 +31,22 @@
 //!
 //! # Bounds and one connection
 //!
-//! Connecting and each request are bounded by an internal timeout, so a server that never answers is
-//! a [`Timeout`](crate::ErrorKind::Timeout) rather than a refresh that hangs forever. The state lock
-//! is only held for quick reads and swaps, never across a handshake or a request, and a second
-//! caller waits behind the same bounded connect attempt. The HTTP transport does not replay an
-//! expired session automatically: a call fails, a listing drops the old connection for the next
-//! refresh to replace, and each listing asks the server again rather than serving a cached response.
+//! Connecting and each request are bounded by timeouts — 30 seconds for a connect and handshake and
+//! 60 seconds for a listing or call unless [`Mcp::with_connect_timeout`] or
+//! [`Mcp::with_request_timeout`] changes them — so a server that never answers is a
+//! [`Timeout`](crate::ErrorKind::Timeout) rather than a refresh that hangs forever. Cancellation is
+//! best-effort: dropping a timed-out request stops this client waiting and sends the protocol's
+//! cancellation where it can, but a call the server already received may still execute, and the
+//! source never replays a call. The state lock is only held for quick reads and swaps, never across
+//! a handshake or a request, and a second caller waits behind the same bounded connect attempt. The
+//! HTTP transport does not replay an expired session automatically: a call fails, a listing drops
+//! the old connection for the next refresh to replace, and each listing asks the server again rather
+//! than serving a cached response.
+//!
+//! A source built from a pair of streams cannot reconnect: its first connection attempt consumes the
+//! pair even when it is cancelled or fails, because a framed wire may already have read part of a
+//! frame. A source that must come back is one this process starts or reaches over the network, or a
+//! new source built from a fresh pair of streams.
 //!
 //! # Content is mapped, or the call is refused
 //!
@@ -61,6 +71,7 @@ mod transport;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rmcp::RoleClient;
@@ -112,11 +123,11 @@ impl Mcp {
 
     /// A server already reachable over a pair of streams: in-process, or a test.
     ///
-    /// The streams are consumed by the first connection and cannot be reopened, so a listing after
-    /// that server has gone is an `Err` saying so rather than a second connection. A connect attempt
-    /// that is cancelled or fails before the handshake completes returns both streams so a later
-    /// listing can still use them. A source that can come back is one this process starts or reaches
-    /// over the network.
+    /// The pair is consumed by the first connection attempt and cannot be reopened, so a listing
+    /// after that attempt — whether it connected, failed, timed out or was cancelled — is an `Err`
+    /// saying so rather than a second connection. Reusing the streams would splice a second
+    /// handshake onto bytes the first attempt already read. A source that can come back is one this
+    /// process starts or reaches over the network, or a new source built from a fresh pair.
     #[must_use]
     pub fn stream(
         name: impl Into<String>,
@@ -136,6 +147,28 @@ impl Mcp {
         Self::new(name, Target::Http(url.into()))
     }
 
+    /// Bound one connect attempt, including its handshake.
+    ///
+    /// The default is 30 seconds. Dropping a timed-out attempt cancels this client's wait and sends
+    /// the protocol's cancellation where it can, but cancellation is best-effort: a server that
+    /// already started the handshake may still finish it.
+    #[must_use]
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.timeouts.connect = timeout;
+        self
+    }
+
+    /// Bound one listing or tool call request.
+    ///
+    /// The default is 60 seconds. A timed-out request is dropped and cancellation is sent
+    /// best-effort; the server may still execute a tool call that already reached it, and this
+    /// source never replays one.
+    #[must_use]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.timeouts.request = timeout;
+        self
+    }
+
     fn new(name: impl Into<String>, target: Target) -> Self {
         Self {
             name: name.into(),
@@ -145,12 +178,6 @@ impl Mcp {
             timeouts: Timeouts::default(),
             next_id: AtomicU64::new(0),
         }
-    }
-
-    /// Shorten the connect and request bounds, for a test that needs to reach a timeout quickly.
-    #[cfg(test)]
-    fn set_timeouts(&mut self, connect: std::time::Duration, request: std::time::Duration) {
-        self.timeouts = Timeouts { connect, request };
     }
 
     /// A live peer and its connection generation, if one is already connected.

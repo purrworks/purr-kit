@@ -1401,3 +1401,48 @@ fn custom_framing_headers_are_dropped_rather_than_colliding_with_the_route() {
     assert!(headers.get("content-type").is_none(), "{headers:?}");
     assert_eq!(headers["x-gateway"], "yes");
 }
+
+#[tokio::test]
+async fn a_stream_refusal_whose_body_stalls_is_bounded_by_the_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 8192];
+        let _ = stream.read(&mut request).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    });
+    let config = Config {
+        endpoint: Endpoint::Custom {
+            base_url: format!("http://{address}/api/v1"),
+        },
+        auth: Auth::Bearer("k".to_owned()),
+        timeout: std::time::Duration::from_millis(100),
+        ..Config::default()
+    };
+    let driver = DashScope::new(config).unwrap();
+    let started = std::time::Instant::now();
+    let error = driver
+        .provider()
+        .generate_stream(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("body"));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the refusal body wait was not bounded by the configured timeout"
+    );
+    server.abort();
+}

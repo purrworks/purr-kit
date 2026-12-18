@@ -1,17 +1,20 @@
 //! The far side's sessions, as one boundary the client holds open.
 
-use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use super::session::ClientSession;
 use super::wire::Wire;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{ErrorKind, Result};
 use crate::sandbox::proto::SessionRequest;
 use crate::sandbox::{Session, SessionInfo, SessionManager, SessionSpec};
 
 /// The sessions started through one boundary, kept by the id the endpoint gave the boundary.
+///
+/// Every request names the boundary as well as the session id, because an id may be reused by
+/// another boundary after this session ends. A handle therefore cannot reach a session that reused
+/// an id elsewhere, even when both boundaries belong to the same identity.
 ///
 /// The boundary lives on the endpoint until it is closed, so a client that drops this handle
 /// without [`SessionManager::close`] leaves the far side holding a boundary whose process and
@@ -19,22 +22,11 @@ use crate::sandbox::{Session, SessionInfo, SessionManager, SessionSpec};
 pub(super) struct Manager {
     wire: Arc<Wire>,
     boundary: String,
-    /// The session ids this manager started, so `terminate` cannot name a session that belongs to
-    /// another boundary the same identity opened.
-    started: Mutex<BTreeSet<String>>,
 }
 
 impl Manager {
     pub(super) fn new(wire: Arc<Wire>, boundary: String) -> Self {
-        Self {
-            wire,
-            boundary,
-            started: Mutex::new(BTreeSet::new()),
-        }
-    }
-
-    fn started(&self) -> MutexGuard<'_, BTreeSet<String>> {
-        self.started.lock().unwrap_or_else(PoisonError::into_inner)
+        Self { wire, boundary }
     }
 }
 
@@ -43,13 +35,13 @@ impl SessionManager for Manager {
     async fn start(&self, spec: SessionSpec) -> Result<Box<dyn Session>> {
         let answer = self
             .wire
-            .start(&SessionRequest {
-                boundary: self.boundary.clone(),
-                spec,
-            })
+            .start(&self.boundary, &SessionRequest { spec })
             .await?;
-        self.started().insert(answer.id.clone());
-        Ok(Box::new(ClientSession::new(Arc::clone(&self.wire), answer)))
+        Ok(Box::new(ClientSession::new(
+            Arc::clone(&self.wire),
+            self.boundary.clone(),
+            answer,
+        )))
     }
 
     /// No sessions, because the protocol has no route that lists them.
@@ -61,26 +53,17 @@ impl SessionManager for Manager {
     }
 
     async fn terminate(&self, id: &str) -> Result<()> {
-        if !self.started().contains(id) {
-            return Err(
-                Error::not_found(format!("no session named {id:?} in this boundary")).at("id"),
-            );
-        }
-        self.wire.terminate(id).await
+        self.wire.terminate(&self.boundary, id).await
     }
 
     /// Close is idempotent: an endpoint that no longer knows this boundary has reached the state
     /// this call exists to reach, whether the caller is closing twice or retrying after a dropped
     /// answer.
     async fn close(&self) -> Result<()> {
-        let result = match self.wire.close_boundary(&self.boundary).await {
+        match self.wire.close_boundary(&self.boundary).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
-        };
-        if result.is_ok() {
-            self.started().clear();
         }
-        result
     }
 }

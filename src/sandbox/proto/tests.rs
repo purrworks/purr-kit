@@ -85,7 +85,6 @@ fn a_boundary_request_and_its_answer_round_trip() {
 #[test]
 fn a_session_request_answer_and_state_round_trip() {
     let request = SessionRequest {
-        boundary: "build".to_owned(),
         spec: SessionSpec {
             id: "first".to_owned(),
             argv: vec!["sh".to_owned(), "-c".to_owned(), "echo hi".to_owned()],
@@ -310,7 +309,7 @@ fn the_wire_names_are_the_contract_a_deployed_endpoint_has() {
         "the header is what a deployed endpoint matches on; renaming it is a protocol break"
     );
     assert_eq!(
-        PROTOCOL_VERSION, 1,
+        PROTOCOL_VERSION, 2,
         "a new version is a second protocol, not a corrected first one"
     );
 }

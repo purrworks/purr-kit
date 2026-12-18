@@ -63,47 +63,58 @@ impl Wire {
         self.empty(self.send(request, true).await?).await
     }
 
-    pub(super) async fn start(&self, request: &SessionRequest) -> Result<SessionAnswer> {
-        let builder = self.json(reqwest::Method::POST, "v1/sessions", request)?;
+    pub(super) async fn start(
+        &self,
+        boundary: &str,
+        request: &SessionRequest,
+    ) -> Result<SessionAnswer> {
+        let path = format!("v1/boundaries/{boundary}/sessions");
+        let builder = self.json(reqwest::Method::POST, &path, request)?;
         self.decode(self.send(builder, true).await?).await
     }
 
-    pub(super) async fn state(&self, id: &str) -> Result<SessionState> {
-        let path = format!("v1/sessions/{id}");
+    pub(super) async fn state(&self, boundary: &str, id: &str) -> Result<SessionState> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}");
         let request = self.request(reqwest::Method::GET, &path)?;
         self.decode(self.send(request, true).await?).await
     }
 
-    pub(super) async fn output(&self, id: &str, after: u64, max: usize) -> Result<OutputPage> {
-        let path = format!("v1/sessions/{id}/output?after={after}&max={max}");
+    pub(super) async fn output(
+        &self,
+        boundary: &str,
+        id: &str,
+        after: u64,
+        max: usize,
+    ) -> Result<OutputPage> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}/output?after={after}&max={max}");
         let request = self.request(reqwest::Method::GET, &path)?;
         // An output read waits for output or the session's end on the server, just as a local
         // `Session::read` does, so no request deadline is placed on it.
         self.decode(self.send(request, false).await?).await
     }
 
-    pub(super) async fn write(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        let path = format!("v1/sessions/{id}/input");
+    pub(super) async fn write(&self, boundary: &str, id: &str, bytes: &[u8]) -> Result<()> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}/input");
         let request = self
             .request(reqwest::Method::POST, &path)?
             .body(bytes.to_vec());
         self.empty(self.send(request, true).await?).await
     }
 
-    pub(super) async fn close_input(&self, id: &str) -> Result<()> {
-        let path = format!("v1/sessions/{id}/input/close");
+    pub(super) async fn close_input(&self, boundary: &str, id: &str) -> Result<()> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}/input/close");
         let request = self.request(reqwest::Method::POST, &path)?;
         self.empty(self.send(request, true).await?).await
     }
 
-    pub(super) async fn terminate(&self, id: &str) -> Result<()> {
-        let path = format!("v1/sessions/{id}/terminate");
+    pub(super) async fn terminate(&self, boundary: &str, id: &str) -> Result<()> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}/terminate");
         let request = self.request(reqwest::Method::POST, &path)?;
         self.empty(self.send(request, true).await?).await
     }
 
-    pub(super) async fn close_session(&self, id: &str) -> Result<()> {
-        let path = format!("v1/sessions/{id}");
+    pub(super) async fn close_session(&self, boundary: &str, id: &str) -> Result<()> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}");
         let request = self.request(reqwest::Method::DELETE, &path)?;
         self.empty(self.send(request, true).await?).await
     }
@@ -325,7 +336,7 @@ mod tests {
             Credential::None,
             Some(Duration::from_millis(40)),
         );
-        let page = wire.output("sess", 0, 1024).await.unwrap();
+        let page = wire.output("build", "sess", 0, 1024).await.unwrap();
         assert_eq!(page.next_seq, 1);
         server.await.unwrap();
     }
@@ -347,7 +358,7 @@ mod tests {
             Credential::None,
             Some(Duration::from_millis(50)),
         );
-        let error = wire.state("sess").await.unwrap_err();
+        let error = wire.state("build", "sess").await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Timeout);
         server.abort();
     }

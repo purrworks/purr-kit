@@ -109,8 +109,10 @@ applies within the process's own list. A source therefore wins over a registered
 whichever of the two was added first, and a caller that wants a name a source offers to be somebody
 else's filters it out of that source's `list`. A name that changes hands appears in both `removed` and
 `added`, because what changed is which contributor answers to it. A refresh report compares source
-definitions; a tool registered through `register` or `extend` is published immediately and is not read
-by a refresh, so a local tool whose definition is computed dynamically is not reported as `changed`.
+definitions by value, even when a source returns the same tool object, so a source whose definition
+changed dynamically is still reported as `changed`; a tool registered through `register` or `extend`
+is published immediately and is not read by a refresh, so a local tool whose definition is computed
+dynamically is not reported as `changed`.
 
 A catalogue that outgrows a prompt has to be searchable, and `ToolIndex` is the seam: `search` takes a
 `Query` and the definitions, and answers with names. What matching means is the implementation's
@@ -197,19 +199,24 @@ there, and nowhere else. A call does not: a tool may have mutated state, so whet
 the caller's decision and not a transport's. A tool is bound to the connection that listed it, so a
 call through a connection that has since died is `Err` — which a dispatcher turns into a
 `ToolResult` with `is_error` — and the next refresh is what puts live tools in front of the model. A
-source built from a pair of streams gets both streams back when a connect attempt is cancelled or
-fails before the handshake completes, so a later listing may retry; once a connection is established
-the streams are consumed for good and a second one reports that it is impossible.
+source built from a pair of streams is the exception: its first connection attempt consumes the
+pair, even when that attempt is cancelled, times out or fails, because a framed wire may already
+have read part of a frame; a later listing reports that reconnecting such a source is impossible. A
+source that must come back is one this process starts or reaches over the network, or a new source
+built from a fresh pair.
 
 **Connections and requests are bounded.** Every connect and handshake, every listing and every tool
-call has an internal timeout, so a server that never answers becomes `Timeout` rather than a refresh
-that hangs forever. The state lock is not held across a network wait, and a second listing waits
-behind the same bounded connect attempt. The HTTP transport does not replay an expired session
-automatically: a call reports the failure, a listing drops the old connection so the next refresh
-opens a new one, and responses are not cached, so every listing asks the server again and a failure
-is an `Err` rather than a stale catalogue. An HTTP 401 or 403, with or without an authentication
-challenge, is `Denied`; a URL carrying a token is redacted from transport error messages while a
-JSON-RPC error keeps the server's own prose.
+call has a timeout — 30 seconds for a connect and 60 seconds for a request by default, configurable
+through `Mcp::with_connect_timeout` and `Mcp::with_request_timeout` — so a server that never answers
+becomes `Timeout` rather than a refresh that hangs forever. Cancellation is best-effort: a timed-out
+request stops waiting and sends the protocol's cancellation where it can, but a call the server
+already received may still execute, and this source never replays one. The state lock is not held
+across a network wait, and a second listing waits behind the same bounded connect attempt. The HTTP
+transport does not replay an expired session automatically: a call reports the failure, a listing
+drops the old connection so the next refresh opens a new one, and responses are not cached, so every
+listing asks the server again and a failure is an `Err` rather than a stale catalogue. An HTTP 401
+or 403, with or without an authentication challenge, is `Denied`; a URL carrying a token is redacted
+from transport error messages while a JSON-RPC error keeps the server's own prose.
 
 **Content is mapped, or the call is refused.** A result's blocks become `Part`s — text as `Text`, an
 inlined image or recording as `Image`/`Audio` with `MediaSource::Inline`, a resource's text as `Text`,

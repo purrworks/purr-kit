@@ -230,6 +230,15 @@ impl Connected {
             server: task,
         }
     }
+
+    /// Apply the public timeout bounds to the source before its first listing.
+    fn with_timeouts(mut self, connect: Duration, request: Duration) -> Self {
+        self.source = self
+            .source
+            .with_connect_timeout(connect)
+            .with_request_timeout(request);
+        self
+    }
 }
 
 /// One end of a duplex pair, and the server answering on the other.
@@ -1232,39 +1241,65 @@ async fn a_text_resource_arrives_as_its_text_and_a_link_as_its_uri() {
 }
 
 #[tokio::test]
-async fn a_hung_handshake_times_out_and_returns_the_streams_for_another_attempt() {
+async fn a_hung_handshake_times_out_and_the_stream_pair_is_not_retried() {
     let (client, _server_side) = tokio::io::duplex(4096);
     let (reader, writer) = tokio::io::split(client);
-    let mut source = Mcp::stream("hanging", reader, writer);
-    source.set_timeouts(Duration::from_millis(50), Duration::from_secs(1));
+    let source = Mcp::stream("hanging", reader, writer)
+        .with_connect_timeout(Duration::from_millis(50))
+        .with_request_timeout(Duration::from_secs(1));
 
-    for _ in 0..2 {
-        let started = std::time::Instant::now();
-        let error = listing_error(&source).await;
-        assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
-        assert!(error.message.contains("hanging"), "{error:?}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the handshake wait was bounded"
-        );
-    }
+    let started = std::time::Instant::now();
+    let error = listing_error(&source).await;
+    assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+    assert!(error.message.contains("hanging"), "{error:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the handshake wait was bounded"
+    );
+
+    let started = std::time::Instant::now();
+    let error = listing_error(&source).await;
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    assert!(error.message.contains("hanging"), "{error:?}");
+    assert!(
+        error.message.contains("cannot be reconnected"),
+        "the consumed pair is not offered for a retry: {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the consumed stream pair did not start a second handshake"
+    );
 }
 
 #[tokio::test]
 async fn a_second_listing_is_not_blocked_forever_behind_a_hung_handshake() {
     let (client, _server_side) = tokio::io::duplex(4096);
     let (reader, writer) = tokio::io::split(client);
-    let mut source = Mcp::stream("hanging", reader, writer);
-    source.set_timeouts(Duration::from_millis(50), Duration::from_secs(1));
+    let source = Mcp::stream("hanging", reader, writer)
+        .with_connect_timeout(Duration::from_millis(50))
+        .with_request_timeout(Duration::from_secs(1));
 
     let started = std::time::Instant::now();
     let (first, second) = tokio::join!(source.list(), source.list());
-    for result in [first, second] {
-        let error = match result {
-            Ok(_) => panic!("expected a timeout"),
+    let errors = [
+        match first {
+            Ok(_) => panic!("the first listing answered a hung handshake"),
             Err(error) => error,
-        };
-        assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+        },
+        match second {
+            Ok(_) => panic!("the second listing answered a hung handshake"),
+            Err(error) => error,
+        },
+    ];
+    assert!(
+        errors.iter().any(|error| error.kind == ErrorKind::Timeout),
+        "the first listing hit the hung handshake: {errors:?}"
+    );
+    for error in errors {
+        assert!(
+            matches!(error.kind, ErrorKind::Timeout | ErrorKind::Unavailable),
+            "a waiting listing failed with an unrelated error: {error:?}"
+        );
     }
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -1273,70 +1308,43 @@ async fn a_second_listing_is_not_blocked_forever_behind_a_hung_handshake() {
 }
 
 #[tokio::test]
-async fn a_cancelled_handshake_returns_the_streams_for_a_later_listing() {
+async fn a_cancelled_handshake_consumes_the_streams_and_a_later_listing_refuses_to_reuse_them() {
     let (client, server_side) = tokio::io::duplex(1 << 16);
     let (reader, writer) = tokio::io::split(client);
-    let wire = tokio::spawn(ignore_first_initialize(server_side));
-    let mut source = Mcp::stream("restorable", reader, writer);
-    source.set_timeouts(Duration::from_millis(50), Duration::from_secs(1));
+    let wire = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (read, mut write) = tokio::io::split(server_side);
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        if let Ok(Some(_line)) = lines.next_line().await {
+            // Half an initialize answer: a restored stream would read this partial frame before
+            // the next handshake's bytes and mis-frame both.
+            let _ = write
+                .write_all(br#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersi"#)
+                .await;
+            let _ = write.flush().await;
+        }
+        std::future::pending::<()>().await;
+    });
+    let source = Mcp::stream("consumed", reader, writer)
+        .with_connect_timeout(Duration::from_millis(100))
+        .with_request_timeout(Duration::from_secs(1));
 
     let error = listing_error(&source).await;
     assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
 
-    let tools = source.list().await.unwrap();
-    assert_eq!(
-        tools.len(),
-        1,
-        "the second attempt used the restored streams"
+    let started = std::time::Instant::now();
+    let error = listing_error(&source).await;
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    assert!(
+        error.message.contains("consumed") && error.message.contains("cannot be reconnected"),
+        "the failure says the pair was consumed and cannot be reused: {error:?}"
     );
-    assert_eq!(tools[0].definition().name.as_str(), "echo");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the second listing attempted another handshake over the consumed streams"
+    );
     wire.abort();
-}
-
-/// A wire that ignores the first `initialize` and answers the second, so a cancelled handshake can
-/// be followed by a successful one over the same pair of streams.
-async fn ignore_first_initialize(server_side: tokio::io::DuplexStream) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-
-    let (read, mut write) = tokio::io::split(server_side);
-    let mut lines = tokio::io::BufReader::new(read).lines();
-    let mut initializes = 0u32;
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(frame) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let Some(id) = frame.get("id").cloned() else {
-            continue;
-        };
-        let Some(method) = frame.get("method").and_then(|method| method.as_str()) else {
-            continue;
-        };
-        let result = match method {
-            "initialize" => {
-                initializes += 1;
-                if initializes == 1 {
-                    continue;
-                }
-                json!({
-                    "protocolVersion": frame["params"]["protocolVersion"],
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "restored", "version": "0"},
-                })
-            }
-            "tools/list" => json!({
-                "tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}],
-            }),
-            _ => continue,
-        };
-        let answer = json!({"jsonrpc": "2.0", "id": id, "result": result});
-        if write
-            .write_all(format!("{answer}\n").as_bytes())
-            .await
-            .is_err()
-        {
-            return;
-        }
-    }
 }
 
 #[tokio::test]
@@ -1344,10 +1352,8 @@ async fn a_listing_that_never_answers_times_out() {
     let mut connected = Connected::new(Server {
         list_delay: Some(Duration::from_secs(5)),
         ..Server::new()
-    });
-    connected
-        .source
-        .set_timeouts(Duration::from_secs(1), Duration::from_millis(50));
+    })
+    .with_timeouts(Duration::from_secs(1), Duration::from_millis(50));
 
     let started = std::time::Instant::now();
     let error = listing_error(&connected.source).await;
@@ -1366,10 +1372,8 @@ async fn a_call_that_never_answers_times_out() {
     let mut connected = Connected::new(Server {
         call_delay: Some(Duration::from_secs(5)),
         ..Server::new()
-    });
-    connected
-        .source
-        .set_timeouts(Duration::from_secs(1), Duration::from_millis(50));
+    })
+    .with_timeouts(Duration::from_secs(1), Duration::from_millis(50));
     let tools = connected.source.list().await.unwrap();
     let echo = tools
         .iter()
@@ -1401,8 +1405,9 @@ done
         .arg(script)
         .arg("purr-kit-mcp")
         .arg(&pid_file);
-    let mut source = Mcp::child("hung", command);
-    source.set_timeouts(Duration::from_millis(200), Duration::from_secs(1));
+    let source = Mcp::child("hung", command)
+        .with_connect_timeout(Duration::from_millis(200))
+        .with_request_timeout(Duration::from_secs(1));
 
     let error = listing_error(&source).await;
     assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");

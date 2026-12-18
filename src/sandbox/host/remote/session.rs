@@ -17,14 +17,16 @@ const WAIT_LAST: Duration = Duration::from_millis(500);
 /// A session the endpoint runs, as a handle that names it.
 pub(super) struct ClientSession {
     wire: Arc<Wire>,
+    boundary: String,
     id: String,
     pid: Option<u32>,
 }
 
 impl ClientSession {
-    pub(super) fn new(wire: Arc<Wire>, answer: SessionAnswer) -> Self {
+    pub(super) fn new(wire: Arc<Wire>, boundary: String, answer: SessionAnswer) -> Self {
         Self {
             wire,
+            boundary,
             id: answer.id,
             pid: answer.pid,
         }
@@ -43,21 +45,21 @@ impl Session for ClientSession {
 
     async fn read(&self, after_seq: u64, max_bytes: usize) -> Result<SessionOutput> {
         self.wire
-            .output(&self.id, after_seq, max_bytes)
+            .output(&self.boundary, &self.id, after_seq, max_bytes)
             .await?
             .decode()
     }
 
     async fn write(&self, bytes: &[u8]) -> Result<()> {
-        self.wire.write(&self.id, bytes).await
+        self.wire.write(&self.boundary, &self.id, bytes).await
     }
 
     async fn close_input(&self) -> Result<()> {
-        self.wire.close_input(&self.id).await
+        self.wire.close_input(&self.boundary, &self.id).await
     }
 
     async fn terminate(&self) -> Result<()> {
-        self.wire.terminate(&self.id).await
+        self.wire.terminate(&self.boundary, &self.id).await
     }
 
     /// Wait by asking, because the seam has no watch channel.
@@ -73,7 +75,7 @@ impl Session for ClientSession {
     async fn wait(&self) -> Result<SessionExit> {
         let mut delay = WAIT_FIRST;
         loop {
-            let state = self.wire.state(&self.id).await?;
+            let state = self.wire.state(&self.boundary, &self.id).await?;
             if let Some(exit) = state.exit {
                 return Ok(exit);
             }
@@ -101,7 +103,7 @@ impl Session for ClientSession {
     /// connection that dropped mid-answer — finds nothing left. That is the state this call exists to
     /// reach, not a failure to reach it.
     async fn close(&self) -> Result<()> {
-        match self.wire.close_session(&self.id).await {
+        match self.wire.close_session(&self.boundary, &self.id).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
