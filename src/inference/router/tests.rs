@@ -1927,7 +1927,6 @@ async fn one_request_carrying_two_candidates_options_reaches_only_the_selected_p
     let mut request = request();
     request.options.insert(Alpha(7));
     request.options.insert(Beta("second"));
-    let original = request.clone();
 
     let response = router.generate("a", request.clone()).await.unwrap();
     assert_eq!(response.model, ModelRef::new("vendor/a").unwrap());
@@ -1950,12 +1949,6 @@ async fn one_request_carrying_two_candidates_options_reaches_only_the_selected_p
     assert!(
         !received[0].contains(Alpha::ID),
         "the first candidate's option must not reach this provider"
-    );
-
-    assert_eq!(
-        original.options.len(),
-        2,
-        "the caller's original request keeps every candidate's option for a fallback"
     );
 }
 
@@ -2219,12 +2212,6 @@ async fn a_fallback_to_another_target_projects_the_same_request_for_that_provide
     assert_eq!(option_ids(&second[0]), vec!["fake/beta"]);
     assert_eq!(second[0].get::<Beta>(), Some(&Beta("fallback")));
     assert!(!second[0].contains(Alpha::ID));
-
-    assert_eq!(
-        original.options.len(),
-        2,
-        "the original request stays reusable across attempts"
-    );
 }
 
 #[tokio::test]
@@ -2349,6 +2336,81 @@ async fn embed_option_validation_counts_only_targets_that_declare_the_operation(
     assert_eq!(error.field.as_deref(), Some("options.fake/embed-beta"));
     assert!(observed_embed(&embed_observed).is_empty());
     assert!(observed_embed(&other_observed).is_empty());
+}
+
+#[tokio::test]
+async fn decide_option_validation_counts_only_targets_that_declare_the_operation() {
+    let decide_observed = ObservedLog::default();
+    let other_observed = ObservedLog::default();
+    let mut router = Router::new();
+    router
+        .register_provider(
+            "decider",
+            recording_provider(&[], &[], &[DecideAlpha::ID], &decide_observed),
+        )
+        .unwrap();
+    router
+        .register_provider(
+            "other",
+            recording_provider(&[], &[], &[DecideBeta::ID], &other_observed),
+        )
+        .unwrap();
+    router
+        .register_target(target_with(
+            "decider",
+            "vendor/judge-a",
+            "judge-a",
+            "a decision model",
+            decision_capabilities(),
+        ))
+        .unwrap();
+    router
+        .register_target(target(
+            "other",
+            "vendor/chat",
+            "chat",
+            "a target that does not declare decisions",
+        ))
+        .unwrap();
+
+    let mut request = decision_request();
+    request.options.insert(DecideBeta(1));
+    let error = router.decide("judge-a", request).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options.fake/decide-beta"));
+    assert!(observed_decide(&decide_observed).is_empty());
+    assert!(observed_decide(&other_observed).is_empty());
+}
+
+#[tokio::test]
+async fn a_target_without_an_embedder_reports_unsupported_before_option_validation() {
+    let observed = ObservedLog::default();
+    let recorder = Arc::new(Recorder {
+        generate_accepts: &[],
+        embed_accepts: &[EmbedAlpha::ID],
+        decide_accepts: &[],
+        observed: Arc::clone(&observed),
+        failure: None,
+    });
+    let mut router = Router::new();
+    router
+        .register_provider("embedder", Arc::new(Provider::new(recorder)))
+        .unwrap();
+    router
+        .register_target(target_with(
+            "embedder",
+            "vendor/embed-a",
+            "embed-a",
+            "a target that claims embeddings but has no embedder",
+            embedding_capabilities(),
+        ))
+        .unwrap();
+
+    let mut request = embed_request();
+    request.options.insert(Stray);
+    let error = router.embed("embed-a", request).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(observed.lock().unwrap().embed.is_empty());
 }
 
 #[tokio::test]

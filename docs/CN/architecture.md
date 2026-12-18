@@ -192,9 +192,9 @@ Router 会用能够服务本次调用的候选校验每个 option 名字——�
 `options.<id>` 上的 `Invalid` 拒绝，拼写错误不会被悄悄丢弃。选中目标后，Router 把请求的 options 投影为
 该供应商在对应调用种类下接受的子集，其余候选的条目留在调用方的原始请求里，供应用自己的回退复用。
 没有匹配 options 的供应商仍以空集合运行并采用自己的默认行为；依赖 options 选择路由的驱动仍按自己的
-契约拒绝请求。`Options::retain_accepted` 与 `Provider::accepted_options` /
-`Provider::project_options` 为直接尝试供应商的调用方提供同样的投影；直接调用 `Provider` 仍保持严格：
-驱动不声明的 option 依然在 `options.<id>` 上报 `Invalid`。
+契约拒绝请求。`Provider::accepted_options` 暴露某个调用种类下驱动声明的 option 名字，
+`Options::retain_accepted` 与 `Provider::project_options` 则为直接尝试供应商的调用方执行同样的投影；
+直接调用 `Provider` 仍保持严格：驱动不声明的 option 依然在 `options.<id>` 上报 `Invalid`。
 
 `Auth`、`config`、`frames`、`model` 与 `transport` 都在供应商那一行之上：header 的名字属于凭据，不属于收下它的
 host，而配置形状、流循环、模型引用规则、URL 拼接和 HTTP 规则不随供应商改变。`config` 用供应商自己的

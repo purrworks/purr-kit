@@ -44,7 +44,9 @@
 //! matching options runs with an empty set and applies its own defaults, and a driver that requires
 //! an option to choose a route still refuses the call by its own contract. Direct [`Provider`] calls
 //! keep their strict option check; [`Provider::project_options`] exposes the same projection to a
-//! caller that tries providers without the router.
+//! caller that tries providers without the router. Option validation runs before the selected
+//! provider's own request checks, so a request carrying both an unknown option and another invalid
+//! field reports the option first.
 //!
 //! Behind `router-lua`, `LuaPolicy` implements the policy seam with a sandboxed Lua 5.4 VM: pure
 //! libraries only, no `os`, `io`, `package`, `debug`, file loading, network, protected calls or
@@ -249,8 +251,10 @@ impl Router {
                 RoutingRequest::Embed(&request),
             )
             .await?;
-        self.validate_options(Some(Operation::Embed), &request.options)?;
-        request.options = provider.project_options(Operation::Embed, &request.options);
+        if provider.accepted_options(Operation::Embed).is_some() {
+            self.validate_options(Some(Operation::Embed), &request.options)?;
+            request.options = provider.project_options(Operation::Embed, &request.options);
+        }
         provider.embed(&model, request).await
     }
 
@@ -276,8 +280,10 @@ impl Router {
                 RoutingRequest::Decide(&request),
             )
             .await?;
-        self.validate_options(Some(Operation::Decide), &request.options)?;
-        request.options = provider.project_options(Operation::Decide, &request.options);
+        if provider.accepted_options(Operation::Decide).is_some() {
+            self.validate_options(Some(Operation::Decide), &request.options)?;
+            request.options = provider.project_options(Operation::Decide, &request.options);
+        }
         provider.decide(&model, request).await
     }
 

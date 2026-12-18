@@ -181,10 +181,10 @@ selecting the target it projects the request's options to the subset that provid
 call kind, leaving the other candidates' entries on the caller's original request for an
 application-owned fallback. A provider with no matching options still runs with an empty set and
 applies its own defaults, while a driver that requires options to choose a route still refuses the
-call by its own contract. `Options::retain_accepted` and `Provider::accepted_options` /
-`Provider::project_options` expose the same projection to a caller that tries providers directly,
-and direct `Provider` calls stay strict: an option the driver does not declare is still `Invalid` at
-`options.<id>`.
+call by its own contract. `Provider::accepted_options` exposes the names a provider declares for a
+call kind, while `Options::retain_accepted` and `Provider::project_options` perform the same
+projection for a caller that tries providers directly. Direct `Provider` calls stay strict: an
+option the driver does not declare is still `Invalid` at `options.<id>`.
 
 Implementations sit in the capability they serve, and each one names only the routes it actually
 answers. `Auth`, `config`, `frames`, `model` and `transport` sit above the vendor
