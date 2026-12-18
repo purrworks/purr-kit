@@ -90,7 +90,21 @@ fn sleeping() -> Vec<String> {
 /// A command line that stays alive long enough for another test step to observe it.
 #[cfg(not(unix))]
 fn sleeping() -> Vec<String> {
-    shell("ping -n 31 127.0.0.1 >NUL")
+    // The session's environment is cleared, so `cmd` cannot find `ping` through PATH; name the
+    // absolute binary from `SystemRoot` just as `program` does on Unix.
+    let ping = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .map(|root| root.join("System32").join("ping.exe"))
+        .filter(|path| path.is_file());
+    match ping {
+        Some(path) => vec![
+            path.to_string_lossy().into_owned(),
+            "-n".to_owned(),
+            "31".to_owned(),
+            "127.0.0.1".to_owned(),
+        ],
+        None => shell("ping -n 31 127.0.0.1 >NUL"),
+    }
 }
 
 /// A command line that copies its input to its output, so a test can see what it wrote arrive.
