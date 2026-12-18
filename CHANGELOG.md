@@ -63,9 +63,13 @@ caller has to act on is named with the shape it changed.
   60-second request bounds; MCP stream sources now consume their stream pair on the first connection
   attempt, including a cancelled, timed-out or failed handshake, and refuse to reuse it.
 - MCP `tools/call` progress notifications now reach `ToolProgressSink`: when a call carries a sink,
-  each `notifications/progress` is emitted in order as a `Part::Data` with `progress`, plus `total`
-  and `message` when present, under the call's tool name and id, and never enters the returned
-  content. Calls without a sink keep the direct path and subscribe to nothing.
+  `notifications/progress` received during the call are emitted as `Part::Data` with `progress`, plus
+  `total` and `message` when present, under the call's tool name and id, and never enter the returned
+  content. Progress is observational and best-effort: early notifications use a bounded per-token
+  queue and a short post-response drain, and calls without a sink subscribe to nothing.
+- `examples/router`, `benches/router.rs`, the fifteen-run feature gate and the macOS
+  `platform-lint-doc` check were added to document and guard the router, options projection and
+  platform-gated hosts.
 
 ### Fixed
 

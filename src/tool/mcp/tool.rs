@@ -8,12 +8,11 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::{FutureExt, StreamExt};
 use rmcp::RoleClient;
-use rmcp::handler::client::progress::ProgressDispatcher;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientRequest, JsonObject, ProgressNotificationParam,
-    Request, ServerResult,
+    CallToolRequestParams, CallToolResult, CancelledNotification, CancelledNotificationParam,
+    ClientRequest, JsonObject, ProgressNotificationParam, ProgressToken, Request, RequestId,
+    ServerResult,
 };
 use rmcp::service::{Peer, PeerRequestOptions, ServiceError};
 
@@ -25,12 +24,74 @@ use crate::tool::{Binding, Progress, Tool};
 
 use super::content;
 use super::error;
+use super::progress::{ProgressHub, ProgressSubscription};
+
+/// How long after a response the handler tasks that were already spawned for earlier progress
+/// notifications are given to deliver into the subscription before it is dropped.
+const PROGRESS_DRAIN_GRACE: Duration = Duration::from_millis(25);
+
+/// Sends the MCP cancellation notification when a call future is dropped before its response.
+///
+/// `RequestHandle::await_response` has no drop guard of its own, while rmcp's high-level `call_tool`
+/// arms one. The progress path sends the request itself, so it owns the same best-effort guarantee:
+/// dropping the future wakes a task that queues the notification on the peer.
+struct CancelOnDrop {
+    peer: Peer<RoleClient>,
+    request_id: RequestId,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(peer: Peer<RoleClient>, request_id: RequestId) -> Self {
+        Self {
+            peer,
+            request_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let peer = self.peer.clone();
+        let request_id = self.request_id.clone();
+        handle.spawn(async move {
+            let notification = CancelledNotification::new(CancelledNotificationParam::new(
+                Some(request_id),
+                Some("request abandoned by the caller".to_owned()),
+            ));
+            let _ = peer.send_notification(notification.into()).await;
+        });
+    }
+}
+
+/// Removes one call's progress token from the connection hub on every exit path.
+struct CloseProgressOnDrop {
+    hub: ProgressHub,
+    token: ProgressToken,
+}
+
+impl Drop for CloseProgressOnDrop {
+    fn drop(&mut self) {
+        self.hub.finish(&self.token);
+    }
+}
 
 /// A tool that answers over an MCP connection.
 pub(super) struct Remote {
     definition: ToolDefinition,
     peer: Peer<RoleClient>,
-    progress: ProgressDispatcher,
+    progress: ProgressHub,
     timeout: Duration,
 }
 
@@ -45,7 +106,7 @@ impl Remote {
     /// an `Err`.
     pub(super) fn new(
         peer: &Peer<RoleClient>,
-        progress: &ProgressDispatcher,
+        progress: &ProgressHub,
         listed: rmcp::model::Tool,
         timeout: Duration,
     ) -> Result<Self> {
@@ -77,10 +138,13 @@ impl Remote {
         }
     }
 
-    /// Send `tools/call` and consume progress notifications for its token until the response arrives.
+    /// Send `tools/call` and, when a sink is attached, consume progress notifications for its token.
     ///
-    /// The request's own timeout sends the protocol's cancellation when it fires, and dropping the
-    /// subscriber unregisters the token once no response is still owed.
+    /// The timeout wraps the whole wait, and dropping the future sends the protocol's cancellation
+    /// best-effort. Early notifications are buffered by `ProgressHub` until this call subscribes, and
+    /// the subscription is kept briefly after the response so notifications already spawned by the
+    /// service can drain in order before the token is unregistered. Without a sink the same request
+    /// path runs with no subscriber and discards any notifications the server still sent.
     async fn call_with_progress(
         &self,
         request: CallToolRequestParams,
@@ -90,34 +154,102 @@ impl Remote {
             .peer
             .send_cancellable_request(
                 ClientRequest::CallToolRequest(Request::new(request)),
-                PeerRequestOptions::with_timeout(self.timeout),
+                PeerRequestOptions::no_options(),
             )
             .await
             .map_err(|error| self.failure(error))?;
-        let mut subscriber = self.progress.subscribe(handle.progress_token.clone()).await;
+        let token = handle.progress_token.clone();
+        let _cleanup = CloseProgressOnDrop {
+            hub: self.progress.clone(),
+            token: token.clone(),
+        };
+        let mut cancel = CancelOnDrop::new(handle.peer.clone(), handle.id.clone());
+        let mut subscriber = progress.enabled().then(|| self.progress.subscribe(token));
         let response = handle.await_response();
         tokio::pin!(response);
-        let mut progress_open = true;
-        let response = loop {
+        let deadline = tokio::time::sleep(self.timeout);
+        tokio::pin!(deadline);
+        let mut progress_open = subscriber.is_some();
+        let result = loop {
             tokio::select! {
-                result = &mut response => break result,
-                notification = subscriber.next(), if progress_open => match notification {
-                    Some(notification) => progress.emit(progress_part(notification)),
+                result = &mut response => {
+                    cancel.disarm();
+                    break result;
+                }
+                () = &mut deadline => {
+                    return Err(error::call_timeout(
+                        self.definition.name.as_str(),
+                        self.timeout,
+                    ));
+                }
+                notification = async {
+                    match subscriber.as_mut() {
+                        Some(subscriber) => subscriber.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if progress_open => match notification {
+                    Some(notification) => {
+                        if progress.enabled() {
+                            progress.emit(progress_part(notification));
+                        }
+                    }
                     None => progress_open = false,
                 },
             }
         };
-        // A notification sent before the response can already be queued when the response wins the
-        // select; drain what is buffered before unsubscribing so none is lost.
-        while let Some(Some(notification)) = subscriber.next().now_or_never() {
-            progress.emit(progress_part(notification));
+        if let Some(subscriber) = subscriber.as_mut() {
+            drain_progress(subscriber, progress).await;
         }
         drop(subscriber);
-        let result = response.map_err(|error| self.failure(error))?;
-        match result {
-            ServerResult::CallToolResult(result) => Ok(result),
-            _ => Err(self.failure(ServiceError::UnexpectedResponse)),
+        let result = result.map_err(|error| self.failure(error))?;
+        call_result(result).map_err(|error| self.failure(error))
+    }
+}
+
+/// Drain notifications that the service had already spawned before the response arrived.
+///
+/// The handler task is created before the response is processed, but it runs on the runtime
+/// independently of this call's future. Give it a few scheduler turns and a short bounded grace to
+/// reach the subscription, then let the subscriber drop unregister the token.
+async fn drain_progress(subscriber: &mut ProgressSubscription, progress: &Progress<'_>) {
+    let deadline = tokio::time::Instant::now() + PROGRESS_DRAIN_GRACE;
+    loop {
+        while let Some(notification) = subscriber.try_recv() {
+            progress.emit(progress_part(notification));
         }
+        tokio::task::yield_now().await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, subscriber.recv()).await {
+            Ok(Some(notification)) => progress.emit(progress_part(notification)),
+            _ => break,
+        }
+    }
+}
+
+/// Map a completed `tools/call` response the way rmcp's direct `call_tool` helper does.
+pub(super) fn call_result(
+    result: ServerResult,
+) -> std::result::Result<CallToolResult, ServiceError> {
+    match result {
+        ServerResult::CallToolResult(result) => Ok(result),
+        ServerResult::EmptyResult(_) | ServerResult::TaskAckResult(_) => {
+            Ok(CallToolResult::default())
+        }
+        ServerResult::CustomResult(custom) => {
+            let meta_only = custom
+                .0
+                .as_object()
+                .is_some_and(|map| map.keys().all(|key| key == "_meta"));
+            if meta_only {
+                Ok(CallToolResult::default())
+            } else {
+                Err(ServiceError::UnexpectedResponse)
+            }
+        }
+        _ => Err(ServiceError::UnexpectedResponse),
     }
 }
 
@@ -161,16 +293,7 @@ impl Tool for Remote {
         let request = CallToolRequestParams::new(self.definition.name.as_str().to_owned())
             .with_arguments(arguments);
         let progress = binding.progress();
-        let result = if progress.enabled() {
-            self.call_with_progress(request, &progress).await?
-        } else {
-            // rmcp's high-level call helper takes no per-request timeout option; dropping its future
-            // sends the protocol's cancellation, so the bound wraps the whole call here.
-            tokio::time::timeout(self.timeout, self.peer.call_tool(request))
-                .await
-                .map_err(|_| error::call_timeout(self.definition.name.as_str(), self.timeout))?
-                .map_err(|error| error::call(self.definition.name.as_str(), &error))?
-        };
+        let result = self.call_with_progress(request, &progress).await?;
 
         // A remote call's failure becomes prose inside a conversation: the model reads it, and the
         // operator sees neither the failure nor the fact that the call reached the server at all.

@@ -106,13 +106,11 @@ minimax = [
 ]
 # An MCP server is a tool source, and reaching one is a protocol rather than a vendor, so the feature
 # covers its transports: a capability is one name here, and a caller who wants one server does not
-# choose between transport spellings of the same idea. `base64`, `futures-util` and `tokio` are what
-# the transports, the content mapping and progress notifications need; the `rmcp/` entries are the
-# half of the SDK this crate uses, with its default `server` set left off because a library that
-# reaches servers compiles no server.
+# choose between transport spellings of the same idea. `base64` and `tokio` are what the transports
+# and the content mapping need; the `rmcp/` entries are the half of the SDK this crate uses, with its
+# default `server` set left off because a library that reaches servers compiles no server.
 mcp = [
     "dep:base64",
-    "dep:futures-util",
     "dep:rmcp",
     "dep:rustls",
     "dep:tokio",

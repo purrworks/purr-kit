@@ -238,13 +238,17 @@ is a handle into this process, and a tool answering from another one cannot be g
 sends `tools/call` with a progress token, subscribes for the duration of the call to that connection's
 notifications for the token, and maps each `notifications/progress` to a `Part::Data` whose media type
 is `application/json` and whose JSON object always holds `progress`, adding `total` and `message` only
-when the notification carried them. Each part reaches the sink in order with the call's tool name and
-`call_id`, and never enters the returned `Content`, a `ToolResult`, a `Message` or a model request. A
-call without a sink — `Registry::call`, `Registry::call_batch`, or a binding assembled without one —
-takes the direct `tools/call` path, subscribes to nothing and behaves as before. The call's request
-timeout and cancellation still bound the wait and send the protocol's cancellation; progress already
+when the notification carried them. Each part carries the call's tool name and `call_id`, and never
+enters the returned `Content`, a `ToolResult`, a `Message` or a model request. Progress is best-effort:
+notifications that arrive before the subscription are held in a bounded queue, and a short bounded
+drain after the response lets notifications already dispatched by the client handler arrive; concurrent
+handler tasks can reorder them on a multi-thread runtime, and excess beyond the bounds or notifications
+for a settled call are dropped rather than held without limit. A call without a sink — `Registry::call`,
+`Registry::call_batch`, or a binding assembled without one — sends the same `tools/call` request without
+subscribing and discards any progress the server sent. The call's request timeout bounds the whole wait,
+and a timeout or a dropped call future sends the protocol's cancellation best-effort; progress already
 emitted before a failure or timeout is kept, and the subscription is dropped when the call settles.
-Each connection keeps its own dispatcher, so a reconnected source cannot deliver a previous
+Each connection keeps its own progress hub, so a reconnected source cannot deliver a previous
 connection's progress to a new tool. The client answers no prompts, resources, sampling, roots or
 elicitation either — a client that answered those would be answering for the application.
 

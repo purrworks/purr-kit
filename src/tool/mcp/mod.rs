@@ -60,9 +60,13 @@
 //! A call whose binding carries a progress sink subscribes to the connection's `notifications/progress`
 //! notifications for the request's progress token while `tools/call` runs, and emits each one as a
 //! [`Part::Data`](crate::message::Part::Data) with `application/json` and keys `progress`, plus
-//! `total` and `message` when the server sent them. Progress never enters the returned content, and a
-//! call without a sink sends the request directly without subscribing. Each connection keeps its own
-//! dispatcher so tokens from a previous connection cannot reach a new one.
+//! `total` and `message` when the server sent them. Early notifications are kept in a bounded queue
+//! until the call subscribes, and a bounded post-response drain lets notifications already spawned by
+//! the service arrive before the token is dropped; progress remains observational and best-effort
+//! (concurrent handler tasks may reorder it on a multi-thread runtime, and excess beyond the bounds
+//! is dropped rather than held without limit). Progress never enters the returned content, and a
+//! call without a sink sends the request without subscribing and discards any notifications. Each
+//! connection keeps its own progress hub so tokens from a previous connection cannot reach a new one.
 //!
 //! # What it does not do
 //!
@@ -73,6 +77,7 @@
 
 mod content;
 mod error;
+mod progress;
 #[cfg(test)]
 mod tests;
 mod tool;
@@ -84,12 +89,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rmcp::RoleClient;
-use rmcp::handler::client::progress::ProgressDispatcher;
 use rmcp::service::Peer;
 
 use crate::error::Result;
 use crate::tracing::{Marked, event};
 
+use self::progress::ProgressHub;
 use self::tool::Remote;
 use self::transport::{Connection, Streams, Target, Timeouts};
 use super::{Source, Tool};
@@ -190,21 +195,21 @@ impl Mcp {
         }
     }
 
-    /// A live peer, its progress dispatcher and its connection generation, if one is already
+    /// A live peer, its progress hub and its connection generation, if one is already
     /// connected.
-    async fn live_peer(&self) -> Option<(Peer<RoleClient>, ProgressDispatcher, u64)> {
+    async fn live_peer(&self) -> Option<(Peer<RoleClient>, ProgressHub, u64)> {
         let state = self.state.lock().await;
         let (id, connection) = state.connection.as_ref()?;
         (!connection.is_lost()).then(|| (connection.peer(), connection.progress(), *id))
     }
 
-    /// The peer and progress dispatcher of a live connection, connecting if there is none or the last
+    /// The peer and progress hub of a live connection, connecting if there is none or the last
     /// one was lost.
     ///
     /// The state lock is not held across the handshake: another operation reads a snapshot instead of
     /// waiting on the network. A separate gate serializes connection attempts so two listings do not
     /// start two servers; that wait and the handshake are both bounded by `timeouts.connect`.
-    async fn peer(&self) -> Result<(Peer<RoleClient>, ProgressDispatcher, u64)> {
+    async fn peer(&self) -> Result<(Peer<RoleClient>, ProgressHub, u64)> {
         if let Some(live) = self.live_peer().await {
             return Ok(live);
         }

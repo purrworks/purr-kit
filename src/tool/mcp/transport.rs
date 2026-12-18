@@ -14,12 +14,13 @@ use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use rmcp::handler::client::progress::ProgressDispatcher;
 use rmcp::model::ProgressNotificationParam;
 use rmcp::service::{ClientCacheConfig, NotificationContext, Peer, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientHandler, RoleClient, ServiceExt};
+
+use super::progress::ProgressHub;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, Command};
 
@@ -91,20 +92,20 @@ impl Streams {
 
 /// The client handler for one connection, routing progress notifications to subscribed calls.
 ///
-/// The dispatcher lives with the connection rather than the source so a token cannot leak across a
+/// The hub lives with the connection rather than the source so a token cannot leak across a
 /// reconnect: a new connection gets a new handler and a new token space.
 struct Handler {
-    progress: ProgressDispatcher,
+    progress: ProgressHub,
 }
 
 impl Handler {
     fn new() -> Self {
         Self {
-            progress: ProgressDispatcher::new(),
+            progress: ProgressHub::new(),
         }
     }
 
-    fn dispatcher(&self) -> ProgressDispatcher {
+    fn progress(&self) -> ProgressHub {
         self.progress.clone()
     }
 }
@@ -115,7 +116,7 @@ impl ClientHandler for Handler {
         params: ProgressNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) {
-        self.progress.handle_notification(params).await;
+        self.progress.deliver(params).await;
     }
 }
 
@@ -135,9 +136,9 @@ impl Connection {
         self.service.peer().clone()
     }
 
-    /// The progress dispatcher for this connection, for a tool call to subscribe to its token.
-    pub(super) fn progress(&self) -> ProgressDispatcher {
-        self.service.service().dispatcher()
+    /// The progress hub for this connection, for a tool call to subscribe to its token.
+    pub(super) fn progress(&self) -> ProgressHub {
+        self.service.service().progress()
     }
 
     /// Whether the wire has gone: the service task ends when the transport does, and the peer's

@@ -65,9 +65,9 @@ fmt-docs: $(PRETTIER)
 # knows is broken. `sandbox-remote` and `sandbox-serve` get a run each for the same reason: they are
 # the two halves of one wire, and every other run compiles them together or not at all. The drivers
 # and `skill-directory` get their own runs because `--all-features` would hide a missing dependency
-# or cfg in a single driver. The last two are telemetry and the Lua policy: a macro layer that
-# forwards to `tracing` when it is on and to nothing when it is not has two shapes, and the Lua
-# policy is the one feature that compiles a VM the core does not carry.
+# or cfg in a single driver. The telemetry and Lua policy runs are for a macro layer that forwards to
+# `tracing` when it is on and to nothing when it is not (two shapes), and the Lua policy whose feature
+# compiles a VM the core does not carry.
 lint:
 	cargo clippy --all-targets --no-default-features -- -D warnings
 	cargo clippy --all-targets --all-features -- -D warnings
