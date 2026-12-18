@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::inference::{Capabilities, ModelRef};
+use crate::inference::{Capabilities, ModelRef, Operation};
 
 /// One model the router may dispatch to.
 ///
@@ -22,6 +22,16 @@ pub struct RouteTarget {
     pub description: String,
     /// What the model declares it can do.
     pub capabilities: Capabilities,
+}
+
+impl RouteTarget {
+    /// Whether this target can be selected for a call with this operation.
+    ///
+    /// Generation has no operation argument, so every target is a candidate; embeddings and
+    /// decisions only ever select a target that declares the operation.
+    pub(super) fn serves(&self, operation: Option<Operation>) -> bool {
+        operation.is_none_or(|operation| self.capabilities.supports(operation))
+    }
 }
 
 /// The exact-hint keys of one target, normalised once when it is registered.

@@ -24,7 +24,7 @@ use async_trait::async_trait;
 
 use super::{
     DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, GenerateResponse, ModelRef,
-    ModelRequest, StreamEvent, accept,
+    ModelRequest, Operation, Options, StreamEvent, accept,
 };
 use crate::error::{Error, ErrorKind, Result};
 use crate::message::PartKind;
@@ -151,6 +151,41 @@ impl Provider {
     pub fn with_decider(mut self, decider: Arc<dyn Decider>) -> Self {
         self.decider = Some(decider);
         self
+    }
+
+    /// The option names this provider accepts for one call kind, or `None` when it does not serve it.
+    ///
+    /// An embedding call reads the embedder's declarations and is `None` without an embedder; a
+    /// decision call reads the decider's and is `None` without a decider. Every other operation is a
+    /// generation call and reads the generator's declarations; a generation request names no
+    /// operation, so a caller may pass any generation operation such as [`Operation::Chat`].
+    #[must_use]
+    pub fn accepted_options(&self, operation: Operation) -> Option<&'static [&'static str]> {
+        match operation {
+            Operation::Embed => self.embedder.as_ref().map(|embedder| embedder.accepts()),
+            Operation::Decide => self.decider.as_ref().map(|decider| decider.accepts()),
+            Operation::Chat | Operation::Transcribe | Operation::Speech | Operation::Image => {
+                Some(self.generator.accepts())
+            }
+        }
+    }
+
+    /// The request's options projected to the names this provider accepts for one call kind.
+    ///
+    /// This is the helper for a caller that keeps one multi-provider request and tries providers
+    /// itself: each attempt projects the same request's options for the provider it calls, and the
+    /// original request keeps the other candidates' options for the next attempt. An operation this
+    /// provider does not serve projects to an empty set, because no options can reach a driver that
+    /// is not there; the provider's own call still refuses the operation.
+    ///
+    /// Projection does not relax [`Provider::generate`], [`Provider::generate_stream`],
+    /// [`Provider::embed`] or [`Provider::decide`]: those still refuse an option they do not
+    /// declare, so a direct call without this projection keeps its strict check. A generation
+    /// request names no operation, so pass any generation operation such as [`Operation::Chat`].
+    #[must_use]
+    pub fn project_options(&self, operation: Operation, options: &Options) -> Options {
+        self.accepted_options(operation)
+            .map_or_else(Options::new, |accepted| options.retain_accepted(accepted))
     }
 
     /// The generator, unchecked.
@@ -369,7 +404,7 @@ mod tests {
         reason = "a test asserts, so a panic is how it reports the failure"
     )]
 
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::inference::{
@@ -1099,5 +1134,259 @@ mod tests {
             request.output = Some(shape);
             provider.generate(&model(), request).await.unwrap();
         }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct EmbedChoice(u32);
+
+    impl ProviderOptions for EmbedChoice {
+        const ID: &'static str = "test/embed-choice";
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct DecideChoice(u32);
+
+    impl ProviderOptions for DecideChoice {
+        const ID: &'static str = "test/decide-choice";
+    }
+
+    struct TaggingEmbedder;
+
+    #[async_trait]
+    impl Embedder for TaggingEmbedder {
+        fn accepts(&self) -> &'static [&'static str] {
+            &[EmbedChoice::ID]
+        }
+
+        async fn embed(&self, _model: &ModelRef, _request: EmbedRequest) -> Result<EmbedResponse> {
+            Ok(EmbedResponse {
+                model: ModelRef::new("test/embed").unwrap(),
+                vectors: vec![vec![0.0]],
+                outcome: Outcome::default(),
+            })
+        }
+    }
+
+    struct TaggingDecider;
+
+    #[async_trait]
+    impl Decider for TaggingDecider {
+        fn accepts(&self) -> &'static [&'static str] {
+            &[DecideChoice::ID]
+        }
+
+        async fn decide(
+            &self,
+            _model: &ModelRef,
+            _request: DecisionRequest,
+        ) -> Result<DecisionResponse> {
+            Ok(DecisionResponse {
+                model: ModelRef::new("test/text-model").unwrap(),
+                verdicts: vec![Verdict::Refused { reason: None }],
+                outcome: Outcome::default(),
+            })
+        }
+    }
+
+    #[test]
+    fn accepted_options_read_the_operation_that_serves_the_call() {
+        let provider = Provider::new(Arc::new(Quiet))
+            .with_embedder(Arc::new(TaggingEmbedder))
+            .with_decider(Arc::new(TaggingDecider));
+
+        for operation in [
+            Operation::Chat,
+            Operation::Transcribe,
+            Operation::Speech,
+            Operation::Image,
+        ] {
+            assert_eq!(
+                provider.accepted_options(operation),
+                Some(&["test/text"][..]),
+                "{operation:?} is served by the generator"
+            );
+        }
+        assert_eq!(
+            provider.accepted_options(Operation::Embed),
+            Some(&[EmbedChoice::ID][..])
+        );
+        assert_eq!(
+            provider.accepted_options(Operation::Decide),
+            Some(&[DecideChoice::ID][..])
+        );
+
+        let generator_only = Provider::new(Arc::new(Quiet));
+        assert_eq!(generator_only.accepted_options(Operation::Embed), None);
+        assert_eq!(generator_only.accepted_options(Operation::Decide), None);
+        assert_eq!(
+            generator_only.accepted_options(Operation::Chat),
+            Some(&["test/text"][..])
+        );
+    }
+
+    #[test]
+    fn projecting_options_keeps_only_what_the_operation_accepts() {
+        let provider = Provider::new(Arc::new(Quiet))
+            .with_embedder(Arc::new(TaggingEmbedder))
+            .with_decider(Arc::new(TaggingDecider));
+
+        let mut options = Options::new();
+        options.insert(Temperature(0.2));
+        options.insert(Size(512));
+        options.insert(EmbedChoice(4));
+        options.insert(DecideChoice(9));
+
+        let generated = provider.project_options(Operation::Chat, &options);
+        assert_eq!(generated.ids().collect::<Vec<_>>(), vec!["test/text"]);
+        assert_eq!(generated.get::<Temperature>(), Some(&Temperature(0.2)));
+
+        let embedded = provider.project_options(Operation::Embed, &options);
+        assert_eq!(
+            embedded.ids().collect::<Vec<_>>(),
+            vec!["test/embed-choice"]
+        );
+        assert_eq!(embedded.get::<EmbedChoice>(), Some(&EmbedChoice(4)));
+
+        let decided = provider.project_options(Operation::Decide, &options);
+        assert_eq!(
+            decided.ids().collect::<Vec<_>>(),
+            vec!["test/decide-choice"]
+        );
+        assert_eq!(decided.get::<DecideChoice>(), Some(&DecideChoice(9)));
+
+        assert_eq!(options.len(), 4, "the original options are unchanged");
+    }
+
+    #[test]
+    fn projecting_for_an_unserved_operation_is_empty() {
+        let provider = Provider::new(Arc::new(Quiet));
+        let mut options = Options::new();
+        options.insert(Temperature(0.2));
+
+        assert!(
+            provider
+                .project_options(Operation::Embed, &options)
+                .is_empty()
+        );
+        assert!(
+            provider
+                .project_options(Operation::Decide, &options)
+                .is_empty()
+        );
+        assert!(
+            provider
+                .project_options(Operation::Chat, &options)
+                .contains("test/text")
+        );
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct FirstOnly(u32);
+
+    impl ProviderOptions for FirstOnly {
+        const ID: &'static str = "test/first-only";
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct SecondOnly(&'static str);
+
+    impl ProviderOptions for SecondOnly {
+        const ID: &'static str = "test/second-only";
+    }
+
+    /// A generator whose option declarations and failure are configured, recording what it saw.
+    struct Recording {
+        accepts: &'static [&'static str],
+        seen: Arc<Mutex<Vec<Options>>>,
+        failure: Option<Error>,
+    }
+
+    #[async_trait]
+    impl Generator for Recording {
+        fn accepts(&self) -> &'static [&'static str] {
+            self.accepts
+        }
+
+        async fn generate(
+            &self,
+            _model: &ModelRef,
+            request: ModelRequest,
+        ) -> Result<GenerateResponse> {
+            self.seen.lock().unwrap().push(request.options);
+            match &self.failure {
+                Some(error) => Err(error.clone()),
+                None => Ok(answer()),
+            }
+        }
+
+        async fn generate_stream(
+            &self,
+            _model: &ModelRef,
+            _request: ModelRequest,
+        ) -> Result<Box<dyn Stream>> {
+            Err(Error::internal("no stream"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fallback_projects_one_request_per_provider_without_relaxing_direct_calls() {
+        let first_seen = Arc::new(Mutex::new(Vec::new()));
+        let second_seen = Arc::new(Mutex::new(Vec::new()));
+        let first = Provider::new(Arc::new(Recording {
+            accepts: &[FirstOnly::ID],
+            seen: Arc::clone(&first_seen),
+            failure: Some(Error::new(ErrorKind::Unavailable, "first down").at("upstream")),
+        }));
+        let second = Provider::new(Arc::new(Recording {
+            accepts: &[SecondOnly::ID],
+            seen: Arc::clone(&second_seen),
+            failure: None,
+        }));
+
+        let mut original = request();
+        original.options.insert(FirstOnly(7));
+        original.options.insert(SecondOnly("fallback"));
+
+        // Without projection the direct call stays strict: the other provider's option is refused.
+        let error = first
+            .generate(&model(), original.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("options.test/second-only"));
+        assert!(first_seen.lock().unwrap().is_empty());
+
+        let mut first_attempt = original.clone();
+        first_attempt.options = first.project_options(Operation::Chat, &original.options);
+        assert_eq!(
+            first
+                .generate(&model(), first_attempt)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unavailable
+        );
+        {
+            let seen = first_seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].ids().collect::<Vec<_>>(), vec!["test/first-only"]);
+            assert_eq!(seen[0].get::<FirstOnly>(), Some(&FirstOnly(7)));
+        }
+
+        let mut second_attempt = original.clone();
+        second_attempt.options = second.project_options(Operation::Chat, &original.options);
+        second.generate(&model(), second_attempt).await.unwrap();
+        {
+            let seen = second_seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].ids().collect::<Vec<_>>(), vec!["test/second-only"]);
+            assert_eq!(seen[0].get::<SecondOnly>(), Some(&SecondOnly("fallback")));
+        }
+
+        assert_eq!(
+            original.options.len(),
+            2,
+            "the original request stays reusable"
+        );
     }
 }

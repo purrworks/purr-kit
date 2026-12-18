@@ -46,9 +46,19 @@ caller has to act on is named with the shape it changed.
   `Unsupported` at `capabilities` when every matching target lacks it; its BM25 table is built
   lazily on the first query, and candidate values are materialized only when a policy or classifier
   asks for them.
+- The router now checks every request option name against the applicable candidate targets and
+  projects the request's options to what the selected provider accepts for that call before
+  dispatch, so one request can carry several providers' typed options for an application-owned
+  fallback. A name no applicable candidate accepts is refused before dispatch as `Invalid` at
+  `options.<id>`; direct `Provider` calls keep their strict option check. Existing single-provider
+  requests and direct provider calls behave as before.
 
 ### Added
 
+- `Options::retain_accepted` projects an option set to a list of accepted names while sharing the
+  kept entries, and `Provider::accepted_options` / `Provider::project_options` expose a provider's
+  declared option names per operation and the same projection for callers that try providers
+  directly in a fallback chain.
 - `Mcp::with_connect_timeout` and `Mcp::with_request_timeout` configure the 30-second connect and
   60-second request bounds; MCP stream sources now consume their stream pair on the first connection
   attempt, including a cancelled, timed-out or failed handshake, and refuse to reuse it.

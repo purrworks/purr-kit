@@ -171,6 +171,21 @@ credentials, and strict validation of the returned table. Its instruction budget
 only: native library calls run in C and are bounded by the memory ceiling and their inputs rather
 than by the hook, so a script is trusted configuration and the limits are kept conservative.
 
+Provider options travel beside a request as typed `ProviderOptions` values keyed by
+`ProviderOptions::ID`, so one request can carry the options of several candidate providers at once
+(`openai/responses` beside `anthropic/messages`, say). The router checks every option name against the
+candidates that can serve the call — every registered target for generation, and targets that
+declare `Operation::Embed` or `Operation::Decide` for those calls — and refuses a name no candidate
+accepts as `Invalid` at `options.<id>` before dispatch, so a typo is never silently discarded. After
+selecting the target it projects the request's options to the subset that provider accepts for that
+call kind, leaving the other candidates' entries on the caller's original request for an
+application-owned fallback. A provider with no matching options still runs with an empty set and
+applies its own defaults, while a driver that requires options to choose a route still refuses the
+call by its own contract. `Provider::accepted_options` exposes the names a provider declares for a
+call kind, while `Options::retain_accepted` and `Provider::project_options` perform the same
+projection for a caller that tries providers directly. Direct `Provider` calls stay strict: an
+option the driver does not declare is still `Invalid` at `options.<id>`.
+
 Implementations sit in the capability they serve, and each one names only the routes it actually
 answers. `Auth`, `config`, `frames`, `model` and `transport` sit above the vendor
 line: a header name belongs to the credential rather than to the host that receives it, while the
