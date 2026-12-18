@@ -106,7 +106,8 @@ impl<B: Backend + 'static> State<B> {
     }
 }
 
-/// Record the session's terminal state, so `GET /v1/sessions/{id}` can answer without waiting.
+/// Record the session's terminal state, so `GET /v1/boundaries/{boundary}/sessions/{id}` can answer
+/// without waiting.
 ///
 /// A failed wait is recorded as [`Ending::Failed`] rather than leaving the slot empty, because an
 /// empty slot reads as still running and a client would poll forever. The watcher also prunes the

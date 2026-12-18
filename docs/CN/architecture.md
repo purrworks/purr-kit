@@ -89,8 +89,8 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
   目录名说明了那里的代码**为什么**被允许这么做：它在绑定 crate 之外的东西。`serde`、`serde_json`、
   `async-trait` 不是这条规则的例外——它们是核心永远带着的三个 crate，规则管的是其余那些。这些目录
   之外指名 feature 门后 crate 的唯一文件是 `src/tracing.rs`：
-  `tracing.rs` 包住 `tracing` crate，让每条 `event!` 与 `span!` 在 feature 关闭时展开为空，所以这层宏放在
-  `lib.rs` 旁边，而不是某个能力内部。
+  `tracing.rs` 包住 `tracing` crate，让每条 `event!` 与 `span!` 在 feature 关闭时不发事件、也不对字段求值，
+  所以这层宏放在 `lib.rs` 旁边，而不是某个能力内部。
 - **测试跑十遍**：不开任何 feature 一遍，全开一遍，然后 `sandbox-local`、`sandbox-bwrap`、
   `sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp`、`tracing` 和 `router-lua` 各单独一遍。
   只跑全集的检查无法回答核心是否还能独立成立；第一遍才是回答上面那句声明的那一遍，后八遍回答的是
@@ -180,8 +180,10 @@ tool/mcp/    transport  服务器在哪，以及这个来源与它保持的那�
 公开方法派发一次。它不重试；回退由调用方自己决定。`Operation` 留在能力元数据里，不是每次调用都要
 写下的参数。分类器与策略都是应用实现的 seam：分类器能看到请求（`RoutingRequest`）和排好序的候选，
 策略只看到分类结果；`router-lua` 后面，`LuaPolicy` 在一个受限的 Lua 5.4
-VM 里运行脚本，只加载纯标准库，没有 `os`、`io`、`package`、`debug`、文件加载或网络，没有 Rust 回调
-或凭据，并严格校验脚本返回的 table。
+VM 里运行脚本，只加载纯标准库，没有 `os`、`io`、`package`、`debug`、文件加载、网络、受保护调用
+（`pcall`、`xpcall`）或 C 层字符串模式匹配，没有 Rust 回调或凭据，并严格校验脚本返回的 table。
+指令预算只统计 Lua 字节码：C 库调用在原生代码里运行，由内存上限和输入大小约束，而不是由 hook
+中断，所以脚本属于可信配置，限额应保持保守。
 
 `Auth`、`config`、`frames`、`model` 与 `transport` 都在供应商那一行之上：header 的名字属于凭据，不属于收下它的
 host，而配置形状、流循环、模型引用规则、URL 拼接和 HTTP 规则不随供应商改变。`config` 用供应商自己的
@@ -219,6 +221,10 @@ error ← message ← inference ← tool
 `ToolDefinition` 和 `ToolName` 放在 `message` 里。定义不是消息，但两者都是模型读的输入。
 放在这里还避免了一个循环依赖：`inference` 需要 `ToolDefinition`，而工具可能会调模型，
 如果从 `tool` 里指名它，两个模块就会互相依赖。
+
+`MediaSource::Inline` 把 `bytes` 序列化为带 padding 的 RFC 4648 base64 字符串，而不是 JSON 的字节
+数字数组：数字数组在线上每个字节要占三到四个字符，而媒体载荷正是消息里最大的字段。核心自己编解码这
+一个字段并严格校验，因此这套紧凑表示不会给驱动层以下增加依赖。
 
 ## 依赖只向下
 
@@ -342,7 +348,8 @@ trait。另外四个也只是开发依赖：`tests/remote_tls.rs` 需要一个�
 一个实现是只要核心构建就会背上的。
 
 缺少某个实现不是疏忽，已经有的实现的形状也不是。`local` 是进程宿主，不是沙箱：它守不住的
-每一条边界都声明为 `false`，所以 `Sandbox::open` 会拒绝一个它只能假装强制执行的边界。宿主只在它能
+每一条边界都声明为 `false`，所以 `Sandbox::open` —— 以及宿主自己的 `Backend::open`——会拒绝一个它
+只能假装强制执行的边界。宿主只在它能
 做到自己声称的事情、并且是在它声称的平台上时出现；`local` 这个名字既说明了是哪个平台，也说明了
 它不做什么。第二个宿主 `bwrap` 声称得更多，因为它把工作交给 bubblewrap：挂载按边界只读或可写，
 网络命名空间是真的，两个代理模式则走这个 crate 自己持有的宿主侧代理。第三个宿主 `seatbelt` 只在

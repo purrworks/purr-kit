@@ -63,47 +63,58 @@ impl Wire {
         self.empty(self.send(request, true).await?).await
     }
 
-    pub(super) async fn start(&self, request: &SessionRequest) -> Result<SessionAnswer> {
-        let builder = self.json(reqwest::Method::POST, "v1/sessions", request)?;
+    pub(super) async fn start(
+        &self,
+        boundary: &str,
+        request: &SessionRequest,
+    ) -> Result<SessionAnswer> {
+        let path = format!("v1/boundaries/{boundary}/sessions");
+        let builder = self.json(reqwest::Method::POST, &path, request)?;
         self.decode(self.send(builder, true).await?).await
     }
 
-    pub(super) async fn state(&self, id: &str) -> Result<SessionState> {
-        let path = format!("v1/sessions/{id}");
+    pub(super) async fn state(&self, boundary: &str, id: &str) -> Result<SessionState> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}");
         let request = self.request(reqwest::Method::GET, &path)?;
         self.decode(self.send(request, true).await?).await
     }
 
-    pub(super) async fn output(&self, id: &str, after: u64, max: usize) -> Result<OutputPage> {
-        let path = format!("v1/sessions/{id}/output?after={after}&max={max}");
+    pub(super) async fn output(
+        &self,
+        boundary: &str,
+        id: &str,
+        after: u64,
+        max: usize,
+    ) -> Result<OutputPage> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}/output?after={after}&max={max}");
         let request = self.request(reqwest::Method::GET, &path)?;
         // An output read waits for output or the session's end on the server, just as a local
         // `Session::read` does, so no request deadline is placed on it.
         self.decode(self.send(request, false).await?).await
     }
 
-    pub(super) async fn write(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        let path = format!("v1/sessions/{id}/input");
+    pub(super) async fn write(&self, boundary: &str, id: &str, bytes: &[u8]) -> Result<()> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}/input");
         let request = self
             .request(reqwest::Method::POST, &path)?
             .body(bytes.to_vec());
         self.empty(self.send(request, true).await?).await
     }
 
-    pub(super) async fn close_input(&self, id: &str) -> Result<()> {
-        let path = format!("v1/sessions/{id}/input/close");
+    pub(super) async fn close_input(&self, boundary: &str, id: &str) -> Result<()> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}/input/close");
         let request = self.request(reqwest::Method::POST, &path)?;
         self.empty(self.send(request, true).await?).await
     }
 
-    pub(super) async fn terminate(&self, id: &str) -> Result<()> {
-        let path = format!("v1/sessions/{id}/terminate");
+    pub(super) async fn terminate(&self, boundary: &str, id: &str) -> Result<()> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}/terminate");
         let request = self.request(reqwest::Method::POST, &path)?;
         self.empty(self.send(request, true).await?).await
     }
 
-    pub(super) async fn close_session(&self, id: &str) -> Result<()> {
-        let path = format!("v1/sessions/{id}");
+    pub(super) async fn close_session(&self, boundary: &str, id: &str) -> Result<()> {
+        let path = format!("v1/boundaries/{boundary}/sessions/{id}");
         let request = self.request(reqwest::Method::DELETE, &path)?;
         self.empty(self.send(request, true).await?).await
     }
@@ -207,8 +218,13 @@ impl Wire {
 async fn body(mut response: Response) -> Result<Vec<u8>> {
     let mut held = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
+        let kind = if error.is_timeout() {
+            ErrorKind::Timeout
+        } else {
+            ErrorKind::Unavailable
+        };
         Error::new(
-            ErrorKind::Unavailable,
+            kind,
             format!("the answer to a request ended before it was read: {error}"),
         )
         .at("endpoint")
@@ -320,7 +336,7 @@ mod tests {
             Credential::None,
             Some(Duration::from_millis(40)),
         );
-        let page = wire.output("sess", 0, 1024).await.unwrap();
+        let page = wire.output("build", "sess", 0, 1024).await.unwrap();
         assert_eq!(page.next_seq, 1);
         server.await.unwrap();
     }
@@ -342,8 +358,62 @@ mod tests {
             Credential::None,
             Some(Duration::from_millis(50)),
         );
-        let error = wire.state("sess").await.unwrap_err();
+        let error = wire.state("build", "sess").await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Timeout);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_answer_body_is_a_timeout() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\ncontent-length: 10\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let base = Url::parse(&format!("http://{address}/")).unwrap();
+        let wire = Wire::new(
+            client(),
+            base,
+            Credential::None,
+            Some(Duration::from_millis(50)),
+        );
+        let error = wire.capabilities().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("endpoint"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_truncated_answer_body_is_unavailable() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\ncontent-length: 10\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(b"abc").await;
+        });
+        let base = Url::parse(&format!("http://{address}/")).unwrap();
+        let wire = Wire::new(
+            client(),
+            base,
+            Credential::None,
+            Some(Duration::from_secs(5)),
+        );
+        let error = wire.capabilities().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("endpoint"));
+        server.await.unwrap();
     }
 }

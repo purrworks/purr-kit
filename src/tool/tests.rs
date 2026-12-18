@@ -194,6 +194,30 @@ impl Tool for Arrived {
     }
 }
 
+/// A local tool whose definition changes every time it is read.
+///
+/// A refresh must not compare a process tool's definition: it is the same registered value before and
+/// after, and reading it would report a change that no refresh caused.
+struct Drifting {
+    reads: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl Tool for Drifting {
+    fn definition(&self) -> crate::message::ToolDefinition {
+        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+        described("drifting", &format!("Dynamic definition {read}"))
+    }
+
+    async fn execute(
+        &self,
+        _binding: Binding<'_>,
+        _arguments: &ToolArguments,
+    ) -> crate::error::Result<Content> {
+        Ok(Content::text("ok"))
+    }
+}
+
 /// A tool that reports the parts it was given while it runs, optionally failing afterwards.
 ///
 /// `enabled` records what the binding told it about the call, so a test can tell an inert binding
@@ -1014,6 +1038,54 @@ async fn a_batch_turns_a_missing_capability_into_a_result_rather_than_a_refusal(
 }
 
 #[tokio::test]
+async fn a_batch_resolves_every_call_from_the_snapshot_it_started_with() {
+    let first = Arc::new(GatedTool::new("first"));
+    let source = Arc::new(Controlled::new("remote"));
+    source.serves([
+        Arc::clone(&first) as Arc<dyn Tool>,
+        says("second", "before the refresh"),
+    ]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+
+    let set = CapSet::new();
+    let view = set.view();
+    let batch = [call("c1", "first"), call("c2", "second")];
+    let mut running = std::pin::pin!(registry.call_batch(&batch, &view));
+    assert!(poll_once(running.as_mut()).is_pending());
+    assert!(
+        first.entered.load(Ordering::SeqCst),
+        "the batch is inside the first tool's call"
+    );
+
+    source.serves([says("second", "after the refresh")]);
+    registry.refresh().await;
+    first.open.store(true, Ordering::SeqCst);
+    let results = running.await;
+
+    assert_eq!(results.len(), 2);
+    assert!(!results[0].is_error);
+    assert_eq!(results[0].content, Content::text("first finished"));
+    assert!(!results[1].is_error);
+    assert_eq!(
+        results[1].content,
+        Content::text("before the refresh"),
+        "the second call resolved from the snapshot the batch started with"
+    );
+
+    let after = registry
+        .call(&tool_name("second"), &view, &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(
+        after.as_text(),
+        "after the refresh",
+        "the refresh landed and governs the next call"
+    );
+}
+
+#[tokio::test]
 async fn a_batch_of_nothing_is_answered_with_nothing() {
     let registry = Registry::new();
     let set = CapSet::new();
@@ -1418,6 +1490,47 @@ impl Source for Controlled {
     }
 }
 
+/// A tool that parks inside `execute` until the test opens it.
+struct GatedTool {
+    name: &'static str,
+    entered: AtomicBool,
+    open: AtomicBool,
+}
+
+impl GatedTool {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            entered: AtomicBool::new(false),
+            open: AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for GatedTool {
+    fn definition(&self) -> crate::message::ToolDefinition {
+        definition(self.name)
+    }
+
+    async fn execute(
+        &self,
+        _binding: Binding<'_>,
+        _arguments: &ToolArguments,
+    ) -> crate::error::Result<Content> {
+        self.entered.store(true, Ordering::SeqCst);
+        std::future::poll_fn(|_| {
+            if self.open.load(Ordering::SeqCst) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        Ok(Content::text(format!("{} finished", self.name)))
+    }
+}
+
 /// A source that parks inside `list` until the test opens it.
 struct Gated {
     entered: AtomicBool,
@@ -1509,6 +1622,49 @@ async fn a_local_registration_between_refreshes_is_served_immediately_and_not_re
         "a refresh reports source listings, not a local registration: {refresh:?}"
     );
     assert_eq!(tool_names(&registry), ["late"]);
+}
+
+#[tokio::test]
+async fn a_dynamic_local_definition_is_not_read_or_reported_as_changed_by_refresh() {
+    let reads = Arc::new(AtomicU32::new(0));
+    let mut registry = Registry::new();
+    registry.register(Arc::new(Drifting {
+        reads: Arc::clone(&reads),
+    }));
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "registration reads the definition once for its name"
+    );
+
+    let refresh = registry.refresh().await;
+    assert!(refresh.is_empty(), "{refresh:?}");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "a refresh compares source tools, not local definitions"
+    );
+
+    assert!(registry.refresh().await.is_empty());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_source_definition_change_is_still_reported_as_changed() {
+    let source = Arc::new(Controlled::new("remote"));
+    source.serves([says("alpha", "first")]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+
+    source.serves([says("alpha", "second")]);
+    let refresh = registry.refresh().await;
+
+    assert_eq!(changed(&refresh), ["alpha"]);
+    assert!(
+        added(&refresh).is_empty() && removed(&refresh).is_empty(),
+        "{refresh:?}"
+    );
 }
 
 #[tokio::test]
@@ -1850,15 +2006,38 @@ async fn a_refresh_reports_added_changed_and_removed_across_two_calls() {
 #[tokio::test]
 async fn a_refresh_that_lists_the_same_tools_says_nothing_changed() {
     // A tool written back unchanged is not a change: comparing definitions by value is what lets a
-    // caller keep the prompt it built.
+    // caller keep the prompt it built, even when the source hands back a new tool object.
     let source = Arc::new(Controlled::new("remote"));
     source.serves([says("alpha", "the same")]);
     let mut registry = Registry::new();
     registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
     registry.refresh().await;
 
+    source.serves([says("alpha", "the same")]);
     let refresh = registry.refresh().await;
     assert!(refresh.is_empty(), "{refresh:?}");
+}
+
+#[tokio::test]
+async fn a_source_reusing_the_same_tool_reports_a_changed_definition() {
+    // A source may reuse one tool object whose definition is computed dynamically. Value
+    // comparison must still notice the change rather than skipping the same `Arc`.
+    let source = Arc::new(Controlled::new("remote"));
+    let dynamic: Arc<dyn Tool> = Arc::new(Drifting {
+        reads: Arc::new(AtomicU32::new(0)),
+    });
+    source.serves([Arc::clone(&dynamic)]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+
+    source.serves([dynamic]);
+    let refresh = registry.refresh().await;
+    assert_eq!(changed(&refresh), ["drifting"]);
+    assert!(
+        added(&refresh).is_empty() && removed(&refresh).is_empty(),
+        "{refresh:?}"
+    );
 }
 
 #[tokio::test]
@@ -1979,6 +2158,52 @@ async fn a_source_whose_only_name_is_shadowed_serves_nothing_and_says_it_succeed
     assert_eq!(status[0].listing, Listing::Succeeded);
     assert_eq!(status[0].tools, 0, "counted after collisions");
     assert_eq!(status[1].tools, 1);
+}
+
+#[tokio::test]
+async fn status_counts_each_sources_served_names_in_source_order() {
+    let first = Arc::new(Controlled::new("first"));
+    first.serves([
+        says("alpha", "from the first source"),
+        says("alpha-2", "from the first source"),
+        says("beta", "from the first source"),
+    ]);
+    let second = Arc::new(Controlled::new("second"));
+    second.serves([
+        says("beta", "from the second source"),
+        says("gamma", "from the second source"),
+    ]);
+    let mut registry = Registry::new();
+    registry.register(says("local", "from this process"));
+    registry.add_source(Arc::clone(&first) as Arc<dyn Source>);
+    registry.add_source(Arc::clone(&second) as Arc<dyn Source>);
+    registry.refresh().await;
+
+    let status = registry.status();
+    assert_eq!(
+        status
+            .iter()
+            .map(|source| source.source.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"],
+        "status keeps source order"
+    );
+    assert_eq!(
+        status[0].tools, 2,
+        "beta moved to the later source, and the local tool is not a source's"
+    );
+    assert_eq!(
+        status[1].tools, 2,
+        "beta and gamma belong to the second source"
+    );
+
+    let clone = registry.clone();
+    assert_eq!(
+        clone.status()[0].tools,
+        2,
+        "a clone serves the same counted snapshot"
+    );
+    assert_eq!(clone.status()[1].tools, 2);
 }
 
 #[tokio::test]

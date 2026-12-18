@@ -1,5 +1,6 @@
 //! One session handle: the process, the output cursor and the input side.
 
+use std::io;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,6 +10,17 @@ use super::process::{Input, Run, input_error};
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{SessionExit, SessionOutput};
 
+/// The error a write reports when `close` asked the input side back.
+///
+/// Spelled through `input_error` so it keeps the same `Conflict` at `stdin` a write into an ended
+/// process already answers.
+fn cancelled_input() -> Error {
+    input_error(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "the input side is closing",
+    ))
+}
+
 /// One process, and every handle that ends it.
 ///
 /// A clone is a second handle on the same process rather than a second process: the manager holds one
@@ -16,6 +28,8 @@ use crate::sandbox::{SessionExit, SessionOutput};
 #[derive(Clone)]
 pub(super) struct Session {
     id: String,
+    /// The caller's own command line, kept for listings rather than the host's wrapped launch
+    /// argv: a wrapper may carry a boundary token that a listing must not expose.
     argv: Vec<String>,
     pid: u32,
     run: Arc<Run>,
@@ -71,8 +85,20 @@ impl crate::sandbox::Session for Session {
         let mut input = self.run.lock_stdin().await;
         match &mut *input {
             Input::Open(stdin) => {
-                stdin.write_all(bytes).await.map_err(input_error)?;
-                stdin.flush().await.map_err(input_error)
+                let mut cancelled = self.run.stdin_cancelled();
+                if *cancelled.borrow_and_update() {
+                    return Err(cancelled_input());
+                }
+                // A write parks in a full pipe while it holds this lock, so `close` cancels first: a
+                // descendant that keeps the read end open cannot make the handle wait forever.
+                tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => Err(cancelled_input()),
+                    result = async {
+                        stdin.write_all(bytes).await.map_err(input_error)?;
+                        stdin.flush().await.map_err(input_error)
+                    } => result,
+                }
             }
             Input::Absent => Err(Error::unsupported("this session has no input side").at("stdin")),
             Input::Closed => {
@@ -106,18 +132,22 @@ impl crate::sandbox::Session for Session {
     }
 
     async fn close(&self) -> Result<()> {
+        // Cancel any write parked in the pipe first, so a descendant that inherited the read end
+        // cannot keep the input lock held while the process is already gone.
+        self.run.cancel_stdin();
         // The process is ended before the input is closed, because a `write` parked in `write_all`
         // holds the input side: closing it first would wait for a child that never reads, while
-        // ending the process drops the read end and releases the writer.
-        self.run.terminate().await?;
+        // ending the process drops the read end and releases the writer. A failure to end it still
+        // releases the input side rather than leaving the handle half-closed.
+        let outcome = self.run.terminate().await;
         // The input is waited for here rather than asked about, and that is the one difference from
         // `close_input`: answering `Conflict` is right for a caller who can choose to retry, and wrong
-        // for a release that has already ended the process. The writer still holding the input is
-        // unpolled rather than stuck — the read end is gone, so its next write fails and it drops the
-        // handle — which bounds this wait by a task the runtime will run.
+        // for a release that has already ended the process. The cancellation above wakes a writer
+        // parked in a full pipe even when a descendant still holds the read end, so this wait is
+        // bounded by a task the runtime will run rather than by the descendant's lifetime.
         let mut input = self.run.lock_stdin().await;
         input.close();
-        Ok(())
+        outcome
     }
 }
 
@@ -130,13 +160,31 @@ mod tests {
         clippy::unwrap_used,
         reason = "a test asserts, so a panic is how it reports the failure"
     )]
+    #![expect(
+        clippy::expect_used,
+        reason = "a deadline that expires is the failure the test is looking for, so it is a panic too"
+    )]
 
     use std::process::Stdio;
     use std::time::Duration;
 
-    use super::super::process::reap;
+    use std::sync::Weak;
+
+    use super::super::process::{pump, reap};
     use super::*;
-    use crate::sandbox::Session as _;
+    use crate::sandbox::{Session as _, SessionStream};
+
+    /// Wait for every pump handle on a run to go away, failing rather than hanging a test that leaks.
+    async fn wait_until_run_is_dropped(weak: Weak<Run>) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while weak.upgrade().is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the pump kept the run and its log alive"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 
     #[tokio::test]
     async fn a_close_waits_for_an_input_a_write_still_holds() {
@@ -171,5 +219,128 @@ mod tests {
 
         drop(held);
         closing.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_close_wakes_a_write_a_descendant_keeps_blocked() {
+        // The descendant inherits the stdin read end, so killing the shell does not close the pipe:
+        // a large write would hold the input lock forever without the cancellation.
+        let mut child = tokio::process::Command::new("sh")
+            // A background command's stdin is `/dev/null` unless it is duplicated explicitly, so
+            // the descendant keeps the shell's original read end through a saved descriptor.
+            .args(["-c", "exec 3<&0; sleep 5 <&3 & exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (run, killed) = Run::new(Some(stdin), 4096, "blocked".to_owned());
+        tokio::spawn(reap(child, killed, Arc::clone(&run)));
+        let session = Session::new(
+            "blocked".to_owned(),
+            vec!["sh".to_owned()],
+            pid,
+            Arc::clone(&run),
+        );
+
+        let writer = {
+            let session = session.clone();
+            tokio::spawn(async move { session.write(&vec![b'x'; 1 << 20]).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !writer.is_finished(),
+            "the write should be parked on the full pipe"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("close must not wait behind a write a descendant keeps blocked")
+            .unwrap();
+        let error = writer.await.unwrap().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("stdin"), "{error:?}");
+        assert!(
+            error.message.contains("process has ended"),
+            "the cancellation must keep the ended-input error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_close_stops_a_pump_a_descendant_keeps_parked_and_lets_the_run_go() {
+        // The descendant inherits the stdout write end, so the pump stays parked in `read` after the
+        // shell exits; closing must cancel it rather than leave the task, descriptor and log alive.
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 5 & exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (run, killed) = Run::new(None, 4096, "pumped".to_owned());
+        let weak = Arc::downgrade(&run);
+        tokio::spawn(pump(stdout, SessionStream::Stdout, Arc::clone(&run)));
+        tokio::spawn(reap(child, killed, Arc::clone(&run)));
+        let session = Session::new(
+            "pumped".to_owned(),
+            vec!["sh".to_owned()],
+            pid,
+            Arc::clone(&run),
+        );
+
+        // The shell exits at once while its descendant holds stdout open, so the shell's exit is
+        // already recorded when close runs and the pump is still parked in its read.
+        let exit = tokio::time::timeout(Duration::from_secs(5), session.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit.code, Some(0), "{exit:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("close must end the handle without waiting for the pump")
+            .unwrap();
+
+        drop(session);
+        drop(run);
+        wait_until_run_is_dropped(weak).await;
+    }
+
+    #[tokio::test]
+    async fn a_terminate_stops_a_pump_a_descendant_keeps_parked() {
+        // The shell stays alive waiting on a descendant that holds stdout, so terminate takes the
+        // kill path and must cancel the pump rather than leave it parked on the inherited pipe.
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 5 & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (run, killed) = Run::new(None, 4096, "terminated".to_owned());
+        let weak = Arc::downgrade(&run);
+        tokio::spawn(pump(stdout, SessionStream::Stdout, Arc::clone(&run)));
+        tokio::spawn(reap(child, killed, Arc::clone(&run)));
+        let session = Session::new(
+            "terminated".to_owned(),
+            vec!["sh".to_owned()],
+            pid,
+            Arc::clone(&run),
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), session.terminate())
+            .await
+            .expect("terminate must not wait for the pump")
+            .unwrap();
+        drop(session);
+        drop(run);
+        wait_until_run_is_dropped(weak).await;
     }
 }

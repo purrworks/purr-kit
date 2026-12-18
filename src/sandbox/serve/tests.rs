@@ -48,6 +48,10 @@ struct Calls {
     start_released: Gate,
     /// Makes the next `wait` fail, so a failed exit collection can be observed over the wire.
     fail_wait: AtomicBool,
+    /// Held while a test wants a started session to look still running, with its watcher parked.
+    hold_wait: AtomicBool,
+    waiting: Notify,
+    wait_released: Gate,
 }
 
 /// A semaphore with no permits, which `Default` does not give and a test wants.
@@ -113,6 +117,7 @@ impl SessionManager for FakeManager {
         Ok(Box::new(FakeSession {
             calls: Arc::clone(&self.calls),
             id: spec.id,
+            hold_wait: self.calls.hold_wait.load(Ordering::Relaxed),
         }))
     }
 
@@ -133,6 +138,7 @@ impl SessionManager for FakeManager {
 struct FakeSession {
     calls: Arc<Calls>,
     id: String,
+    hold_wait: bool,
 }
 
 #[async_trait]
@@ -198,6 +204,10 @@ impl Session for FakeSession {
                 "the fake host could not collect the exit",
             )
             .at("wait"));
+        }
+        if self.hold_wait {
+            self.calls.waiting.notify_waiters();
+            self.calls.wait_released.0.acquire().await.unwrap().forget();
         }
         Ok(SessionExit {
             code: Some(0),
@@ -418,7 +428,6 @@ async fn start_as(
     id: &str,
 ) -> String {
     let body = serde_json::to_string(&crate::sandbox::proto::SessionRequest {
-        boundary: boundary.to_owned(),
         spec: SessionSpec {
             id: id.to_owned(),
             argv: vec!["echo".to_owned(), "hi".to_owned()],
@@ -430,7 +439,8 @@ async fn start_as(
         },
     })
     .unwrap();
-    call_as(endpoint, identity, &request("POST", "/v1/sessions", &body)).await
+    let path = format!("/v1/boundaries/{boundary}/sessions");
+    call_as(endpoint, identity, &request("POST", &path, &body)).await
 }
 
 #[tokio::test]
@@ -497,9 +507,12 @@ async fn healthz_answers_without_protocol_or_credential() {
 #[tokio::test]
 async fn a_protocol_mismatch_is_refused_loudly() {
     let (endpoint, _) = endpoint();
+    let stale = PROTOCOL_VERSION - 1;
     let wrong = call(
         &endpoint,
-        "GET /v1/capabilities HTTP/1.1\r\nHost: sandbox\r\npurr-sandbox-protocol: 2\r\nConnection: close\r\n\r\n",
+        &format!(
+            "GET /v1/capabilities HTTP/1.1\r\nHost: sandbox\r\n{PROTOCOL_HEADER}: {stale}\r\nConnection: close\r\n\r\n"
+        ),
     )
     .await;
     assert_eq!(status(&wrong), 409);
@@ -507,7 +520,9 @@ async fn a_protocol_mismatch_is_refused_loudly() {
     assert_eq!(refused.kind, "conflict");
     assert_eq!(refused.field.as_deref(), Some("protocol"));
     assert!(
-        refused.message.contains("protocol 1"),
+        refused
+            .message
+            .contains(&format!("protocol {PROTOCOL_VERSION}")),
         "{}",
         refused.message
     );
@@ -532,7 +547,7 @@ async fn an_unknown_route_is_not_found() {
 #[tokio::test]
 async fn a_wrong_method_names_the_method() {
     let (endpoint, _) = endpoint();
-    let response = call(&endpoint, &request("GET", "/v1/sessions", "")).await;
+    let response = call(&endpoint, &request("GET", "/v1/boundaries", "")).await;
     assert_eq!(status(&response), 405);
     assert_eq!(header(&response, "allow"), Some("POST"));
     assert_eq!(failure(&response).field.as_deref(), Some("method"));
@@ -663,12 +678,16 @@ async fn a_session_runs_from_start_to_close() {
     assert_eq!(answer.pid, Some(7));
     assert_eq!(calls.started.lock().unwrap().len(), 1);
 
-    let state = call(&endpoint, &request("GET", "/v1/sessions/first", "")).await;
+    let state = call(
+        &endpoint,
+        &request("GET", "/v1/boundaries/build/sessions/first", ""),
+    )
+    .await;
     assert_eq!(status(&state), 200);
 
     let written = call(
         &endpoint,
-        &request("POST", "/v1/sessions/first/input", "hello"),
+        &request("POST", "/v1/boundaries/build/sessions/first/input", "hello"),
     )
     .await;
     assert_eq!(status(&written), 204);
@@ -676,7 +695,11 @@ async fn a_session_runs_from_start_to_close() {
 
     let closed = call(
         &endpoint,
-        &request("POST", "/v1/sessions/first/input/close", ""),
+        &request(
+            "POST",
+            "/v1/boundaries/build/sessions/first/input/close",
+            "",
+        ),
     )
     .await;
     assert_eq!(status(&closed), 204);
@@ -684,7 +707,11 @@ async fn a_session_runs_from_start_to_close() {
 
     let first = call(
         &endpoint,
-        &request("GET", "/v1/sessions/first/output?after=0&max=1024", ""),
+        &request(
+            "GET",
+            "/v1/boundaries/build/sessions/first/output?after=0&max=1024",
+            "",
+        ),
     )
     .await;
     assert_eq!(status(&first), 200);
@@ -699,7 +726,11 @@ async fn a_session_runs_from_start_to_close() {
 
     let rest = call(
         &endpoint,
-        &request("GET", "/v1/sessions/first/output?after=2", ""),
+        &request(
+            "GET",
+            "/v1/boundaries/build/sessions/first/output?after=2",
+            "",
+        ),
     )
     .await;
     let page: OutputPage = serde_json::from_str(body(&rest)).unwrap();
@@ -709,17 +740,25 @@ async fn a_session_runs_from_start_to_close() {
 
     let terminated = call(
         &endpoint,
-        &request("POST", "/v1/sessions/first/terminate", ""),
+        &request("POST", "/v1/boundaries/build/sessions/first/terminate", ""),
     )
     .await;
     assert_eq!(status(&terminated), 204);
     assert_eq!(calls.terminates.load(Ordering::Relaxed), 1);
 
-    let closed = call(&endpoint, &request("DELETE", "/v1/sessions/first", "")).await;
+    let closed = call(
+        &endpoint,
+        &request("DELETE", "/v1/boundaries/build/sessions/first", ""),
+    )
+    .await;
     assert_eq!(status(&closed), 204);
     assert_eq!(calls.closes.load(Ordering::Relaxed), 1);
 
-    let gone = call(&endpoint, &request("GET", "/v1/sessions/first", "")).await;
+    let gone = call(
+        &endpoint,
+        &request("GET", "/v1/boundaries/build/sessions/first", ""),
+    )
+    .await;
     assert_eq!(status(&gone), 404);
 }
 
@@ -732,7 +771,11 @@ async fn an_id_whose_session_ended_is_free_again() {
     // The exit is recorded by a watcher, so the id comes free when it lands, not when `start` returns.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let state = call(&endpoint, &request("GET", "/v1/sessions/once", "")).await;
+        let state = call(
+            &endpoint,
+            &request("GET", "/v1/boundaries/build/sessions/once", ""),
+        )
+        .await;
         let state: crate::sandbox::proto::SessionState =
             serde_json::from_str(body(&state)).unwrap();
         if state.exit.is_some() {
@@ -749,6 +792,148 @@ async fn an_id_whose_session_ended_is_free_again() {
     assert_eq!(status(&again), 200);
     let answer: SessionAnswer = serde_json::from_str(body(&again)).unwrap();
     assert_eq!(answer.id, "once");
+}
+
+#[tokio::test]
+async fn a_session_that_ended_before_its_watcher_recorded_is_replaced_not_refused() {
+    let (endpoint, calls) = endpoint();
+    open(&endpoint, "build").await;
+    assert_eq!(status(&start(&endpoint, "build", "once").await), 200);
+    wait_for_exit(&endpoint, "build", "once").await;
+
+    // Put the entry back in the window between the session's exit and the watcher recording it: the
+    // manager already treats the id as free and the exit is known, but the slot is still empty.
+    let ending = {
+        let sessions = endpoint.state.sessions.lock().await;
+        Arc::clone(&sessions.get("once").unwrap().ending)
+    };
+    *ending.lock().unwrap() = None;
+
+    let again = start(&endpoint, "build", "once").await;
+    assert_eq!(status(&again), 200, "{again}");
+    assert_eq!(
+        calls.closes.load(Ordering::Relaxed),
+        0,
+        "the endpoint killed a new session for an id whose previous session had already ended"
+    );
+    assert_eq!(calls.started.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_running_session_under_the_same_id_is_still_refused() {
+    let (endpoint, calls) = endpoint();
+    open(&endpoint, "build").await;
+    calls.hold_wait.store(true, Ordering::Relaxed);
+    let waiting = calls.waiting.notified();
+    tokio::pin!(waiting);
+    waiting.as_mut().enable();
+    assert_eq!(status(&start(&endpoint, "build", "once").await), 200);
+    waiting.await;
+    calls.hold_wait.store(false, Ordering::Relaxed);
+
+    let again = start(&endpoint, "build", "once").await;
+    assert_eq!(status(&again), 409, "{again}");
+    assert_eq!(failure(&again).field.as_deref(), Some("id"));
+    assert_eq!(
+        calls.closes.load(Ordering::Relaxed),
+        1,
+        "the conflicting new session must be closed rather than left running"
+    );
+
+    calls.wait_released.0.add_permits(1);
+    wait_for_exit(&endpoint, "build", "once").await;
+}
+
+#[tokio::test]
+async fn a_ready_wait_failure_does_not_replace_a_tracked_session_before_the_watcher() {
+    use super::state::Served;
+
+    let (endpoint, calls) = endpoint();
+    open(&endpoint, "build").await;
+    calls.fail_wait.store(true, Ordering::Relaxed);
+    let manager = {
+        let boundaries = endpoint.state.boundaries.lock().await;
+        Arc::clone(&boundaries.get("build").unwrap().manager)
+    };
+    let original: Arc<dyn Session> = Arc::new(FakeSession {
+        calls: Arc::clone(&calls),
+        id: "once".to_owned(),
+        hold_wait: false,
+    });
+    endpoint.state.sessions.lock().await.insert(
+        "once".to_owned(),
+        Served {
+            boundary: "build".to_owned(),
+            owner: Identity::Anonymous,
+            manager,
+            session: Arc::clone(&original),
+            pid: Some(7),
+            ending: Arc::new(Mutex::new(None)),
+        },
+    );
+
+    // The tracked session's `wait` is ready with an error, while its watcher has not recorded a
+    // failure yet. That is not an ending, so the id must stay taken and the new session closed.
+    let again = start(&endpoint, "build", "once").await;
+    assert_eq!(status(&again), 409, "{again}");
+    assert_eq!(failure(&again).field.as_deref(), Some("id"));
+    assert_eq!(
+        calls.closes.load(Ordering::Relaxed),
+        1,
+        "the conflicting new session must be closed rather than left running"
+    );
+    let sessions = endpoint.state.sessions.lock().await;
+    assert!(
+        Arc::ptr_eq(&sessions.get("once").unwrap().session, &original),
+        "a ready wait error replaced the session the endpoint still tracks"
+    );
+}
+
+/// A session id belongs to its boundary: reusing the id elsewhere does not let the old boundary's
+/// route, handle or manager reach the new session.
+#[tokio::test]
+async fn a_session_id_reused_in_another_boundary_is_not_reachable_through_the_old_boundary() {
+    let (endpoint, _) = endpoint();
+    open(&endpoint, "first").await;
+    open(&endpoint, "second").await;
+
+    assert_eq!(status(&start(&endpoint, "first", "job").await), 200);
+    wait_for_exit(&endpoint, "first", "job").await;
+
+    // The id is free in the second boundary once the first session ended.
+    assert_eq!(status(&start(&endpoint, "second", "job").await), 200);
+
+    // Every route scoped under the old boundary is not found: the session now belongs to the second
+    // boundary, and the old boundary must not resolve it through the reused id.
+    for (method, path) in [
+        ("GET", "/v1/boundaries/first/sessions/job"),
+        ("GET", "/v1/boundaries/first/sessions/job/output"),
+        ("POST", "/v1/boundaries/first/sessions/job/input"),
+        ("POST", "/v1/boundaries/first/sessions/job/terminate"),
+        ("DELETE", "/v1/boundaries/first/sessions/job"),
+    ] {
+        let answer = call(&endpoint, &request(method, path, "")).await;
+        assert_eq!(
+            status(&answer),
+            404,
+            "{method} {path} reached the new session"
+        );
+    }
+
+    let alive = call(
+        &endpoint,
+        &request("GET", "/v1/boundaries/second/sessions/job", ""),
+    )
+    .await;
+    assert_eq!(
+        status(&alive),
+        200,
+        "a route scoped under the old boundary removed the new boundary's session"
+    );
+
+    // Protocol 2 has no unscoped session route, so an old client cannot address a session globally.
+    let old = call(&endpoint, &request("GET", "/v1/sessions/job", "")).await;
+    assert_eq!(status(&old), 404);
 }
 
 #[tokio::test]
@@ -769,7 +954,6 @@ async fn a_session_that_asks_for_more_than_its_boundary_is_refused() {
     assert_eq!(status(&opened), 200);
 
     let body = serde_json::to_string(&crate::sandbox::proto::SessionRequest {
-        boundary: "tight".to_owned(),
         spec: SessionSpec {
             id: "greedy".to_owned(),
             argv: vec!["echo".to_owned()],
@@ -787,7 +971,11 @@ async fn a_session_that_asks_for_more_than_its_boundary_is_refused() {
         },
     })
     .unwrap();
-    let refused = call(&endpoint, &request("POST", "/v1/sessions", &body)).await;
+    let refused = call(
+        &endpoint,
+        &request("POST", "/v1/boundaries/tight/sessions", &body),
+    )
+    .await;
     assert_eq!(status(&refused), 409);
     assert_eq!(failure(&refused).field.as_deref(), Some("spec.options"));
     assert!(calls.started.lock().unwrap().is_empty());
@@ -803,7 +991,11 @@ async fn closing_a_boundary_closes_what_lives_in_it() {
     assert_eq!(status(&closed), 204);
     assert_eq!(calls.boundary_closes.load(Ordering::Relaxed), 1);
 
-    let gone = call(&endpoint, &request("GET", "/v1/sessions/first", "")).await;
+    let gone = call(
+        &endpoint,
+        &request("GET", "/v1/boundaries/build/sessions/first", ""),
+    )
+    .await;
     assert_eq!(status(&gone), 404);
 }
 
@@ -813,7 +1005,11 @@ async fn a_wrong_method_names_every_method_the_route_answers() {
     open(&endpoint, "build").await;
     start(&endpoint, "build", "first").await;
 
-    let response = call(&endpoint, &request("PUT", "/v1/sessions/first", "")).await;
+    let response = call(
+        &endpoint,
+        &request("PUT", "/v1/boundaries/build/sessions/first", ""),
+    )
+    .await;
     assert_eq!(status(&response), 405);
     // A route that answers two methods must name both, or a client reads the one it sent as the only
     // one there is and never learns the other.
@@ -879,7 +1075,6 @@ async fn a_session_that_asks_for_a_wider_resource_is_refused_for_every_resource(
     ];
     for asked in wider {
         let body = serde_json::to_string(&crate::sandbox::proto::SessionRequest {
-            boundary: "tight".to_owned(),
             spec: SessionSpec {
                 id: "greedy".to_owned(),
                 argv: vec!["echo".to_owned()],
@@ -888,7 +1083,11 @@ async fn a_session_that_asks_for_a_wider_resource_is_refused_for_every_resource(
             },
         })
         .unwrap();
-        let refused = call(&endpoint, &request("POST", "/v1/sessions", &body)).await;
+        let refused = call(
+            &endpoint,
+            &request("POST", "/v1/boundaries/tight/sessions", &body),
+        )
+        .await;
         assert_eq!(
             status(&refused),
             409,
@@ -903,6 +1102,60 @@ async fn a_session_that_asks_for_a_wider_resource_is_refused_for_every_resource(
 }
 
 #[tokio::test]
+async fn a_session_cannot_raise_the_default_output_cap_over_the_wire() {
+    let (endpoint, calls) = endpoint();
+    open(&endpoint, "default-cap").await;
+    let body = serde_json::to_string(&crate::sandbox::proto::SessionRequest {
+        spec: SessionSpec {
+            id: "greedy".to_owned(),
+            argv: vec!["echo".to_owned()],
+            options: ExecOptions {
+                resources: Resources {
+                    max_output_bytes: Some(u64::MAX),
+                    ..Resources::default()
+                },
+                ..ExecOptions::default()
+            },
+            ..SessionSpec::default()
+        },
+    })
+    .unwrap();
+    let refused = call(
+        &endpoint,
+        &request("POST", "/v1/boundaries/default-cap/sessions", &body),
+    )
+    .await;
+    assert_eq!(status(&refused), 409, "{refused}");
+    assert_eq!(failure(&refused).field.as_deref(), Some("spec.options"));
+    assert!(
+        calls.started.lock().unwrap().is_empty(),
+        "a session raising the undeclared default cap must not start"
+    );
+
+    let smaller = serde_json::to_string(&crate::sandbox::proto::SessionRequest {
+        spec: SessionSpec {
+            id: "bounded".to_owned(),
+            argv: vec!["echo".to_owned()],
+            options: ExecOptions {
+                resources: Resources {
+                    max_output_bytes: Some(4096),
+                    ..Resources::default()
+                },
+                ..ExecOptions::default()
+            },
+            ..SessionSpec::default()
+        },
+    })
+    .unwrap();
+    let admitted = call(
+        &endpoint,
+        &request("POST", "/v1/boundaries/default-cap/sessions", &smaller),
+    )
+    .await;
+    assert_eq!(status(&admitted), 200, "{admitted}");
+}
+
+#[tokio::test]
 async fn a_close_does_not_remove_the_session_that_replaced_it() {
     let (endpoint, calls) = endpoint();
     calls.hold_close.store(true, Ordering::Relaxed);
@@ -910,16 +1163,20 @@ async fn a_close_does_not_remove_the_session_that_replaced_it() {
     start(&endpoint, "build", "once").await;
 
     // The id comes free when the watcher records the exit, not when `start` returns.
-    wait_for_exit(&endpoint, "once").await;
+    wait_for_exit(&endpoint, "build", "once").await;
 
     let closing = calls.closing.notified();
     tokio::pin!(closing);
     closing.as_mut().enable();
     let removing = {
         let endpoint = Arc::clone(&endpoint);
-        tokio::spawn(
-            async move { call(&endpoint, &request("DELETE", "/v1/sessions/once", "")).await },
-        )
+        tokio::spawn(async move {
+            call(
+                &endpoint,
+                &request("DELETE", "/v1/boundaries/build/sessions/once", ""),
+            )
+            .await
+        })
     };
     // The close is now parked, holding the handle of the session it looked up.
     closing.await;
@@ -936,7 +1193,11 @@ async fn a_close_does_not_remove_the_session_that_replaced_it() {
     );
     assert_eq!(failure(&removed).field.as_deref(), Some("id"));
 
-    let alive = call(&endpoint, &request("GET", "/v1/sessions/once", "")).await;
+    let alive = call(
+        &endpoint,
+        &request("GET", "/v1/boundaries/build/sessions/once", ""),
+    )
+    .await;
     assert_eq!(
         status(&alive),
         200,
@@ -958,13 +1219,12 @@ async fn an_identity_cannot_name_another_identitys_boundary() {
         200
     );
 
-    let session = "/v1/sessions/first";
+    let session = "/v1/boundaries/build/sessions/first";
     let input = format!("{session}/input");
     let input_close = format!("{session}/input/close");
     let output = format!("{session}/output");
     let terminate = format!("{session}/terminate");
     let start_body = serde_json::to_string(&crate::sandbox::proto::SessionRequest {
-        boundary: "build".to_owned(),
         spec: SessionSpec {
             id: "intruder".to_owned(),
             ..SessionSpec::default()
@@ -978,11 +1238,11 @@ async fn an_identity_cannot_name_another_identitys_boundary() {
         ("GET", output.clone()),
         ("POST", terminate),
         ("DELETE", session.to_owned()),
-        ("POST", "/v1/sessions".to_owned()),
+        ("POST", "/v1/boundaries/build/sessions".to_owned()),
         ("DELETE", "/v1/boundaries/build".to_owned()),
     ];
     for (method, path) in routes {
-        let answer = if path == "/v1/sessions" {
+        let answer = if path == "/v1/boundaries/build/sessions" {
             call_as(&endpoint, b(), &request(method, &path, &start_body)).await
         } else {
             call_as(&endpoint, b(), &request(method, &path, "")).await
@@ -1053,7 +1313,7 @@ async fn a_reopened_boundary_owns_the_sessions_under_its_id() {
     let denied = call_as(
         &endpoint,
         a,
-        &request("GET", "/v1/sessions/first/output", ""),
+        &request("GET", "/v1/boundaries/build/sessions/first/output", ""),
     )
     .await;
     assert_eq!(
@@ -1067,7 +1327,7 @@ async fn a_reopened_boundary_owns_the_sessions_under_its_id() {
     let read = call_as(
         &endpoint,
         b,
-        &request("GET", "/v1/sessions/first/output", ""),
+        &request("GET", "/v1/boundaries/build/sessions/first/output", ""),
     )
     .await;
     assert_eq!(status(&read), 200);
@@ -1082,8 +1342,8 @@ async fn an_anonymous_boundary_belongs_to_anonymous() {
 
     let named = Identity::Named("b".to_owned());
     for (method, path) in [
-        ("GET", "/v1/sessions/first/output"),
-        ("DELETE", "/v1/sessions/first"),
+        ("GET", "/v1/boundaries/build/sessions/first/output"),
+        ("DELETE", "/v1/boundaries/build/sessions/first"),
         ("DELETE", "/v1/boundaries/build"),
     ] {
         let denied = call_as(&endpoint, named.clone(), &request(method, path, "")).await;
@@ -1098,7 +1358,7 @@ async fn an_anonymous_boundary_belongs_to_anonymous() {
 
     let written = call(
         &endpoint,
-        &request("POST", "/v1/sessions/first/input", "ping"),
+        &request("POST", "/v1/boundaries/build/sessions/first/input", "ping"),
     )
     .await;
     assert_eq!(status(&written), 204);
@@ -1114,7 +1374,7 @@ async fn another_identity_cannot_touch_a_close_that_is_in_flight() {
     let b = Identity::Named("b".to_owned());
     open_as(&endpoint, a.clone(), "build").await;
     start_as(&endpoint, a.clone(), "build", "once").await;
-    wait_for_exit_as(&endpoint, a.clone(), "once").await;
+    wait_for_exit_as(&endpoint, a.clone(), "build", "once").await;
 
     let closing = calls.closing.notified();
     tokio::pin!(closing);
@@ -1123,7 +1383,12 @@ async fn another_identity_cannot_touch_a_close_that_is_in_flight() {
         let endpoint = Arc::clone(&endpoint);
         let a = a.clone();
         tokio::spawn(async move {
-            call_as(&endpoint, a, &request("DELETE", "/v1/sessions/once", "")).await
+            call_as(
+                &endpoint,
+                a,
+                &request("DELETE", "/v1/boundaries/build/sessions/once", ""),
+            )
+            .await
         })
     };
     closing.await;
@@ -1131,7 +1396,12 @@ async fn another_identity_cannot_touch_a_close_that_is_in_flight() {
     let started = start_as(&endpoint, a.clone(), "build", "once").await;
     assert_eq!(status(&started), 200, "the ended session never came free");
 
-    let denied = call_as(&endpoint, b, &request("DELETE", "/v1/sessions/once", "")).await;
+    let denied = call_as(
+        &endpoint,
+        b,
+        &request("DELETE", "/v1/boundaries/build/sessions/once", ""),
+    )
+    .await;
     assert_eq!(status(&denied), 403);
     assert_eq!(failure(&denied).kind, "denied");
     assert_eq!(failure(&denied).field.as_deref(), Some("id"));
@@ -1145,7 +1415,12 @@ async fn another_identity_cannot_touch_a_close_that_is_in_flight() {
     );
     assert_eq!(failure(&removed).field.as_deref(), Some("id"));
 
-    let alive = call_as(&endpoint, a, &request("GET", "/v1/sessions/once", "")).await;
+    let alive = call_as(
+        &endpoint,
+        a,
+        &request("GET", "/v1/boundaries/build/sessions/once", ""),
+    )
+    .await;
     assert_eq!(
         status(&alive),
         200,
@@ -1154,17 +1429,26 @@ async fn another_identity_cannot_touch_a_close_that_is_in_flight() {
 }
 
 /// Wait until the endpoint records an exit for a session, so its id is free again.
-async fn wait_for_exit(endpoint: &Arc<Endpoint<Fake>>, id: &str) {
-    wait_for_exit_as(endpoint, Identity::Anonymous, id).await;
+async fn wait_for_exit(endpoint: &Arc<Endpoint<Fake>>, boundary: &str, id: &str) {
+    wait_for_exit_as(endpoint, Identity::Anonymous, boundary, id).await;
 }
 
-async fn wait_for_exit_as(endpoint: &Arc<Endpoint<Fake>>, identity: Identity, id: &str) {
+async fn wait_for_exit_as(
+    endpoint: &Arc<Endpoint<Fake>>,
+    identity: Identity,
+    boundary: &str,
+    id: &str,
+) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let state = call_as(
             endpoint,
             identity.clone(),
-            &request("GET", &format!("/v1/sessions/{id}"), ""),
+            &request(
+                "GET",
+                &format!("/v1/boundaries/{boundary}/sessions/{id}"),
+                "",
+            ),
         )
         .await;
         let state: crate::sandbox::proto::SessionState =
@@ -1206,9 +1490,8 @@ async fn a_start_cannot_join_a_boundary_that_replaced_the_authorized_one() {
                 a,
                 &request(
                     "POST",
-                    "/v1/sessions",
+                    "/v1/boundaries/build/sessions",
                     &serde_json::to_string(&crate::sandbox::proto::SessionRequest {
-                        boundary: "build".to_owned(),
                         spec: SessionSpec {
                             id: "late".to_owned(),
                             argv: vec!["echo".to_owned(), "hi".to_owned()],
@@ -1260,7 +1543,7 @@ async fn a_start_cannot_join_a_boundary_that_replaced_the_authorized_one() {
         let answer = call_as(
             &endpoint,
             identity.clone(),
-            &request("GET", "/v1/sessions/late", ""),
+            &request("GET", "/v1/boundaries/build/sessions/late", ""),
         )
         .await;
         assert_eq!(
@@ -1333,7 +1616,11 @@ async fn a_boundary_close_holds_both_maps_while_clearing_its_sessions() {
 
     let started = start(&endpoint, "build", "fresh").await;
     assert_eq!(status(&started), 200, "{started}");
-    let alive = call(&endpoint, &request("GET", "/v1/sessions/fresh", "")).await;
+    let alive = call(
+        &endpoint,
+        &request("GET", "/v1/boundaries/build/sessions/fresh", ""),
+    )
+    .await;
     assert_eq!(
         status(&alive),
         200,
@@ -1363,7 +1650,7 @@ async fn a_session_owner_stays_the_identity_stamped_at_registration() {
             call_as(
                 &endpoint,
                 b,
-                &request("GET", "/v1/sessions/sess/output", ""),
+                &request("GET", "/v1/boundaries/build/sessions/sess/output", ""),
             )
             .await
         })
@@ -1392,7 +1679,12 @@ async fn a_session_owner_stays_the_identity_stamped_at_registration() {
     assert_eq!(failure(&refused).field.as_deref(), Some("id"));
 
     // A still reaches its own session through the stamped owner.
-    let allowed = call_as(&endpoint, a, &request("GET", "/v1/sessions/sess", "")).await;
+    let allowed = call_as(
+        &endpoint,
+        a,
+        &request("GET", "/v1/boundaries/build/sessions/sess", ""),
+    )
+    .await;
     assert_eq!(status(&allowed), 200, "{allowed}");
 }
 
@@ -1405,7 +1697,11 @@ async fn a_failed_wait_is_terminal_and_reports_the_failure() {
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let response = call(&endpoint, &request("GET", "/v1/sessions/broken-wait", "")).await;
+        let response = call(
+            &endpoint,
+            &request("GET", "/v1/boundaries/build/sessions/broken-wait", ""),
+        )
+        .await;
         let state: crate::sandbox::proto::SessionState =
             serde_json::from_str(body(&response)).unwrap();
         if let Some(failure) = state.failure {
@@ -1435,10 +1731,14 @@ async fn ended_sessions_are_retained_up_to_the_bound_and_then_pruned() {
     for index in 0..total {
         let id = format!("kept-{index:03}");
         assert_eq!(status(&start(&endpoint, "build", &id).await), 200);
-        wait_for_exit(&endpoint, &id).await;
+        wait_for_exit(&endpoint, "build", &id).await;
     }
 
-    let oldest = call(&endpoint, &request("GET", "/v1/sessions/kept-000", "")).await;
+    let oldest = call(
+        &endpoint,
+        &request("GET", "/v1/boundaries/build/sessions/kept-000", ""),
+    )
+    .await;
     assert_eq!(
         status(&oldest),
         404,
@@ -1447,7 +1747,11 @@ async fn ended_sessions_are_retained_up_to_the_bound_and_then_pruned() {
     let newest_id = format!("kept-{:03}", total - 1);
     let newest = call(
         &endpoint,
-        &request("GET", &format!("/v1/sessions/{newest_id}"), ""),
+        &request(
+            "GET",
+            &format!("/v1/boundaries/build/sessions/{newest_id}"),
+            "",
+        ),
     )
     .await;
     assert_eq!(status(&newest), 200);
@@ -1461,7 +1765,7 @@ async fn a_path_with_an_empty_segment_is_not_a_route() {
     for path in [
         "//v1/capabilities",
         "/v1//capabilities",
-        "/v1/sessions//first",
+        "/v1/boundaries/build/sessions//first",
     ] {
         let response = call(&endpoint, &request("GET", path, "")).await;
         assert_eq!(status(&response), 404, "{path}");
@@ -1519,7 +1823,11 @@ async fn malformed_output_query_numbers_are_refused() {
     for (query, field) in [("after=soon", "after"), ("max=-1", "max")] {
         let response = call(
             &endpoint,
-            &request("GET", &format!("/v1/sessions/first/output?{query}"), ""),
+            &request(
+                "GET",
+                &format!("/v1/boundaries/build/sessions/first/output?{query}"),
+                "",
+            ),
         )
         .await;
         assert_eq!(status(&response), 400, "{query}");

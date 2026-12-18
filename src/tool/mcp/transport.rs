@@ -6,15 +6,19 @@
 //!
 //! The three transports differ in one thing only — what a connection is made of — so they differ here
 //! rather than in three modules. A child is a process whose two pipes are the wire, a stream pair is a
-//! wire somebody else opened, and an HTTP endpoint is a session the client keeps for us; all three end
-//! as the same client service, and everything above this file treats them the same.
+//! wire somebody else opened and the first connection attempt consumes, and an HTTP endpoint is a
+//! session the client keeps for us; all three end as the same client service, and everything above
+//! this file treats them the same.
 
 use std::process::Stdio;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
-use rmcp::service::{Peer, RunningService};
+use rmcp::service::{ClientCacheConfig, Peer, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, Command};
 
@@ -22,20 +26,51 @@ use crate::error::{Error, ErrorKind, Result};
 
 use super::error;
 
+/// How long one connect attempt, including its handshake, may take.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one listing or tool call request may take.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The bounds one source applies to connecting and to requests.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Timeouts {
+    /// The connect and handshake bound.
+    pub(super) connect: Duration,
+    /// The listing and call bound.
+    pub(super) request: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: DEFAULT_CONNECT_TIMEOUT,
+            request: DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
+}
+
 /// Where the server is.
 pub(super) enum Target {
     /// A command this process starts, and starts again after a lost connection.
-    Command(Box<Command>),
-    /// Two streams, which one connection consumes.
-    Streams(Option<Streams>),
+    Command(Mutex<Box<Command>>),
+    /// Two streams, which the first connection attempt consumes.
+    Streams(Streams),
     /// A Streamable HTTP endpoint.
     Http(String),
 }
 
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+
 /// The pair of streams a server is already reachable over.
+///
+/// The pair is consumed by the first connection attempt, even one that is cancelled, times out or
+/// fails during the handshake: a framed wire may already have read part of a frame, so putting the
+/// same bytes back would splice a second handshake onto the first. A source that must reconnect is
+/// one this process starts or reaches over the network, or a new source built from a fresh pair.
 pub(super) struct Streams {
-    reader: Box<dyn AsyncRead + Send + Unpin>,
-    writer: Box<dyn AsyncWrite + Send + Unpin>,
+    pair: Mutex<Option<(Reader, Writer)>>,
 }
 
 impl Streams {
@@ -44,9 +79,12 @@ impl Streams {
         writer: impl AsyncWrite + Send + Unpin + 'static,
     ) -> Self {
         Self {
-            reader: Box::new(reader),
-            writer: Box::new(writer),
+            pair: Mutex::new(Some((Box::new(reader), Box::new(writer)))),
         }
+    }
+
+    fn take(&self) -> Result<Option<(Reader, Writer)>> {
+        Ok(lock(&self.pair)?.take())
     }
 }
 
@@ -111,6 +149,16 @@ fn install_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    mutex.lock().map_err(|_| {
+        Error::new(
+            ErrorKind::Internal,
+            "an internal MCP lock was poisoned by an earlier failure",
+        )
+        .at("mcp")
+    })
+}
+
 impl Target {
     /// Which of the three transports this is, for an event that reports a connection.
     pub(super) fn label(&self) -> &'static str {
@@ -122,15 +170,20 @@ impl Target {
     }
 
     /// Open a connection, reporting why not if it cannot be opened.
-    pub(super) async fn connect(&mut self, name: &str) -> Result<Connection> {
+    pub(super) async fn connect(&self, name: &str) -> Result<Connection> {
         match self {
             Self::Command(command) => {
                 // The two pipes are the transport, so they are this adapter's to set: a command whose
-                // stdout was inherited has no wire to speak on.
-                command.stdin(Stdio::piped()).stdout(Stdio::piped());
-                let mut child = command
-                    .spawn()
-                    .map_err(|error| error::spawn(name, &error))?;
+                // stdout was inherited has no wire to speak on. `kill_on_drop` makes cancelling or
+                // timing out the handshake kill the process instead of leaking it.
+                let mut child = {
+                    let mut command = lock(command)?;
+                    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+                    command.kill_on_drop(true);
+                    command
+                        .spawn()
+                        .map_err(|error| error::spawn(name, &error))?
+                };
                 let absent = || {
                     Error::new(
                         ErrorKind::Internal,
@@ -158,42 +211,44 @@ impl Target {
                     let _ = child.start_kill();
                     error::connect(name, &error)
                 })?;
-                Ok(Connection {
-                    service,
-                    child: Some(child),
-                })
+                Ok(finish(service, Some(child)).await)
             }
             Self::Streams(streams) => {
-                let Some(streams) = streams.take() else {
+                let Some((reader, writer)) = streams.take()? else {
                     return Err(Error::new(
                         ErrorKind::Unavailable,
                         format!(
-                            "{name} was built from a pair of streams, which the first connection \
-                             consumed: a stream source cannot be reconnected"
+                            "{name} was built from a pair of streams, which its first connection \
+                             attempt consumed: a stream source cannot be reconnected"
                         ),
                     )
                     .at("mcp"));
                 };
                 let service =
-                    ().serve((streams.reader, streams.writer))
+                    ().serve((reader, writer))
                         .await
                         .map_err(|error| error::connect(name, &error))?;
-                Ok(Connection {
-                    service,
-                    child: None,
-                })
+                Ok(finish(service, None).await)
             }
             Self::Http(url) => {
                 install_provider();
+                let config = StreamableHttpClientTransportConfig::with_uri(url.clone())
+                    .reinit_on_expired_session(false);
                 let service =
-                    ().serve(StreamableHttpClientTransport::from_uri(url.clone()))
+                    ().serve(StreamableHttpClientTransport::from_config(config))
                         .await
                         .map_err(|error| error::connect(name, &error))?;
-                Ok(Connection {
-                    service,
-                    child: None,
-                })
+                Ok(finish(service, None).await)
             }
         }
     }
+}
+
+/// Finish one connection: this source asks the server each time, so rmcp's response cache is off.
+async fn finish(service: RunningService<RoleClient, ()>, child: Option<Child>) -> Connection {
+    service
+        .peer()
+        .set_response_cache_config(ClientCacheConfig::disabled())
+        .await;
+    Connection { service, child }
 }

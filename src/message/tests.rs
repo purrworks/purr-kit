@@ -97,6 +97,126 @@ fn as_text_excludes_media_data_and_tool_parts() {
 }
 
 #[test]
+fn inline_media_bytes_round_trip_as_a_compact_base64_string() {
+    for (bytes, encoded) in [
+        (&b""[..], ""),
+        (&b"f"[..], "Zg=="),
+        (&b"fo"[..], "Zm8="),
+        (&b"foo"[..], "Zm9v"),
+        (&b"foob"[..], "Zm9vYg=="),
+        (&b"fooba"[..], "Zm9vYmE="),
+        (&b"foobar"[..], "Zm9vYmFy"),
+        (&[0xfb, 0xff, 0xbf][..], "+/+/"),
+    ] {
+        let source = crate::MediaSource::Inline {
+            media_type: "application/octet-stream".to_owned(),
+            bytes: bytes.to_vec(),
+        };
+        let value = serde_json::to_value(&source).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "at": "inline",
+                "media_type": "application/octet-stream",
+                "bytes": encoded,
+            })
+        );
+        let back: crate::MediaSource = serde_json::from_value(value).unwrap();
+        assert_eq!(back, source);
+    }
+
+    let all_bytes: Vec<u8> = (0..=255).collect();
+    let source = crate::MediaSource::Inline {
+        media_type: "image/png".to_owned(),
+        bytes: all_bytes.clone(),
+    };
+    let json = serde_json::to_string(&source).unwrap();
+    assert!(json.contains("\"bytes\":\""), "{json}");
+    assert!(
+        !json.contains('['),
+        "the payload is not a byte array: {json}"
+    );
+    let back: crate::MediaSource = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, source);
+}
+
+#[test]
+fn an_inline_media_part_keeps_its_kind_tag_around_the_base64_payload() {
+    let part = Part::Image {
+        source: crate::MediaSource::Inline {
+            media_type: "image/png".to_owned(),
+            bytes: vec![1, 2, 3],
+        },
+    };
+    let value = serde_json::to_value(&part).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "kind": "image",
+            "source": {"at": "inline", "media_type": "image/png", "bytes": "AQID"},
+        })
+    );
+    assert_eq!(serde_json::from_value::<Part>(value).unwrap(), part);
+
+    let remote = crate::MediaSource::Url {
+        media_type: "image/png".to_owned(),
+        url: "https://example.com/a.png".to_owned(),
+    };
+    let value = serde_json::to_value(&remote).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "at": "url",
+            "media_type": "image/png",
+            "url": "https://example.com/a.png",
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<crate::MediaSource>(value).unwrap(),
+        remote
+    );
+}
+
+#[test]
+fn invalid_inline_media_base64_is_refused_at_its_field_coordinate() {
+    for (encoded, offset) in [
+        ("AQI", 3),
+        ("AQI!", 3),
+        ("AQ=A", 2),
+        ("A===", 1),
+        ("====", 0),
+        ("AR==", 1),
+        ("AQJ=", 2),
+        ("AQ I", 2),
+    ] {
+        let value = serde_json::json!({
+            "at": "inline",
+            "media_type": "image/png",
+            "bytes": encoded,
+        });
+        let error = serde_json::from_value::<crate::MediaSource>(value).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("MediaSource::Inline.bytes"),
+            "{encoded:?}: {message}"
+        );
+        assert!(
+            message.contains(&format!("byte {offset}")),
+            "{encoded:?}: {message}"
+        );
+    }
+
+    let legacy = serde_json::json!({
+        "at": "inline",
+        "media_type": "image/png",
+        "bytes": [1, 2, 3],
+    });
+    let error = serde_json::from_value::<crate::MediaSource>(legacy).unwrap_err();
+    assert!(error.to_string().contains("bytes"), "{error}");
+    assert!(error.to_string().contains("base64 string"), "{error}");
+}
+
+#[test]
 fn a_message_round_trips_with_its_kind_tag() {
     let message = Message::user("hi");
     let json = serde_json::to_string(&message).unwrap();
@@ -275,6 +395,9 @@ fn metadata_round_trips_and_stays_out_of_the_payload_when_empty() {
     };
     let json = serde_json::to_string(&empty).unwrap();
     assert!(!json.contains("metadata"), "{json}");
+    let back: Message = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, plain, "round trip agrees with the absent form");
+    assert_eq!(plain, empty, "empty metadata is the same message as none");
 
     let annotated = Message {
         metadata: Some(Metadata {
@@ -286,6 +409,10 @@ fn metadata_round_trips_and_stays_out_of_the_payload_when_empty() {
         }),
         ..Message::user("hi")
     };
+    assert_ne!(
+        annotated, plain,
+        "non-empty metadata still distinguishes two messages"
+    );
     let json = serde_json::to_string(&annotated).unwrap();
     let back: Message = serde_json::from_str(&json).unwrap();
     assert_eq!(back, annotated);
@@ -489,6 +616,153 @@ fn arguments_must_be_a_json_object() {
     let error = ToolArguments::new("[1, 2]").unwrap_err();
     assert_eq!(error.field.as_deref(), Some("arguments"));
     assert_eq!(ToolArguments::default().raw(), "{}");
+}
+
+#[test]
+fn an_object_check_accepts_whitespace_and_numbers_outside_f64_range() {
+    for json in [r#"{"x":1e400}"#, "  {\"x\":1e400}", "\n\t{\"x\":1e400}\r\n"] {
+        let arguments =
+            ToolArguments::new(json).unwrap_or_else(|error| panic!("{json:?}: {error}"));
+        assert!(
+            arguments.raw().starts_with('{') && arguments.raw().contains("1e400"),
+            "{json:?} was kept as {:?}",
+            arguments.raw()
+        );
+    }
+    for json in ["[1,2]", "\"text\"", " 3", "null", " true "] {
+        let error = ToolArguments::new(json).unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Invalid, "{json:?}");
+        assert_eq!(error.field.as_deref(), Some("arguments"), "{json:?}");
+    }
+}
+
+#[test]
+fn a_decode_failure_keeps_the_coordinate_but_not_the_unexpected_value() {
+    const SECRET: &str = "sk-test-DO-NOT-LEAK";
+    const VALUE: &str = "not-a-number";
+    for (json, leaked) in [
+        (format!(r#"{{"token":"{SECRET}"}}"#), SECRET),
+        (format!(r#"{{"count":"{VALUE}"}}"#), VALUE),
+    ] {
+        let arguments = ToolArguments::new(&json).unwrap();
+        let error = arguments
+            .decode::<std::collections::BTreeMap<String, u64>>()
+            .unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("arguments"));
+        assert!(!error.message.contains(leaked), "{error:?}");
+        assert!(
+            error.message.contains("expected shape"),
+            "the refusal names the kind of failure: {error:?}"
+        );
+        assert!(
+            error.message.contains("line") && error.message.contains("column"),
+            "the refusal keeps the coordinate: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_field_keeps_its_name_without_echoing_values() {
+    #[derive(Debug, Deserialize)]
+    struct Read {
+        path: String,
+    }
+    const SECRET: &str = "sk-missing-DO-NOT-LEAK";
+    let valid = ToolArguments::new(r#"{"path":"/a"}"#).unwrap();
+    assert_eq!(valid.decode::<Read>().unwrap().path, "/a");
+    let arguments = ToolArguments::new(&format!(r#"{{"token":"{SECRET}"}}"#)).unwrap();
+    let error = arguments.decode::<Read>().unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("arguments"));
+    assert!(
+        error.message.contains("missing field `path`"),
+        "the missing field name is the recovery information: {error:?}"
+    );
+    assert!(!error.message.contains(SECRET), "{error:?}");
+}
+
+#[test]
+fn a_custom_deserialize_error_is_readable_without_leaking_the_value() {
+    const SECRET: &str = "sk-custom-DO-NOT-LEAK";
+
+    #[derive(Debug, Deserialize)]
+    #[serde(try_from = "String")]
+    struct AbsolutePath;
+    impl TryFrom<String> for AbsolutePath {
+        type Error = String;
+        fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+            if value.starts_with('/') {
+                Ok(Self)
+            } else {
+                Err("path must be absolute".to_owned())
+            }
+        }
+    }
+    let arguments = ToolArguments::new(&format!(r#"{{"path":"{SECRET}"}}"#)).unwrap();
+    let error = arguments
+        .decode::<std::collections::BTreeMap<String, AbsolutePath>>()
+        .unwrap_err();
+    assert!(
+        error.message.contains("path must be absolute"),
+        "the validation sentence stays readable: {error:?}"
+    );
+    assert!(!error.message.contains(SECRET), "{error:?}");
+
+    // A validation that passes the offending value to serde's `invalid_value` still keeps the
+    // expected description and the safe category, without the value itself.
+    #[derive(Debug)]
+    struct Allowed;
+    impl<'de> Deserialize<'de> for Allowed {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let value = String::deserialize(deserializer)?;
+            if value == "ok" {
+                Ok(Self)
+            } else {
+                Err(serde::de::Error::invalid_value(
+                    serde::de::Unexpected::Str(&value),
+                    &"an allowed word",
+                ))
+            }
+        }
+    }
+    let arguments = ToolArguments::new(&format!(r#"{{"mode":"{SECRET}"}}"#)).unwrap();
+    let error = arguments
+        .decode::<std::collections::BTreeMap<String, Allowed>>()
+        .unwrap_err();
+    assert!(
+        error.message.contains("expected an allowed word"),
+        "the validation description stays readable: {error:?}"
+    );
+    assert!(
+        error.message.contains("string"),
+        "the safe category stays: {error:?}"
+    );
+    assert!(!error.message.contains(SECRET), "{error:?}");
+}
+
+#[test]
+fn a_decode_failure_reports_the_category_not_numbers_or_nested_content() {
+    const SECRET: &str = "sk-nested-DO-NOT-LEAK";
+    let number = ToolArguments::new(r#"{"count":424242424242}"#).unwrap();
+    let error = number
+        .decode::<std::collections::BTreeMap<String, String>>()
+        .unwrap_err();
+    assert!(
+        error.message.contains("integer") && error.message.contains("expected a string"),
+        "{error:?}"
+    );
+    assert!(!error.message.contains("424242424242"), "{error:?}");
+
+    let nested = ToolArguments::new(&format!(r#"{{"count":{{"inner":"{SECRET}"}}}}"#)).unwrap();
+    let error = nested
+        .decode::<std::collections::BTreeMap<String, String>>()
+        .unwrap_err();
+    assert!(error.message.contains("map"), "{error:?}");
+    assert!(!error.message.contains(SECRET), "{error:?}");
 }
 
 #[test]

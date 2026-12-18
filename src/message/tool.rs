@@ -136,14 +136,22 @@ impl TryFrom<Box<serde_json::value::RawValue>> for ToolArguments {
     type Error = Error;
 
     fn try_from(raw: Box<serde_json::value::RawValue>) -> Result<Self> {
-        let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|error| {
-            Error::invalid(format!("tool arguments are not valid JSON: {error}")).at("arguments")
-        })?;
-        if !value.is_object() {
+        if !is_object(raw.get()) {
             return Err(Error::invalid("tool arguments must be a JSON object").at("arguments"));
         }
         Ok(Self(Some(raw)))
     }
+}
+
+/// Whether raw JSON text begins with an object, without parsing it.
+///
+/// `RawValue` is already valid JSON. Parsing the whole value just to look at its first token would
+/// allocate the entire argument tree and reject legal JSON numbers such as `1e400` that the raw form
+/// can carry forward unchanged.
+fn is_object(raw: &str) -> bool {
+    raw.bytes()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        .is_some_and(|byte| byte == b'{')
 }
 
 impl ToolArguments {
@@ -176,10 +184,30 @@ impl ToolArguments {
     ///
     /// # Errors
     ///
-    /// The bytes do not decode into that type. The error names the field, not the tool.
+    /// The bytes do not decode into that type. The error names the field, not the tool, and keeps
+    /// safe diagnostic detail such as a missing field name or a type category without echoing the
+    /// argument values.
     pub fn decode<T: for<'de> Deserialize<'de>>(&self) -> Result<T> {
         serde_json::from_str(self.raw()).map_err(|error| {
-            Error::invalid(format!("tool arguments do not decode: {error}")).at("arguments")
+            let reason = match error.classify() {
+                serde_json::error::Category::Io => "the arguments could not be read".to_owned(),
+                serde_json::error::Category::Syntax => {
+                    "the arguments are not valid JSON".to_owned()
+                }
+                serde_json::error::Category::Eof => {
+                    "the arguments ended before the value was complete".to_owned()
+                }
+                serde_json::error::Category::Data => {
+                    let detail = decode_detail(&error, self.raw());
+                    format!("the arguments do not match the expected shape{detail}")
+                }
+            };
+            Error::invalid(format!(
+                "tool arguments do not decode: {reason} at line {} column {}",
+                error.line(),
+                error.column()
+            ))
+            .at("arguments")
         })
     }
 
@@ -189,6 +217,213 @@ impl ToolArguments {
             Error::invalid(format!("tool arguments are not valid JSON: {error}")).at("arguments")
         })
     }
+}
+
+/// Safe diagnostic detail for a data-decoding failure, or nothing when the message is only about
+/// the value itself.
+///
+/// `serde_json::Error` carries one string, and its standard messages include the unexpected value
+/// verbatim (`invalid type: string "secret", expected u64`). The value may be a secret from a model
+/// call, so standard prefixes are parsed down to their safe parts and anything custom is scrubbed
+/// of the raw argument values. A missing field name, a type category, an expected type or a
+/// validation sentence stays readable for the model to recover from.
+fn decode_detail(error: &serde_json::Error, raw: &str) -> String {
+    let message = message_without_coordinate(error);
+    let values = argument_values(raw);
+    match safe_detail(&message, &values) {
+        Some(detail) if !detail.is_empty() => format!(": {detail}"),
+        _ => String::new(),
+    }
+}
+
+/// The error text before serde_json's coordinate suffix, which the caller renders separately.
+fn message_without_coordinate(error: &serde_json::Error) -> String {
+    let full = error.to_string();
+    if error.line() != 0 {
+        let suffix = format!(" at line {} column {}", error.line(), error.column());
+        if let Some(message) = full.strip_suffix(&suffix) {
+            return message.to_owned();
+        }
+    }
+    full
+}
+
+/// Keep the safe shape of a serde-generated message, or scrub a custom validation message.
+fn safe_detail(message: &str, values: &[String]) -> Option<String> {
+    // A missing or duplicate field names a schema coordinate that came from a `'static` identifier.
+    if let Some(rest) = message.strip_prefix("missing field `")
+        && let Some(field) = rest.strip_suffix('`')
+        && !field.contains('`')
+    {
+        return Some(format!("missing field `{field}`"));
+    }
+    if let Some(rest) = message.strip_prefix("duplicate field `")
+        && let Some(field) = rest.strip_suffix('`')
+        && !field.contains('`')
+    {
+        return Some(format!("duplicate field `{field}`"));
+    }
+    if let Some(rest) = message.strip_prefix("unknown field `")
+        && let Some((field, tail)) = rest.split_once('`')
+    {
+        let tail = if tail == ", there are no fields" {
+            ", there are no fields".to_owned()
+        } else if let Some(expected) = tail.strip_prefix(", expected ") {
+            format!(", expected {}", scrub(expected, values))
+        } else {
+            String::new()
+        };
+        return Some(format!("unknown field `{field}`{tail}"));
+    }
+    if let Some(rest) = message.strip_prefix("unknown variant `") {
+        let tail = rest
+            .split_once('`')
+            .map(|(_, tail)| tail)
+            .unwrap_or_default();
+        let tail = if let Some(expected) = tail.strip_prefix(", expected ") {
+            format!(", expected {}", scrub(expected, values))
+        } else if tail == ", there are no variants" {
+            ", there are no variants".to_owned()
+        } else {
+            String::new()
+        };
+        return Some(format!("unknown variant{tail}"));
+    }
+    if let Some(rest) = message.strip_prefix("invalid type: ") {
+        return Some(match rest.rsplit_once(", expected ") {
+            Some((unexpected, expected)) => format!(
+                "invalid type: {}, expected {}",
+                unexpected_category(unexpected),
+                scrub(expected, values)
+            ),
+            None => "invalid type".to_owned(),
+        });
+    }
+    if let Some(rest) = message.strip_prefix("invalid value: ") {
+        return Some(match rest.rsplit_once(", expected ") {
+            Some((unexpected, expected)) => format!(
+                "invalid value: {}, expected {}",
+                unexpected_category(unexpected),
+                scrub(expected, values)
+            ),
+            None => "invalid value".to_owned(),
+        });
+    }
+    if let Some(rest) = message.strip_prefix("invalid length ") {
+        return Some(match rest.split_once(", expected ") {
+            Some((length, expected))
+                if !length.is_empty() && length.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                format!(
+                    "invalid length {length}, expected {}",
+                    scrub(expected, values)
+                )
+            }
+            _ => "invalid length".to_owned(),
+        });
+    }
+    let scrubbed = scrub(message, values);
+    (!scrubbed.trim().is_empty()).then_some(scrubbed)
+}
+
+/// The safe category of serde's unexpected-value rendering, never its value.
+fn unexpected_category(unexpected: &str) -> &'static str {
+    let unexpected = unexpected.trim();
+    if unexpected == "null" || unexpected == "unit value" {
+        "null"
+    } else if unexpected.starts_with("string ") || unexpected == "string" {
+        "string"
+    } else if unexpected.starts_with("integer ") || unexpected == "integer" {
+        "integer"
+    } else if unexpected.starts_with("floating point ") {
+        "floating point"
+    } else if unexpected.starts_with("boolean ") {
+        "boolean"
+    } else if unexpected.starts_with("character ") {
+        "character"
+    } else if unexpected == "byte array" {
+        "byte array"
+    } else if unexpected == "Option value" {
+        "option"
+    } else if unexpected == "newtype struct" {
+        "newtype struct"
+    } else if unexpected == "sequence" {
+        "sequence"
+    } else if unexpected == "map" {
+        "map"
+    } else if unexpected == "enum" {
+        "enum"
+    } else if unexpected.ends_with(" variant") {
+        "variant"
+    } else {
+        "unexpected value"
+    }
+}
+
+/// Every string and number the raw arguments contain, longest first for a full replacement.
+fn argument_values(raw: &str) -> Vec<String> {
+    fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text.clone()),
+            serde_json::Value::Number(number) => out.push(number.to_string()),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for item in map.values() {
+                    collect(item, out);
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) => {}
+        }
+    }
+
+    let mut values = Vec::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+        collect(&value, &mut values);
+    }
+    values.retain(|value| !value.is_empty());
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    values.dedup();
+    values
+}
+
+/// Replace any raw argument value that a custom message interpolated.
+fn scrub(message: &str, values: &[String]) -> String {
+    let mut scrubbed = message.to_owned();
+    for value in values {
+        if value.len() < 3 {
+            scrubbed = replace_bounded(&scrubbed, value, "<redacted>");
+        } else {
+            scrubbed = scrubbed.replace(value.as_str(), "<redacted>");
+        }
+    }
+    scrubbed
+}
+
+/// Replace short values only at word boundaries, so a one- or two-character secret does not rewrite
+/// ordinary prose inside a validation sentence.
+fn replace_bounded(message: &str, needle: &str, replacement: &str) -> String {
+    let mut output = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(index) = rest.find(needle) {
+        let before = rest[..index].chars().next_back();
+        let after = rest[index + needle.len()..].chars().next();
+        let bounded = |character: Option<char>| {
+            !character.is_some_and(|character| character.is_alphanumeric() || character == '_')
+        };
+        output.push_str(&rest[..index]);
+        if bounded(before) && bounded(after) {
+            output.push_str(replacement);
+        } else {
+            output.push_str(needle);
+        }
+        rest = &rest[index + needle.len()..];
+    }
+    output.push_str(rest);
+    output
 }
 
 /// One call the model asked for.

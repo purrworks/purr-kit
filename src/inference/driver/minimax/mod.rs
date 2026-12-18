@@ -81,7 +81,8 @@ use serde_json::Value;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::transport::{
-    Client, answered, header, insert, now, request_id, request_span, retry_after_millis, transport,
+    Client, answered, body_text, body_text_within, header, insert, now, request_id, request_span,
+    retry_after_millis,
 };
 use crate::inference::{
     GenerateResponse, Generator, ModelRef, ModelRequest, Provider, ProviderOptions, Stream, accept,
@@ -151,7 +152,8 @@ impl MiniMax {
                     .post(url, false)
                     .headers(self.headers()?)
                     .header("accept", "application/json")
-                    .json(&prepared.body),
+                    .header("content-type", "application/json")
+                    .body(prepared.body),
                 false,
             )
             .await?;
@@ -160,7 +162,7 @@ impl MiniMax {
         // are facts a caller acts on.
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
-        let text = response.text().await.map_err(transport)?;
+        let text = body_text(response).await?;
         answered(
             &span,
             status.as_u16(),
@@ -209,7 +211,8 @@ impl MiniMax {
                     .post(url, true)
                     .headers(self.headers()?)
                     .header("accept", "text/event-stream")
-                    .json(&prepared.body),
+                    .header("content-type", "application/json")
+                    .body(prepared.body),
                 true,
             )
             .await?;
@@ -218,7 +221,7 @@ impl MiniMax {
         let retry_after = header(response.headers(), "retry-after");
         answered(&span, status.as_u16(), None, request_id.as_deref(), marked);
         if !status.is_success() {
-            let text = response.text().await.map_err(transport)?;
+            let text = body_text_within(response, self.config.timeout).await?;
             let mut error = error::status_error(status.as_u16(), &text);
             if let Some(delay) = retry_after
                 .as_deref()
@@ -338,10 +341,24 @@ struct Posted {
 pub(crate) struct Prepared {
     /// The resource this request posts to.
     pub(crate) resource: Resource,
-    /// The JSON body.
-    pub(crate) body: Value,
+    /// The JSON body, serialized once when built so the transport sends these exact bytes.
+    pub(crate) body: Vec<u8>,
     /// The model the call resolved to.
     pub(crate) model: ModelRef,
+}
+
+impl Prepared {
+    /// Encode one body once, so its size is the size that is sent.
+    pub(crate) fn from_value(resource: Resource, body: Value, model: ModelRef) -> Result<Self> {
+        let body = serde_json::to_vec(&body).map_err(|error| {
+            Error::invalid(format!("the request body cannot be encoded: {error}")).at("body")
+        })?;
+        Ok(Self {
+            resource,
+            body,
+            model,
+        })
+    }
 }
 
 #[async_trait]

@@ -14,12 +14,20 @@ pub struct EnvPolicy {
 
 impl EnvPolicy {
     /// Whether `next` exposes no more than `self` does.
+    ///
+    /// An injected variable that stays allowed in `next` must stay injected at the same value:
+    /// dropping the injection would expose the host's variable instead.
     #[must_use]
     pub fn narrows_to(&self, next: &Self) -> bool {
-        next.allow.iter().all(|name| self.allow.contains(name))
-            && next
-                .inject
-                .iter()
-                .all(|(key, value)| self.inject.get(key) == Some(value))
+        let allows_no_more = next.allow.iter().all(|name| self.allow.contains(name));
+        let injects_no_more = next
+            .inject
+            .iter()
+            .all(|(key, value)| self.inject.get(key) == Some(value));
+        let overrides_stay = self
+            .inject
+            .iter()
+            .all(|(key, value)| !next.allow.contains(key) || next.inject.get(key) == Some(value));
+        allows_no_more && injects_no_more && overrides_stay
     }
 }

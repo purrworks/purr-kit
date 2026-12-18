@@ -23,7 +23,7 @@ pub enum Role {
 }
 
 /// One message.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Message {
     /// Who said it.
     pub role: Role,
@@ -31,9 +31,24 @@ pub struct Message {
     pub content: Content,
     /// What the caller knows and the model does not.
     ///
-    /// An empty metadata value is omitted on the wire: it says the same thing as absence.
+    /// An empty metadata value is omitted on the wire: it says the same thing as absence, and
+    /// equality treats the two as the same message.
     #[serde(default, skip_serializing_if = "metadata_absent")]
     pub metadata: Option<Metadata>,
+}
+
+impl PartialEq for Message {
+    fn eq(&self, other: &Self) -> bool {
+        // An empty metadata value serializes away, so a round trip turns `Some(empty)` into `None`.
+        // Equality follows what the wire keeps: the two say the same thing.
+        self.role == other.role
+            && self.content == other.content
+            && normalized_metadata(&self.metadata) == normalized_metadata(&other.metadata)
+    }
+}
+
+fn normalized_metadata(metadata: &Option<Metadata>) -> Option<&Metadata> {
+    metadata.as_ref().filter(|metadata| !metadata.is_empty())
 }
 
 /// Message-scoped annotation.

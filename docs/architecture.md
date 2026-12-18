@@ -94,8 +94,8 @@ Two rules keep the feature set from drifting:
   `async-trait` are not exceptions to this — they are the three crates the core always has,
   and the rule is about the rest. The one file outside those directories that names a
   feature-gated crate is `src/tracing.rs`: it wraps the `tracing` crate so every `event!` and
-  `span!` expands to nothing when the feature is off, which is why the macro layer sits beside
-  `lib.rs` rather than inside a capability.
+  `span!` emits no event and evaluates no field when the feature is off, which is why the macro
+  layer sits beside `lib.rs` rather than inside a capability.
 - **The tests run ten times**: with no features, with all of them, and then once for each of
   `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-remote`, `sandbox-serve`, `mcp`,
   `tracing` and `router-lua`. A gate that runs only the full set cannot tell whether the core still
@@ -164,9 +164,12 @@ for embeddings and `Operation::Decide` for decisions), and dispatches once throu
 public method. It retries nothing; the caller owns fallbacks. `Operation` stays capability metadata
 rather than an argument of every call. The classifier and policy are application seams: the
 classifier sees the request (`RoutingRequest`) and ranked candidates, while the policy sees the
-resulting classification; behind `router-lua`, `LuaPolicy` runs a script in a sandboxed Lua 5.4 VM with only the pure standard
-libraries, no `os`, `io`, `package`, `debug`, file loading or network, no Rust callbacks or
-credentials, and strict validation of the returned table.
+resulting classification; behind `router-lua`, `LuaPolicy` runs a script in a sandboxed Lua 5.4 VM
+with only the pure standard libraries, no `os`, `io`, `package`, `debug`, file loading, network,
+protected calls (`pcall`, `xpcall`) or native string pattern matching, no Rust callbacks or
+credentials, and strict validation of the returned table. Its instruction budget counts Lua bytecode
+only: native library calls run in C and are bounded by the memory ceiling and their inputs rather
+than by the hook, so a script is trusted configuration and the limits are kept conservative.
 
 Implementations sit in the capability they serve, and each one names only the routes it actually
 answers. `Auth`, `config`, `frames`, `model` and `transport` sit above the vendor
@@ -307,6 +310,11 @@ but both are input the model reads. Keeping them here also avoids a cycle:
 `inference` needs `ToolDefinition`, and a tool may call a model, so naming it from
 `tool` would make the two modules depend on each other.
 
+`MediaSource::Inline` serializes its `bytes` as a padded RFC 4648 base64 string rather than a JSON
+array of octets: the array costs three or four characters per byte on the wire, and a media payload
+is the largest field a message carries. The core encodes and strictly decodes that one field itself,
+so the compact form adds no dependency below the drivers.
+
 ## Dependencies point downward
 
 `inference` names model calls and does not know who makes them. `sandbox` names
@@ -446,7 +454,8 @@ Anything else arrives with an implementation, is named by a feature, and is comp
 feature is on: there is no implementation in this crate that an always-on core build carries.
 
 One host is a process host, not a sandbox: `local` declares every boundary it cannot keep as `false`,
-and `Sandbox::open` therefore refuses a confinement it would only pretend to enforce. A host appears
+and `Sandbox::open` — as well as the host's own `Backend::open` — therefore refuses a confinement it
+would only pretend to enforce. A host appears
 when it can enforce what it claims, on the platform it claims it for; the name `local` says which
 platform and says what it does not do. The second host, `bwrap`, claims more because it delegates the
 work to bubblewrap: the mounts are read-only or writable as the boundary says, the network namespace

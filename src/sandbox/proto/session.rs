@@ -2,11 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::sandbox::{SessionExit, SessionSpec};
 
-/// A request to start a session inside an open boundary.
+/// A request to start a session inside the boundary its route names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRequest {
-    /// The boundary the session runs in.
-    pub boundary: String,
     /// What to run; a spec that widens the boundary is refused rather than narrowed.
     pub spec: SessionSpec,
 }

@@ -1,8 +1,9 @@
 //! The telemetry layer: two macros, and the rules that decide what may be emitted.
 //!
 //! With the `tracing` feature on, [`event!`](event) and [`span!`](span) forward to the `tracing`
-//! crate; with it off, they expand to nothing, so a build that did not ask for telemetry carries no
-//! events, no subscriber and no `tracing` in its dependency graph. Everything else in this file is the
+//! crate; with it off, they emit no event, hand back a disabled span and evaluate none of their field
+//! expressions, so a build that did not ask for telemetry carries no events, no subscriber, no clock
+//! read from a field and no `tracing` in its dependency graph. Everything else in this file is the
 //! small amount of bookkeeping that makes that switch invisible at the call site — a mark for a
 //! duration, and the value a disabled span hands back.
 //!
@@ -64,51 +65,62 @@ macro_rules! event {
     };
 }
 
-/// A span, when the `tracing` feature is off: no span, and nothing recorded.
+/// A span, when the `tracing` feature is off: no span, nothing recorded and no field evaluated.
 ///
-/// The field values are still *read*, so a call site keeps one shape in both builds: a field whose
-/// value expression were dropped entirely would leave the caller's local unused in the build that has
-/// no telemetry, and `#[cfg]` at forty call sites is a worse answer than a reference that compiles to
-/// nothing. Fields are written `name = value` in both builds for that reason: the shorthand form is a
-/// local's name, and a name is not something an arm can hold without the value beside it.
+/// Every expression is type-checked inside a closure that is never invoked, so a call site keeps one
+/// shape in both builds and a field is still checked against the types it has with `tracing` on, but
+/// the expression never runs: no formatting, no clock read, no side effect. A field that referenced a
+/// local still counts as a use, so a build without telemetry does not grow unused-variable warnings.
+/// Fields are written `name = value` in both builds for that reason: the shorthand form is a local's
+/// name, and a name is not something this arm can hold without the value beside it.
 #[cfg(not(feature = "tracing"))]
 macro_rules! span {
     ($name:expr, $($field:ident = $value:expr),* $(,)?) => {{
-        $(let _ = &$value;)*
+        let _ = || {
+            let _ = &$name;
+            $(let _ = &$value;)*
+        };
         $crate::tracing::Disabled
     }};
 }
 
-/// One event, when the `tracing` feature is off: nothing recorded, and no clock read.
+/// One event, when the `tracing` feature is off: nothing recorded, no expression evaluated and no
+/// clock read.
 ///
-/// The values are read for the reason the disabled [`span!`](span) gives, and `parent:` is accepted
-/// and discarded because an event inside a span names it in both builds. The name comes last, and is a
-/// literal, because that is where `tracing` takes it: one first would be read as a `format!` template,
-/// and a literal is what tells this arm where the fields end.
+/// The parent, the field expressions and the name are type-checked in an uninvoked closure for the
+/// reason the disabled [`span!`](span) gives, and `parent:` is accepted and discarded because an
+/// event inside a span names it in both builds. The name comes last, and is a literal, because that
+/// is where `tracing` takes it: one first would be read as a `format!` template, and a literal is
+/// what tells this arm where the fields end.
 #[cfg(not(feature = "tracing"))]
 macro_rules! event {
     ($level:ident, parent: $parent:expr, $($field:ident = $value:expr,)* $name:literal) => {{
-        let _ = &$parent;
-        $(let _ = &$value;)*
-        let _ = $name;
+        let _ = || {
+            let _ = &$parent;
+            $(let _ = &$value;)*
+            let _ = &$name;
+        };
     }};
     ($level:ident, $($field:ident = $value:expr,)* $name:literal) => {{
-        $(let _ = &$value;)*
-        let _ = $name;
+        let _ = || {
+            $(let _ = &$value;)*
+            let _ = &$name;
+        };
     }};
 }
 
 /// A value an event records through its `Debug` form, in either build.
 ///
 /// `tracing` takes such a value as `field::debug(x)`; this names the same thing without a path a build
-/// with the feature off cannot resolve, and hands the value back untouched so the discarded arm still
-/// type-checks.
+/// with the feature off cannot resolve. With the feature off it is the identity, which gives the
+/// uninvoked type-check closure the same result type; it is never called at runtime in that build.
 #[cfg(feature = "tracing")]
 pub(crate) fn debug<T: std::fmt::Debug>(value: T) -> ::tracing::field::DebugValue<T> {
     ::tracing::field::debug(value)
 }
 
-/// A value an event records through its `Debug` form, in either build.
+/// A value an event records through its `Debug` form, in either build; the identity with the feature
+/// off, where the type-check closure never calls it.
 #[cfg(not(feature = "tracing"))]
 pub(crate) fn debug<T>(value: T) -> T {
     value
@@ -120,7 +132,8 @@ pub(crate) fn display<T: std::fmt::Display>(value: T) -> ::tracing::field::Displ
     ::tracing::field::display(value)
 }
 
-/// A value an event records through its `Display` form, in either build.
+/// A value an event records through its `Display` form, in either build; the identity with the feature
+/// off, where the type-check closure never calls it.
 #[cfg(not(feature = "tracing"))]
 pub(crate) fn display<T>(value: T) -> T {
     value
@@ -186,6 +199,39 @@ impl Marked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "tracing"))]
+    #[test]
+    fn disabled_macros_type_check_fields_without_evaluating_them() {
+        fn must_not_run() -> u32 {
+            panic!("a disabled telemetry field must not be evaluated")
+        }
+        let touched = std::cell::Cell::new(false);
+        let touch = || {
+            touched.set(true);
+            7_u32
+        };
+
+        let disabled_span = span!("disabled.span", first = touch(), second = must_not_run(),);
+        assert_eq!(
+            std::mem::size_of_val(&disabled_span),
+            0,
+            "a span with the feature off is no value at all"
+        );
+
+        event!(
+            warn,
+            parent: must_not_run(),
+            first = touch(),
+            second = must_not_run(),
+            "disabled.event"
+        );
+        event!(info, field = touch(), "disabled.event");
+        assert!(
+            !touched.get(),
+            "the field expressions must be type-checked without being called"
+        );
+    }
 
     #[test]
     fn a_mark_measures_time_only_when_a_subscriber_can_hear_it() {

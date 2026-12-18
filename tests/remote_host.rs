@@ -25,7 +25,7 @@ use purr_kit::error::ErrorKind;
 use purr_kit::sandbox::SessionStream;
 use purr_kit::sandbox::host::local::Local;
 use purr_kit::sandbox::host::remote::{Remote, RemoteTarget};
-use purr_kit::sandbox::proto::Credential;
+use purr_kit::sandbox::proto::{Credential, PROTOCOL_HEADER, PROTOCOL_VERSION};
 use purr_kit::sandbox::serve::Endpoint;
 use purr_kit::sandbox::{
     Backend, Confine, ExitReason, NetMode, NetPolicy, Sandbox, Session, SessionExit, SessionSpec,
@@ -79,6 +79,32 @@ fn program(name: &str) -> String {
     found
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|| name.to_owned())
+}
+
+/// A command line that stays alive long enough for another test step to observe it.
+#[cfg(unix)]
+fn sleeping() -> Vec<String> {
+    vec![program("sleep"), "30".to_owned()]
+}
+
+/// A command line that stays alive long enough for another test step to observe it.
+#[cfg(not(unix))]
+fn sleeping() -> Vec<String> {
+    // The session's environment is cleared, so `cmd` cannot find `ping` through PATH; name the
+    // absolute binary from `SystemRoot` just as `program` does on Unix.
+    let ping = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .map(|root| root.join("System32").join("ping.exe"))
+        .filter(|path| path.is_file());
+    match ping {
+        Some(path) => vec![
+            path.to_string_lossy().into_owned(),
+            "-n".to_owned(),
+            "31".to_owned(),
+            "127.0.0.1".to_owned(),
+        ],
+        None => shell("ping -n 31 127.0.0.1 >NUL"),
+    }
 }
 
 /// A command line that copies its input to its output, so a test can see what it wrote arrive.
@@ -366,11 +392,14 @@ async fn an_endpoint_speaking_another_protocol_is_refused() {
     within(async {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
+        let stranger = PROTOCOL_VERSION + 1;
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let body = r#"{"protocol":2,"host":"impostor","enforcement":{},"features":{}}"#;
+            let body = format!(
+                r#"{{"protocol":{stranger},"host":"impostor","enforcement":{{}},"features":{{}}}}"#
+            );
             let answer = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\npurr-sandbox-protocol: 1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             reply(&mut stream, answer.as_bytes()).await;
@@ -384,7 +413,9 @@ async fn an_endpoint_speaking_another_protocol_is_refused() {
         assert_eq!(refused.kind, ErrorKind::Unusable);
         assert_eq!(refused.field.as_deref(), Some("protocol"));
         assert!(
-            refused.message.contains("protocol 2"),
+            refused
+                .message
+                .contains(&format!("protocol {stranger}")),
             "the refusal names what the endpoint speaks: {}",
             refused.message
         );
@@ -397,13 +428,26 @@ async fn an_answer_that_names_another_protocol_is_refused_rather_than_decoded() 
     // Two shapes, both after a successful `connect`: a body under a version the client does not read,
     // and a body that names no version at all. The first request is refused either way, so a client
     // that only checked at `connect` would answer with the wrong vocabulary here.
-    for header in ["purr-sandbox-protocol: 2\r\n", ""] {
+    let cases = [
+        (
+            format!("{PROTOCOL_HEADER}: {}\r\n", PROTOCOL_VERSION + 1),
+            PROTOCOL_VERSION,
+        ),
+        (
+            format!("{PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\n"),
+            PROTOCOL_VERSION - 1,
+        ),
+        (String::new(), PROTOCOL_VERSION),
+    ];
+    for (header, spoken) in cases {
         within(async {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let address = listener.local_addr().unwrap();
             tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let body = r#"{"protocol":1,"host":"impostor","enforcement":{},"features":{}}"#;
+                let body = format!(
+                    r#"{{"protocol":{spoken},"host":"impostor","enforcement":{{}},"features":{{}}}}"#
+                );
                 let answer = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{header}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -628,7 +672,7 @@ async fn an_answer_larger_than_one_page_is_refused_rather_than_held() {
             let (mut stream, _) = listener.accept().await.unwrap();
             let filler = "x".repeat(2 * PAGE);
             let answer = format!(
-                "HTTP/1.1 200 OK\r\npurr-sandbox-protocol: 1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{filler}",
+                "HTTP/1.1 200 OK\r\n{PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{filler}",
                 filler.len()
             );
             reply(&mut stream, answer.as_bytes()).await;
@@ -642,6 +686,207 @@ async fn an_answer_larger_than_one_page_is_refused_rather_than_held() {
         .unwrap_err();
         assert_eq!(refused.kind, ErrorKind::Unusable);
         assert_eq!(refused.field.as_deref(), Some("body"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_manager_cannot_terminate_a_session_in_another_boundary() {
+    within(async {
+        let address = serve(Sandbox::new(Local::new()), Credential::None).await;
+        let remote = Remote::connect(RemoteTarget::tcp(&address).unwrap(), Credential::None)
+            .await
+            .unwrap();
+        let sandbox = Sandbox::new(remote);
+        let first = sandbox.open(&Confine::default()).await.unwrap();
+        let second = sandbox.open(&Confine::default()).await.unwrap();
+        let session = second.start(spec(sleeping())).await.unwrap();
+
+        let error = first.terminate(session.id()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("id"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), session.wait())
+                .await
+                .is_err(),
+            "the session was ended through another boundary's manager"
+        );
+
+        second.terminate(session.id()).await.unwrap();
+        let exit = within(session.wait()).await.unwrap();
+        assert_eq!(exit.reason, ExitReason::Terminated);
+        session.close().await.unwrap();
+        first.close().await.unwrap();
+        second.close().await.unwrap();
+    })
+    .await;
+}
+
+/// A session id reused in another boundary is not reachable through an old manager or session
+/// handle that still carries the old boundary and the same id.
+#[tokio::test]
+async fn an_old_boundary_handle_cannot_reach_a_reused_session_id_in_another_boundary() {
+    within(async {
+        let address = serve(Sandbox::new(Local::new()), Credential::None).await;
+        let remote = Remote::connect(RemoteTarget::tcp(&address).unwrap(), Credential::None)
+            .await
+            .unwrap();
+        let sandbox = Sandbox::new(remote);
+        let first = sandbox.open(&Confine::default()).await.unwrap();
+        let second = sandbox.open(&Confine::default()).await.unwrap();
+
+        let old = first
+            .start(SessionSpec {
+                id: "job".to_owned(),
+                ..spec(echo_stdin())
+            })
+            .await
+            .unwrap();
+        old.write(b"old-line\n").await.unwrap();
+        old.close_input().await.unwrap();
+        let old_output = read_all(old.as_ref()).await;
+        assert_eq!(
+            String::from_utf8_lossy(&old_output).trim(),
+            "old-line",
+            "the old session did not produce its own output"
+        );
+        let old_exit = old.wait().await.unwrap();
+        assert_eq!(old_exit.reason, ExitReason::Exited);
+
+        let new = second
+            .start(SessionSpec {
+                id: "job".to_owned(),
+                ..spec(echo_stdin())
+            })
+            .await
+            .unwrap();
+        assert_eq!(new.id(), "job");
+
+        // The old manager has no local filter; its request names the old boundary, so the endpoint
+        // must not route it to the session that reused the id in the new boundary.
+        assert_eq!(
+            first.terminate("job").await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        // Every old session handle path names the old boundary too and must report not found.
+        assert_eq!(
+            old.read(0, PAGE).await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            old.write(b"from-old\n").await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            old.close_input().await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(old.terminate().await.unwrap_err().kind, ErrorKind::NotFound);
+        let old_state = tokio::time::timeout(Duration::from_secs(5), old.wait()).await;
+        let error = match old_state {
+            Ok(result) => result.unwrap_err(),
+            Err(_) => panic!("the old handle waited on the new session"),
+        };
+        assert_eq!(error.kind, ErrorKind::NotFound);
+        // Closing an already-absent old session is idempotent and must not close the new one.
+        old.close().await.unwrap();
+
+        // The new session is still alive and unaffected by all of the above.
+        new.write(b"new-line\n").await.unwrap();
+        new.close_input().await.unwrap();
+        let new_output = read_all(new.as_ref()).await;
+        assert_eq!(
+            String::from_utf8_lossy(&new_output).trim(),
+            "new-line",
+            "an old handle closed, wrote or terminated the new session"
+        );
+        assert_eq!(
+            first.terminate("job").await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        let new_exit = new.wait().await.unwrap();
+        assert_eq!(new_exit.reason, ExitReason::Exited);
+        new.close().await.unwrap();
+        first.close().await.unwrap();
+        second.close().await.unwrap();
+    })
+    .await;
+}
+
+/// The child half of [`connect_does_not_use_an_environment_proxy`].
+///
+/// The proxy variables are process-wide, so the proof runs a nested test process with them set
+/// rather than changing this process's environment, which is unsafe in the 2024 edition.
+#[tokio::test]
+async fn environment_proxy_probe_child() {
+    let Ok(target) = std::env::var("PURR_KIT_PROXY_TEST_TARGET") else {
+        return;
+    };
+    let result = Remote::connect(
+        RemoteTarget::tcp(&target).unwrap(),
+        Credential::Bearer("boundary-token".to_owned()),
+    )
+    .await;
+    assert!(result.is_err(), "the dead direct target should not connect");
+}
+
+#[tokio::test]
+async fn connect_does_not_use_an_environment_proxy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    within(async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let dialled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dialled);
+        let proxy_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::AsyncWriteExt;
+                flag.store(true, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        // A port nothing listens on, so a direct dial fails and only a proxy dial reaches `proxy`.
+        let dead = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target = format!("http://{}/", dead.local_addr().unwrap());
+        drop(dead);
+
+        let exe = std::env::current_exe().unwrap();
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("environment_proxy_probe_child")
+                .arg("--nocapture")
+                .env("PURR_KIT_PROXY_TEST_TARGET", &target)
+                .env("HTTP_PROXY", format!("http://{proxy}"))
+                .env("http_proxy", format!("http://{proxy}"))
+                .env("HTTPS_PROXY", format!("http://{proxy}"))
+                .env("https_proxy", format!("http://{proxy}"))
+                .env("ALL_PROXY", format!("http://{proxy}"))
+                .env("all_proxy", format!("http://{proxy}"))
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy")
+                .output()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(
+            output.status.success(),
+            "the child probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !dialled.load(Ordering::SeqCst),
+            "Remote::connect sent the credential through an environment proxy at {proxy}"
+        );
+        proxy_task.abort();
     })
     .await;
 }

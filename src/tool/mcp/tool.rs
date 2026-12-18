@@ -5,6 +5,8 @@
 //! that listed it. Nothing else lives on it, which is why a call never reconnects: the connection is
 //! a fact this value was built with, not a lookup it performs.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, JsonObject};
@@ -23,6 +25,7 @@ use super::error;
 pub(super) struct Remote {
     definition: ToolDefinition,
     peer: Peer<RoleClient>,
+    timeout: Duration,
 }
 
 impl Remote {
@@ -32,7 +35,11 @@ impl Remote {
     /// JSON Schema object, copied rather than reinterpreted, because a model reads the schema the tool
     /// will actually be called with. A tool whose name is not one this crate can hand a provider is
     /// refused by name instead of being skipped — a listing is mapped whole or it is an `Err`.
-    pub(super) fn new(peer: &Peer<RoleClient>, listed: rmcp::model::Tool) -> Result<Self> {
+    pub(super) fn new(
+        peer: &Peer<RoleClient>,
+        listed: rmcp::model::Tool,
+        timeout: Duration,
+    ) -> Result<Self> {
         let name = ToolName::new(listed.name.as_ref()).map_err(|error| error.at("tool.name"))?;
         let description = listed
             .description
@@ -46,6 +53,7 @@ impl Remote {
                 input_schema: serde_json::Value::Object(listed.input_schema.as_ref().clone()),
             },
             peer: peer.clone(),
+            timeout,
         })
     }
 }
@@ -65,10 +73,11 @@ impl Tool for Remote {
         let arguments = arguments.decode::<JsonObject>()?;
         let request = CallToolRequestParams::new(self.definition.name.as_str().to_owned())
             .with_arguments(arguments);
-        let result = self
-            .peer
-            .call_tool(request)
+        // rmcp's high-level call helper takes no per-request timeout option; dropping its future
+        // sends the protocol's cancellation, so the bound wraps the whole call here.
+        let result = tokio::time::timeout(self.timeout, self.peer.call_tool(request))
             .await
+            .map_err(|_| error::call_timeout(self.definition.name.as_str(), self.timeout))?
             .map_err(|error| error::call(self.definition.name.as_str(), &error))?;
 
         // A remote call's failure becomes prose inside a conversation: the model reads it, and the

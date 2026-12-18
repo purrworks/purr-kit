@@ -173,18 +173,21 @@ fn read_message(
     Ok(())
 }
 
-/// A `reasoning` item: its summary is the prose, its encrypted content is the signature.
+/// A `reasoning` item: its summary and raw content are the prose, its encrypted content is the
+/// signature.
+///
+/// A response may carry raw reasoning text in `content[].text` with no summary at all, and the
+/// streaming surface emits both halves as `Reasoning` deltas. Reading only `summary` would hand back
+/// an empty `Part::Reasoning` for a stream that showed the raw trace, and replay would then send an
+/// empty summary back.
 fn read_reasoning(item: &Value, vendor: &str) -> Part {
-    let text = item["summary"]
-        .as_array()
-        .map(|summaries| {
-            summaries
-                .iter()
-                .filter_map(|summary| summary["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
+    let summary = reasoning_text(&item["summary"]);
+    let content = reasoning_text(&item["content"]);
+    let text = match (summary.is_empty(), content.is_empty()) {
+        (false, false) => format!("{summary}\n{content}"),
+        (false, true) => summary,
+        (true, _) => content,
+    };
     Part::Reasoning {
         text,
         signature: item["encrypted_content"].as_str().map(str::to_owned),
@@ -193,12 +196,29 @@ fn read_reasoning(item: &Value, vendor: &str) -> Part {
     }
 }
 
+/// The text entries of one reasoning array, joined in order.
+fn reasoning_text(value: &Value) -> String {
+    value
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
 /// A `function_call` item.
 fn read_call(item: &Value, index: usize) -> Result<ToolCall> {
     let at = || format!("output[{index}]");
-    let call_id = item["call_id"].as_str().ok_or_else(|| {
-        Error::new(ErrorKind::Unusable, "a tool call carries no call_id").at(at())
-    })?;
+    let call_id = item["call_id"]
+        .as_str()
+        .filter(|call_id| !call_id.is_empty())
+        .ok_or_else(|| {
+            Error::new(ErrorKind::Unusable, "a tool call carries no call_id").at(at())
+        })?;
     let name = item["name"]
         .as_str()
         .ok_or_else(|| Error::new(ErrorKind::Unusable, "a tool call carries no name").at(at()))?;
@@ -628,6 +648,51 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::Unusable);
             assert_eq!(error.field.as_deref(), Some("output[0]"));
         }
+    }
+
+    #[test]
+    fn reasoning_reads_content_text_when_the_summary_is_empty() {
+        let mut body = text_body();
+        body["output"] = json!([{
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "gAAA",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "raw"}]
+        }]);
+        let answer = parse_body(body).unwrap();
+        match &answer.message.content.0[0] {
+            Part::Reasoning { text, .. } => assert_eq!(text, "raw"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn reasoning_reads_summary_and_content_text_when_both_are_present() {
+        let mut body = text_body();
+        body["output"] = json!([{
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "gAAA",
+            "summary": [{"type": "summary_text", "text": "short"}],
+            "content": [{"type": "reasoning_text", "text": "raw"}]
+        }]);
+        let answer = parse_body(body).unwrap();
+        match &answer.message.content.0[0] {
+            Part::Reasoning { text, .. } => assert_eq!(text, "short\nraw"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tool_call_with_an_empty_call_id_is_unusable() {
+        let mut body = text_body();
+        body["output"] = json!([{
+            "type": "function_call", "call_id": "", "name": "read", "arguments": "{}"
+        }]);
+        let error = parse_body(body).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("output[0]"));
     }
 
     #[test]

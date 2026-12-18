@@ -61,7 +61,7 @@ pub struct WireChunk {
     pub bytes: String,
 }
 
-/// One answer to `GET /v1/sessions/{id}/output`.
+/// One answer to `GET /v1/boundaries/{boundary}/sessions/{id}/output`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputPage {
     /// The cursor to ask from next.

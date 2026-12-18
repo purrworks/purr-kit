@@ -1,5 +1,8 @@
 use super::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Where a payload lives.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -9,7 +12,14 @@ pub enum MediaSource {
     Inline {
         /// The media type the bytes claim to be.
         media_type: String,
-        /// The payload.
+        /// The payload, encoded as padded RFC 4648 base64 on the wire.
+        ///
+        /// A JSON array of byte values costs three or four characters per byte, and the core has no
+        /// base64 dependency, so this one field carries its own small codec.
+        #[serde(
+            serialize_with = "serialize_inline_bytes",
+            deserialize_with = "deserialize_inline_bytes"
+        )]
         bytes: Vec<u8>,
     },
     /// A URL the consumer fetches.
@@ -33,6 +43,153 @@ impl MediaSource {
             Self::Inline { media_type, .. } | Self::Url { media_type, .. } => media_type,
         }
     }
+}
+
+struct Base64<'a>(&'a [u8]);
+
+impl std::fmt::Display for Base64<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for chunk in self.0.chunks(3) {
+            let second = chunk.get(1).copied().map_or(0, u32::from);
+            let third = chunk.get(2).copied().map_or(0, u32::from);
+            let packed = (u32::from(chunk[0]) << 16) | (second << 8) | third;
+            let mut block = [b'='; 4];
+            for (index, slot) in block.iter_mut().enumerate() {
+                if index <= chunk.len() {
+                    let shift = 18 - index * 6;
+                    *slot = BASE64_ALPHABET[((packed >> shift) & 0x3f) as usize];
+                }
+            }
+            let encoded = std::str::from_utf8(&block).map_err(|_| std::fmt::Error)?;
+            formatter.write_str(encoded)?;
+        }
+        Ok(())
+    }
+}
+
+fn serialize_inline_bytes<S>(bytes: &[u8], serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.collect_str(&Base64(bytes))
+}
+
+struct Base64Error {
+    offset: usize,
+    reason: &'static str,
+}
+
+fn decode_symbol(byte: u8, offset: usize) -> std::result::Result<u32, Base64Error> {
+    if byte == b'=' {
+        return Err(Base64Error {
+            offset,
+            reason: "padding must be at the end of the input",
+        });
+    }
+    let index = match byte {
+        b'A'..=b'Z' => byte - b'A',
+        b'a'..=b'z' => byte - b'a' + 26,
+        b'0'..=b'9' => byte - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => {
+            return Err(Base64Error {
+                offset,
+                reason: "invalid base64 character",
+            });
+        }
+    };
+    Ok(u32::from(index))
+}
+
+fn decode_base64(encoded: &str) -> std::result::Result<Vec<u8>, Base64Error> {
+    let bytes = encoded.as_bytes();
+    let (blocks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(Base64Error {
+            offset: bytes.len(),
+            reason: "base64 length is not a multiple of four",
+        });
+    }
+    let mut decoded = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (block_index, block) in blocks.iter().enumerate() {
+        let base = block_index * 4;
+        let first = decode_symbol(block[0], base)?;
+        let second = decode_symbol(block[1], base + 1)?;
+        if block_index + 1 < blocks.len() {
+            let third = decode_symbol(block[2], base + 2)?;
+            let fourth = decode_symbol(block[3], base + 3)?;
+            decoded.push(((first << 2) | (second >> 4)) as u8);
+            decoded.push((((second & 0x0f) << 4) | (third >> 2)) as u8);
+            decoded.push((((third & 0x03) << 6) | fourth) as u8);
+            continue;
+        }
+        match (block[2], block[3]) {
+            (b'=', b'=') => {
+                if second & 0x0f != 0 {
+                    return Err(Base64Error {
+                        offset: base + 1,
+                        reason: "base64 trailing bits are not zero",
+                    });
+                }
+                decoded.push(((first << 2) | (second >> 4)) as u8);
+            }
+            (b'=', _) => {
+                return Err(Base64Error {
+                    offset: base + 2,
+                    reason: "padding must be at the end of the input",
+                });
+            }
+            (_, b'=') => {
+                let third = decode_symbol(block[2], base + 2)?;
+                if third & 0x03 != 0 {
+                    return Err(Base64Error {
+                        offset: base + 2,
+                        reason: "base64 trailing bits are not zero",
+                    });
+                }
+                decoded.push(((first << 2) | (second >> 4)) as u8);
+                decoded.push((((second & 0x0f) << 4) | (third >> 2)) as u8);
+            }
+            (_, _) => {
+                let third = decode_symbol(block[2], base + 2)?;
+                let fourth = decode_symbol(block[3], base + 3)?;
+                decoded.push(((first << 2) | (second >> 4)) as u8);
+                decoded.push((((second & 0x0f) << 4) | (third >> 2)) as u8);
+                decoded.push((((third & 0x03) << 6) | fourth) as u8);
+            }
+        }
+    }
+    Ok(decoded)
+}
+
+fn deserialize_inline_bytes<'de, D>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BytesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a base64 string for MediaSource::Inline.bytes")
+        }
+
+        fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            decode_base64(value).map_err(|error| {
+                <E as serde::de::Error>::custom(format!(
+                    "MediaSource::Inline.bytes at byte {}: {}",
+                    error.offset, error.reason
+                ))
+            })
+        }
+    }
+
+    deserializer.deserialize_str(BytesVisitor)
 }
 
 /// One piece of a message.

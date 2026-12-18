@@ -39,9 +39,11 @@ A backend serves one confinement at a time and reports what it can enforce.
 `Sandbox::open` checks the confinement against that report before it opens
 anything, so a boundary the mechanism cannot keep is refused up front rather than
 downgraded behind the caller's back: a policy that is quietly ignored looks exactly
-like one that is enforced. The check lives in the sandbox rather than in each
-backend, because a mechanism that forgot to ask would be indistinguishable from one
-that asked and passed.
+like one that is enforced. Each shipped host repeats the same `can_enforce` check
+inside its own `Backend::open` before it probes a binary or creates a manager, so a
+caller holding a concrete host and calling `open` directly cannot bypass the gate
+either; a mechanism that forgot to ask would be indistinguishable from one that
+asked and passed.
 
 Four hosts ship, and what each declares is the point of it. The table below has three rows because
 the fourth, `remote`, declares nothing of its own: its column is whatever the endpoint it connected
@@ -104,12 +106,16 @@ only for macOS, because `sandbox-exec` is the platform's.
 endpoint answered, and `Sandbox::open` refuses a boundary that answer does not cover.
 
 The output cap is the one ceiling `local` keeps, because a log is a thing the host owns rather than
-a thing the OS must enforce. The room is fixed when the session starts — the narrower of the
-boundary's ceiling and the call's request, or a mebibyte by default — and past it the oldest chunk is
-dropped, because a command that prints without limit must not decide how much memory the host holds.
-The page a caller reads says where the output it can still read begins, so a reader whose cursor fell
-behind is told what it missed rather than handed a gap that looks like the whole story; a reader that
-keeps up is never told about a gap it does not have. `bwrap` keeps the same log for the same reason.
+a thing the OS must enforce. `Resources::max_output_bytes = None` means the host's one-mebibyte default
+cap, not unbounded: the effective boundary ceiling is that default when the boundary leaves it unset,
+and the room is fixed when the session starts as the narrower of that effective ceiling and the call's
+request. A call naming a huge value such as `u64::MAX` is therefore refused as a widening by the
+remote endpoint or capped at the default ceiling by a session manager, never allowed to raise an
+undeclared boundary. Past the cap the oldest chunk is dropped, because a command that prints without
+limit must not decide how much memory the host holds. The page a caller reads says where the output
+it can still read begins, so a reader whose cursor fell behind is told what it missed rather than
+handed a gap that looks like the whole story; a reader that keeps up is never told about a gap it
+does not have. `bwrap` keeps the same log for the same reason.
 
 ### The remote pair
 
@@ -137,6 +143,15 @@ named here because a caller who assumed it is the one it would surprise:
   registered under the boundary that replaced it: a close removes its entry before awaiting, so an
   id can change hands while a process is being started, and what is compared is the manager that was
   authorized, not the id.
+- **A session id belongs to its boundary.** Every session route names its boundary and session id
+  (`/v1/boundaries/{boundary}/sessions/{id}/…`, with a start at
+  `/v1/boundaries/{boundary}/sessions`), and the endpoint finds the session by id only when the
+  boundary stamped on it is the one the route names, then checks the stamped owner and the manager
+  that registered it. When an old session ends and another boundary reuses its id, the old
+  boundary's manager and session handles still name the old boundary and answer `404` rather than
+  reaching the new session. Protocol version 2 carries this shape; a version-1 client or endpoint is
+  refused at the protocol header or capability report instead of being answered under the old
+  global session routes.
 - **The wire is not a security boundary by itself.** The endpoint compares a bearer token when it is
   given one, and plain HTTP is refused off loopback because a token and a boundary request must not
   cross a network in the clear; TLS, if it is wanted, is the caller's, by handing `Endpoint::serve_as`

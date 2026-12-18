@@ -25,9 +25,14 @@ pub trait Backend: Send + Sync {
 
     /// Open a session manager confined to `confine`.
     ///
+    /// A shipped host checks [`Enforcement::can_enforce`](crate::sandbox::Enforcement::can_enforce)
+    /// here as well as in [`Sandbox::open`], so calling this method directly cannot open a boundary
+    /// the mechanism cannot keep.
+    ///
     /// # Errors
     ///
-    /// The mechanism cannot be opened — a missing helper binary, a kernel feature, a permission.
+    /// The mechanism cannot open, or cannot enforce this confinement — a missing helper binary, a
+    /// kernel feature, a permission, or a boundary weaker than it claims.
     async fn open(&self, confine: &Confine) -> Result<Arc<dyn SessionManager>>;
 }
 
@@ -51,9 +56,9 @@ impl<B: Backend> Sandbox<B> {
 
     /// Open a live boundary, after checking that this backend can keep it.
     ///
-    /// The check is here rather than in [`Backend::open`] because it is the only thing standing
-    /// between a configuration and a boundary that quietly enforces less than it says. A mechanism
-    /// that forgot to ask would look identical to one that asked and passed.
+    /// The check runs here before anything is created, and the shipped hosts repeat it inside their
+    /// own [`Backend::open`], because a direct call must not be able to open a boundary that quietly
+    /// enforces less than it says.
     ///
     /// # Errors
     ///

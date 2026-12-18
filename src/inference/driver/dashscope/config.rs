@@ -82,10 +82,9 @@ impl Region {
 
 /// One workspace, as it may appear in a host label or a routing header.
 ///
-/// A single path segment, so the characters that would change what the host or path means are
-/// refused where the value is built rather than escaped later: an id with a `/`, a `.` or a newline
-/// would be a different host, and a driver that pasted one into a URL would be one the caller did not
-/// ask for.
+/// The value must be one RFC-1123 host label: 1 to 63 ASCII letters, digits or hyphens, not starting
+/// or ending with a hyphen. A value that is pasted into a hostname is therefore a host label before
+/// it is built, never a spelling that changes what the host means.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkspaceId(String);
 
@@ -94,17 +93,31 @@ impl WorkspaceId {
     ///
     /// # Errors
     ///
-    /// The id is empty, or carries a character outside `[A-Za-z0-9_-]`.
+    /// The id is empty, longer than 63 characters, starts or ends with `-`, or carries a character
+    /// outside `[A-Za-z0-9-]`.
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         if value.is_empty() {
             return Err(Error::invalid("a workspace id cannot be empty").at("endpoint.workspace"));
         }
-        if !value.chars().all(|character| {
-            character.is_ascii_alphanumeric() || character == '-' || character == '_'
-        }) {
+        if value.len() > 63 {
             return Err(Error::invalid(
-                "a workspace id is one host label: ASCII letters, digits, `-` and `_`",
+                "a workspace id is one RFC-1123 host label of at most 63 characters",
+            )
+            .at("endpoint.workspace"));
+        }
+        if value.starts_with('-') || value.ends_with('-') {
+            return Err(
+                Error::invalid("a workspace id cannot start or end with a hyphen")
+                    .at("endpoint.workspace"),
+            );
+        }
+        if !value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        {
+            return Err(Error::invalid(
+                "a workspace id is one RFC-1123 host label: ASCII letters, digits and `-`",
             )
             .at("endpoint.workspace"));
         }
@@ -513,7 +526,19 @@ mod tests {
 
     #[test]
     fn a_workspace_that_is_not_one_host_label_is_refused_where_it_is_built() {
-        for value in ["", "team/one", "team.one", "team one", "team\none", "团队"] {
+        let overlong = "a".repeat(64);
+        for value in [
+            "",
+            "team/one",
+            "team.one",
+            "team one",
+            "team\none",
+            "团队",
+            "team_1",
+            "-team",
+            "team-",
+            overlong.as_str(),
+        ] {
             let error = WorkspaceId::new(value).unwrap_err();
             assert_eq!(
                 error.field.as_deref(),
@@ -521,7 +546,9 @@ mod tests {
                 "{value:?}"
             );
         }
-        assert_eq!(workspace("team_1").as_str(), "team_1");
+        assert_eq!(workspace("team-1").as_str(), "team-1");
+        assert_eq!(workspace(&"a".repeat(63)).as_str(), "a".repeat(63));
+        assert_eq!(workspace("Team1").as_str(), "Team1");
     }
 
     #[test]

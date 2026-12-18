@@ -11,8 +11,8 @@ use super::super::supervisor::boundary;
 use super::*;
 use crate::error::ErrorKind;
 use crate::sandbox::{
-    ExecOptions, ExecPolicy, ExitReason, Files, NetMode, NetPolicy, OutputChunk, Resources,
-    Sandbox, Session, SessionExit, SessionSpec, SessionStream,
+    Backend, ExecOptions, ExecPolicy, ExitReason, Files, NetMode, NetPolicy, OutputChunk,
+    Resources, Sandbox, Session, SessionExit, SessionSpec, SessionStream,
 };
 
 /// The manager most tests start from: a confine that asks for no boundary at all.
@@ -254,6 +254,39 @@ async fn a_local_backend_refuses_rules_without_a_network_mode() {
         assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
         assert_eq!(error.field.as_deref(), Some("net"), "{error:?}");
     }
+}
+
+#[tokio::test]
+async fn a_direct_local_open_refuses_a_boundary_it_cannot_enforce() {
+    // Calling `Backend::open` directly skips `Sandbox::open`; the host itself must still refuse a
+    // boundary it cannot keep instead of handing out a weaker one.
+    let host = Local::new();
+    let Err(error) = host
+        .open(&Confine {
+            files: Files::read_only(),
+            ..Confine::default()
+        })
+        .await
+    else {
+        panic!("a direct open must refuse a file boundary this host cannot enforce");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert!(error.message.contains("file boundary"), "{error}");
+
+    let Err(error) = host
+        .open(&Confine {
+            exec: ExecPolicy {
+                timeout_millis: Some(1_000),
+                ..ExecPolicy::default()
+            },
+            ..Confine::default()
+        })
+        .await
+    else {
+        panic!("a direct open must refuse a deadline this host cannot enforce");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("exec.timeout_millis"));
 }
 
 #[tokio::test]
@@ -741,6 +774,75 @@ async fn a_process_that_ends_still_hands_over_what_it_wrote() {
 }
 
 #[tokio::test]
+async fn a_terminate_after_the_exit_keeps_buffered_output_readable() {
+    // `terminate` stops the pumps even when the process is already gone; output the child wrote
+    // before exiting must still be readable afterwards rather than dropped with the cancellation.
+    let manager = open().await;
+    let session = manager
+        .start(spec_argv("buffered", shell("echo kept")))
+        .await
+        .unwrap();
+    let exit = session.wait().await.unwrap();
+    assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
+    session.terminate().await.unwrap();
+
+    let output = drain(session.as_ref()).await;
+    let printed = String::from_utf8(text(&output, SessionStream::Stdout)).unwrap();
+    assert!(
+        printed.contains("kept"),
+        "terminate dropped output the child had already written: {output:?}"
+    );
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_closed_manager_keeps_output_readable_through_a_held_handle() {
+    // Releasing the boundary drops the manager's entries, not the log a held handle still reads.
+    let manager = open().await;
+    let session = manager
+        .start(spec_argv("held", shell("echo held")))
+        .await
+        .unwrap();
+    session.wait().await.unwrap();
+    manager.close().await.unwrap();
+    assert!(manager.list().await.unwrap().is_empty());
+
+    let output = drain(session.as_ref()).await;
+    let printed = String::from_utf8(text(&output, SessionStream::Stdout)).unwrap();
+    assert!(
+        printed.contains("held"),
+        "a held handle lost the output the boundary closed over: {output:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_session_without_input_still_refuses_writes_as_unsupported_after_terminate() {
+    let manager = open().await;
+    let session = manager
+        .start(SessionSpec {
+            id: "quiet".to_owned(),
+            argv: idle(),
+            stdin: false,
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let before = session.write(b"early").await.unwrap_err();
+    assert_eq!(before.kind, ErrorKind::Unsupported, "{before:?}");
+    session.terminate().await.unwrap();
+
+    let after = session.write(b"late").await.unwrap_err();
+    assert_eq!(
+        after.kind,
+        ErrorKind::Unsupported,
+        "a session without an input side still has none after terminate: {after:?}"
+    );
+    assert_eq!(after.field.as_deref(), Some("stdin"));
+    assert!(after.message.contains("no input side"), "{after}");
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_local_session_can_be_closed() {
     let manager = open().await;
     let session = manager.start(spec_argv("sleep", idle())).await.unwrap();
@@ -769,6 +871,44 @@ mod processes {
 
     use super::*;
     use crate::sandbox::EnvPolicy;
+
+    #[tokio::test]
+    async fn a_terminated_session_whose_descendant_holds_a_pipe_marks_the_tail_lost() {
+        // A descendant inherited the write end, so the cancelled pump drains what is readable and
+        // then cannot reach EOF. That must be reported as a possibly lost tail, never as a clean
+        // end of output. The descendant writes a marker so the test terminates only after it is
+        // running and holding the pipe, rather than racing the shell's fork.
+        let manager = open().await;
+        let script = format!("echo early; (echo held; {} 5) & wait", program("sleep"));
+        let session = manager
+            .start(spec("held-tail", &["/bin/sh", "-c", &script]))
+            .await
+            .unwrap();
+
+        let mut cursor = 0;
+        let mut printed = Vec::new();
+        loop {
+            let page = session.read(cursor, 4096).await.unwrap();
+            cursor = page.next_seq;
+            printed.extend(page.chunks.iter().flat_map(|chunk| chunk.bytes.clone()));
+            let text = String::from_utf8_lossy(&printed);
+            if text.contains("early") && text.contains("held") {
+                break;
+            }
+        }
+        assert!(cursor > 0, "the child wrote output before termination");
+
+        session.terminate().await.unwrap();
+        let tail = session.read(cursor, 4096).await.unwrap();
+        assert!(tail.chunks.is_empty(), "{tail:?}");
+        assert!(tail.eof, "{tail:?}");
+        assert_eq!(
+            tail.tail_lost,
+            Some(cursor),
+            "cancellation with a descendant holding the pipe must mark the tail lost: {tail:?}"
+        );
+        manager.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn a_local_backend_can_enforce_an_environment_allow_list() {
@@ -1123,6 +1263,76 @@ mod processes {
         assert!(
             page.next_seq > dropped,
             "the drop is observable only if the cursor is past chunks that are gone: {page:?}"
+        );
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_cannot_raise_the_default_output_cap_to_unbounded() {
+        // The failure this guards: a boundary that leaves `max_output_bytes` unset has the host's
+        // one-mebibyte default, not an unlimited log; a session naming `u64::MAX` must be kept at the
+        // default rather than turning the host's memory into a property of the session.
+        let manager = open().await;
+        let session = manager
+            .start(SessionSpec {
+                options: ExecOptions {
+                    resources: Resources {
+                        max_output_bytes: Some(u64::MAX),
+                        ..Resources::default()
+                    },
+                    ..ExecOptions::default()
+                },
+                ..spec_argv(
+                    "huge-cap",
+                    vec![
+                        "/bin/sh".to_owned(),
+                        "-c".to_owned(),
+                        "i=0; while [ $i -lt 30000 ]; do echo 0123456789012345678901234567890123456789; \
+                         i=$((i+1)); done"
+                            .to_owned(),
+                    ],
+                )
+            })
+            .await
+            .unwrap();
+
+        let exit = session.wait().await.unwrap();
+        assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
+        assert_eq!(exit.code, Some(0), "{exit:?}");
+        let mut cursor = 0;
+        loop {
+            let page = session.read(cursor, 1 << 20).await.unwrap();
+            cursor = page.next_seq;
+            if page.eof {
+                break;
+            }
+        }
+        let mut cursor = 0;
+        let mut dropped_before = None;
+        let mut held = 0usize;
+        loop {
+            let page = session.read(cursor, 1 << 20).await.unwrap();
+            if dropped_before.is_none() {
+                dropped_before = page.dropped_before;
+            }
+            held += page
+                .chunks
+                .iter()
+                .map(|chunk| chunk.bytes.len())
+                .sum::<usize>();
+            cursor = page.next_seq;
+            if page.eof {
+                break;
+            }
+            assert!(cursor > 0, "a page that is not the end moves the cursor");
+        }
+        let Some(dropped) = dropped_before else {
+            panic!("the default cap dropped nothing from more than a mebibyte");
+        };
+        assert!(dropped > 0, "{dropped}");
+        assert!(
+            held <= 1024 * 1024,
+            "the log kept {held} bytes under the default one-mebibyte cap"
         );
         manager.close().await.unwrap();
     }

@@ -153,13 +153,29 @@ impl Bm25 {
             return Vec::new();
         }
 
+        // A query that repeats a term asks the index the same question several times, so the term's
+        // candidates are found once and its contribution is multiplied by how often it was written.
+        // The unique terms stay in first-seen order, which is the order their contributions accumulate
+        // in and therefore part of the score's tie behaviour.
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        let mut unique: Vec<&str> = Vec::new();
+        for term in &terms {
+            if let Some(count) = counts.get_mut(term.as_str()) {
+                *count += 1;
+            } else {
+                counts.insert(term.as_str(), 1);
+                unique.push(term.as_str());
+            }
+        }
+
         let mut scores = vec![0.0_f64; self.name_lengths.len()];
         // Per document, the best hit in each field: the frequency and the term that produced it. The
         // term is kept because it selects the inverse document frequency, and a prefix borrows a
         // document rather than defining the question.
         let mut best: HashMap<u32, Hits> = HashMap::new();
 
-        for term in &terms {
+        for term in unique {
+            let repetitions = counts[term] as f64;
             best.clear();
             let candidates = self.candidates(term);
             if candidates.is_empty() {
@@ -179,7 +195,8 @@ impl Bm25 {
                             self.name_lengths[index],
                             self.average_name,
                             id,
-                        );
+                        )
+                        * repetitions;
                 }
                 for &(document, frequency) in &self.description_postings[id as usize] {
                     let index = document as usize;
@@ -188,7 +205,7 @@ impl Bm25 {
                         self.description_lengths[index],
                         self.average_description,
                         id,
-                    );
+                    ) * repetitions;
                 }
                 continue;
             }
@@ -215,7 +232,8 @@ impl Bm25 {
                             self.average_name,
                             hit.term,
                         )
-                        * hit.weight;
+                        * hit.weight
+                        * repetitions;
                 }
                 if let Some(hit) = &hits.description {
                     scores[index] += self.saturate(
@@ -223,7 +241,8 @@ impl Bm25 {
                         self.description_lengths[index],
                         self.average_description,
                         hit.term,
-                    ) * hit.weight;
+                    ) * hit.weight
+                        * repetitions;
                 }
             }
         }
@@ -634,6 +653,117 @@ mod tests {
     }
 
     #[test]
+    fn repeating_a_query_term_multiplies_its_contribution() {
+        let documents = [
+            Document {
+                name: "cat",
+                description: "cat dog",
+            },
+            Document {
+                name: "dog",
+                description: "cat",
+            },
+            Document {
+                name: "bird",
+                description: "pet",
+            },
+        ];
+        let bm25 = Bm25::new(documents);
+        let scores = |query: &str| -> HashMap<usize, f64> {
+            bm25.rank_with_scores(query).into_iter().collect()
+        };
+
+        let once_cat = scores("cat");
+        let once_dog = scores("dog");
+        let repeated = scores("cat cat dog");
+        assert_eq!(repeated.len(), 2, "the bird matches neither term");
+        for index in 0..documents.len() {
+            let expected = 2.0 * once_cat.get(&index).copied().unwrap_or(0.0)
+                + once_dog.get(&index).copied().unwrap_or(0.0);
+            match repeated.get(&index) {
+                Some(actual) => assert!(
+                    (actual - expected).abs() < 1e-9,
+                    "document {index}: scored {actual}, expected {expected}"
+                ),
+                None => assert_eq!(expected, 0.0, "document {index} should have scored"),
+            }
+        }
+
+        let same_order: Vec<usize> = bm25
+            .rank_with_scores("cat cat dog")
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        let another_order: Vec<usize> = bm25
+            .rank_with_scores("cat dog cat")
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            another_order, same_order,
+            "the same term counts rank the same wherever they were written"
+        );
+        assert_eq!(
+            scores("cat dog cat"),
+            repeated,
+            "the same counts score the same wherever they were written"
+        );
+    }
+
+    #[test]
+    fn repeating_a_prefixed_query_term_weighs_like_its_contribution() {
+        let documents = [
+            Document {
+                name: "webfetch",
+                description: "download a page",
+            },
+            Document {
+                name: "webhook",
+                description: "receive an event",
+            },
+        ];
+        let bm25 = Bm25::new(documents);
+        let once: HashMap<usize, f64> = bm25.rank_with_scores("webf").into_iter().collect();
+        let twice: HashMap<usize, f64> = bm25.rank_with_scores("webf webf").into_iter().collect();
+        assert_eq!(twice.len(), once.len());
+        for (index, single) in once {
+            let doubled = twice.get(&index).copied().unwrap_or(0.0);
+            assert!(
+                (doubled - 2.0 * single).abs() < 1e-9,
+                "document {index}: scored {doubled}, expected {}",
+                2.0 * single
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_run_of_repeated_terms_takes_one_query_step() {
+        let documents = [Document {
+            name: "alpha",
+            description: "ordinary words",
+        }];
+        let bm25 = Bm25::new(documents);
+        let once = bm25.rank_with_scores("alpha");
+        let before = FAST_PATH.with(std::cell::Cell::get);
+        let repeated = bm25.rank_with_scores(&"alpha ".repeat(10_000));
+        let after = FAST_PATH.with(std::cell::Cell::get);
+
+        assert_eq!(
+            after - before,
+            1,
+            "a repeated query term is scanned once, not once per occurrence"
+        );
+        assert_eq!(repeated.len(), 1, "the document still matches");
+        assert_eq!(repeated[0].0, 0);
+        let expected = once[0].1 * 10_000.0;
+        assert!(
+            (repeated[0].1 - expected).abs() <= expected.abs() * 1e-12,
+            "scored {}, expected {expected}",
+            repeated[0].1
+        );
+    }
+
+    #[test]
     fn a_prefix_tie_does_not_depend_on_hash_order() {
         // Two indexed terms of equal frequency under one prefix, with different document frequencies.
         // The winner picks the idf, so resolving the tie by hash order gives one catalogue two
@@ -865,6 +995,7 @@ mod differential {
             "web".to_owned(),
             "webf".to_owned(),
             "data".to_owned(),
+            "web web data".to_owned(),
             "表格".to_owned(),
             "missing".to_owned(),
             String::new(),

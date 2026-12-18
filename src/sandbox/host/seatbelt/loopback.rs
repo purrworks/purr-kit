@@ -10,15 +10,22 @@
 //! this module supplies is the port a seatbelt sandbox reaches them on.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::super::proxy::{ProxyConfig, serve, token};
 use super::super::supervisor::managed::Guard;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::NetPolicy;
+
+/// How many connections one boundary's loopback proxy serves at once.
+const MAX_CONNECTIONS: usize = 64;
+
+/// How long the accept loop pauses after refusing a connection over the cap, so a flood cannot spin.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
 
 /// A proxy on loopback, and the one port its boundary's profile names.
 pub(super) struct Loopback {
@@ -34,6 +41,11 @@ impl Loopback {
     /// The port is chosen by the kernel so two boundaries can run at once, and it is reported so the
     /// profile can allow exactly that address.
     pub(super) async fn start(net: &NetPolicy) -> Result<Self> {
+        Self::start_bounded(net, MAX_CONNECTIONS).await
+    }
+
+    /// Bind loopback and start answering, with an explicit connection cap for the accept loop.
+    async fn start_bounded(net: &NetPolicy, limit: usize) -> Result<Self> {
         let config = Arc::new(ProxyConfig::new(net)?);
         let token = token()?;
         let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
@@ -58,7 +70,8 @@ impl Loopback {
         };
         let url = format!("http://{token}@127.0.0.1:{port}");
         let (stop, halted) = watch::channel(false);
-        let task = tokio::spawn(accept(listener, config, token, halted));
+        let limit = Arc::new(Semaphore::new(limit));
+        let task = tokio::spawn(accept(listener, config, token, halted, limit));
         Ok(Self {
             port,
             url,
@@ -99,12 +112,22 @@ impl Guard for Loopback {
     }
 }
 
+/// Wait out the accept backoff unless the boundary stops first; answers whether to stop.
+async fn backoff(halted: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        biased;
+        _ = halted.changed() => true,
+        _ = tokio::time::sleep(ACCEPT_BACKOFF) => false,
+    }
+}
+
 /// Accept connections until the boundary is closed.
 async fn accept(
     listener: TcpListener,
     config: Arc<ProxyConfig>,
     token: Arc<str>,
     mut halted: watch::Receiver<bool>,
+    limit: Arc<Semaphore>,
 ) {
     let mut connections = JoinSet::new();
     loop {
@@ -119,15 +142,27 @@ async fn accept(
                 // One connection's failure — a descriptor limit, a peer that vanished before
                 // accept returned — must not end the boundary's listener. A short pause keeps a
                 // permanently broken listener from spinning, while a stop still wakes the select.
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                if backoff(&mut halted).await {
+                    break;
+                }
                 continue;
             }
         };
         while connections.try_join_next().is_some() {}
+        let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
+            // At the cap: close the accepted socket and wait briefly before accepting again, so a
+            // flood cannot spin this loop; the stop signal still ends it at once.
+            drop(stream);
+            if backoff(&mut halted).await {
+                break;
+            }
+            continue;
+        };
         let config = Arc::clone(&config);
         let token = Arc::clone(&token);
         let mut halted = halted.clone();
         connections.spawn(async move {
+            let _permit = permit;
             if *halted.borrow_and_update() {
                 return;
             }
@@ -146,11 +181,16 @@ mod tests {
         clippy::unwrap_used,
         reason = "a test asserts, so a panic is how it reports the failure"
     )]
+    #![expect(
+        clippy::expect_used,
+        reason = "a deadline that expires is the failure the test is looking for, so it is a panic too"
+    )]
 
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
     use tokio::time::timeout;
 
     use super::super::super::proxy::basic_credential;
@@ -246,6 +286,63 @@ mod tests {
             proxy.url(),
             format!("http://{token}@127.0.0.1:{}", proxy.port())
         );
+    }
+
+    #[tokio::test]
+    async fn connections_past_the_cap_are_refused_without_blocking_shutdown() {
+        let origin = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let reached = Arc::new(Notify::new());
+        let origin_task = tokio::spawn({
+            let reached = Arc::clone(&reached);
+            async move {
+                let (_stream, _) = origin.accept().await.unwrap();
+                reached.notify_one();
+                // Keep the forwarded request open so the proxy's connection task keeps its permit.
+                std::future::pending::<()>().await;
+            }
+        });
+        let proxy = Loopback::start_bounded(&policy(&[&format!("127.0.0.1:{origin_port}")]), 1)
+            .await
+            .unwrap();
+
+        let credential = format!("Basic {}", basic_credential(&url_token(&proxy)));
+        let mut held = TcpStream::connect(("127.0.0.1", proxy.port()))
+            .await
+            .unwrap();
+        let head = format!(
+            "GET http://127.0.0.1:{origin_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\
+             Proxy-Authorization: {credential}\r\n\r\n"
+        );
+        held.write_all(head.as_bytes()).await.unwrap();
+        timeout(Duration::from_secs(5), reached.notified())
+            .await
+            .expect("the first connection was not forwarded");
+
+        // The only permit is held by the forwarded connection, so the next one is accepted and closed
+        // rather than spawned.
+        let mut refused = TcpStream::connect(("127.0.0.1", proxy.port()))
+            .await
+            .unwrap();
+        let mut byte = [0u8; 1];
+        match timeout(Duration::from_secs(2), refused.read(&mut byte))
+            .await
+            .expect("a connection over the cap stayed open")
+        {
+            Ok(0) | Err(_) => {}
+            Ok(read) => panic!("a connection over the cap received {read} byte(s)"),
+        }
+
+        // Stopping reaches the accept loop and drops the live task without waiting on its permit.
+        proxy.stop();
+        match timeout(Duration::from_secs(2), held.read(&mut byte))
+            .await
+            .expect("stopping a saturated proxy hung")
+        {
+            Ok(0) | Err(_) => {}
+            Ok(read) => panic!("a stopped proxy relayed {read} byte(s)"),
+        }
+        origin_task.abort();
     }
 
     #[test]

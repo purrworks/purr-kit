@@ -260,6 +260,13 @@ impl Assembler {
             }
             "content_block_delta" => {
                 let index = index_of(&event)?;
+                if self.closed.contains(&index) {
+                    return Err(Error::new(
+                        ErrorKind::Unusable,
+                        "a fragment arrived for a block that already closed",
+                    )
+                    .at(format!("content[{index}]")));
+                }
                 let delta = &event["delta"];
                 match delta["type"].as_str().unwrap_or_default() {
                     "text_delta" => {
@@ -472,6 +479,13 @@ impl Assembler {
                         .at(format!("content[{index}]"))
                     })?
                 };
+                if !arguments.is_object() {
+                    return Err(Error::new(
+                        ErrorKind::Unusable,
+                        "a tool call's arguments are not a JSON object",
+                    )
+                    .at(format!("content[{index}]")));
+                }
                 *input = Some(arguments);
                 true
             }

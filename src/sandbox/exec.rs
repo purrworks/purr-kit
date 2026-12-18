@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+/// The output cap a host keeps when neither a boundary nor a call declares one.
+///
+/// `Resources::max_output_bytes = None` means this ceiling, never unbounded; the supervisor's log
+/// applies the same value so the configuration and the kept output agree.
+pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
+
 /// How a command may be run.
 ///
 /// The ceiling, not the request: a call may ask for a shorter timeout through
@@ -66,7 +72,9 @@ pub struct Resources {
     pub disk_bytes: Option<u64>,
     /// Cap on the output one session keeps, both streams together.
     ///
-    /// `None` leaves the host's own default in place, and `Some(0)` asks for no history: every older
+    /// `None` means the host's default output cap — one mebibyte — rather than unbounded, so a call
+    /// cannot raise the ceiling by naming a larger number; the cap in force is the smaller of the
+    /// effective boundary ceiling and the call's request. `Some(0)` asks for no history: every older
     /// chunk is dropped, though the newest chunk is still kept because a page has to carry the output
     /// that arrived. A zero here is a measurement rather than the absence of one, unlike the ceilings
     /// above, because the type already says which is which.
@@ -75,10 +83,21 @@ pub struct Resources {
 }
 
 impl Resources {
+    /// The output cap in force when no explicit one is declared: the host's default.
+    pub(crate) fn effective_max_output_bytes(&self) -> u64 {
+        self.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES)
+    }
+
     /// The effective caps for one call: the ceiling, lowered by what the call
     /// asked for. A call may ask for **less**; asking for more gets the ceiling.
+    ///
+    /// The returned `max_output_bytes` is always explicit: an undeclared ceiling is the host's
+    /// default output cap, and an undeclared call inherits the effective ceiling rather than asking
+    /// for no limit.
     #[must_use]
     pub fn narrowed_to(&self, call: &Self) -> Self {
+        let output_ceiling = self.effective_max_output_bytes();
+        let output_asked = call.max_output_bytes.unwrap_or(output_ceiling);
         Self {
             cpu_millicores: if call.cpu_millicores == 0 {
                 self.cpu_millicores
@@ -89,8 +108,30 @@ impl Resources {
             },
             memory_bytes: lower(self.memory_bytes, call.memory_bytes),
             disk_bytes: lower(self.disk_bytes, call.disk_bytes),
-            max_output_bytes: lower(self.max_output_bytes, call.max_output_bytes),
+            max_output_bytes: Some(output_ceiling.min(output_asked)),
         }
+    }
+
+    /// Whether `next` asks for no more than `self` on every cap.
+    ///
+    /// `None` for `max_output_bytes` is the host default rather than unbounded, so a boundary that
+    /// leaves it unset cannot be widened by a session naming an enormous value; the other ceilings
+    /// keep their absence-is-unbounded meaning.
+    pub(super) fn narrows_to(&self, next: &Self) -> bool {
+        let cpu_narrows = match (self.cpu_millicores, next.cpu_millicores) {
+            (0, _) => true,
+            (_, 0) => false,
+            (ceiling, asked) => asked <= ceiling,
+        };
+        let lower_narrows = |ceiling: Option<u64>, asked: Option<u64>| match (ceiling, asked) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(ceiling), Some(asked)) => asked <= ceiling,
+        };
+        cpu_narrows
+            && lower_narrows(self.memory_bytes, next.memory_bytes)
+            && lower_narrows(self.disk_bytes, next.disk_bytes)
+            && next.effective_max_output_bytes() <= self.effective_max_output_bytes()
     }
 }
 

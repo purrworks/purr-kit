@@ -44,7 +44,7 @@ use hyper::http::request::Parts;
 use hyper::service::service_fn;
 use hyper::upgrade::OnUpgrade;
 use hyper::{Method, Request, Response, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -57,6 +57,13 @@ const HEADER_LIMIT: usize = 64 * 1024;
 
 /// How long a dial may take before it is a failure rather than a parked task.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a client may take to finish sending its request head.
+///
+/// A client that sends less than a full head and then parks would otherwise hold a task and a
+/// descriptor for as long as it stays connected; hyper enforces this only when a timer is installed
+/// beside it, which `serve` does.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most of a request body this proxy holds.
 ///
@@ -294,6 +301,19 @@ pub(in crate::sandbox::host) async fn serve(
     config: Arc<ProxyConfig>,
     token: Arc<str>,
 ) -> io::Result<()> {
+    serve_with_header_timeout(client, config, token, HEADER_READ_TIMEOUT).await
+}
+
+/// Serve one connection with an explicit request-head deadline.
+///
+/// `serve` passes the production ten-second limit; naming the deadline in the signature keeps the
+/// timeout testable without holding a test open for ten seconds.
+pub(in crate::sandbox::host) async fn serve_with_header_timeout(
+    client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    config: Arc<ProxyConfig>,
+    token: Arc<str>,
+    header_read_timeout: Duration,
+) -> io::Result<()> {
     let (tunnels, pending) = mpsc::channel::<Tunnel>(1);
     let service = service_fn(move |request: Request<Incoming>| {
         let config = Arc::clone(&config);
@@ -312,6 +332,10 @@ pub(in crate::sandbox::host) async fn serve(
         // to write, which a caller sees as a connection closed with nothing in it.
         .half_close(true)
         .max_header_size(HEADER_LIMIT)
+        // hyper needs a timer for a configured header timeout, and panics at `serve_connection`
+        // without one; the timeout is what stops an idle client from parking here forever.
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout)
         .serve_connection(TokioIo::new(client), service)
         // A `CONNECT` ends by handing the socket over rather than by answering twice, and this is
         // what leaves it upgraded for the tunnel to take.
@@ -368,7 +392,22 @@ fn carries_token(headers: &HeaderMap, token: &str) -> bool {
     let Some((scheme, credentials)) = value.split_once(' ') else {
         return false;
     };
-    scheme.eq_ignore_ascii_case("basic") && credentials.trim() == basic_credential(token)
+    scheme.eq_ignore_ascii_case("basic") && same_token(credentials.trim(), &basic_credential(token))
+}
+
+/// Compare the bytes in full, folding the difference rather than leaving early, so the time taken
+/// does not say where the first wrong byte is. Lengths still have to match before there is anything
+/// to compare, which is a fact about the token rather than about the comparison.
+fn same_token(presented: &str, expected: &str) -> bool {
+    let (presented, expected) = (presented.as_bytes(), expected.as_bytes());
+    if presented.len() != expected.len() {
+        return false;
+    }
+    presented
+        .iter()
+        .zip(expected)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0
 }
 
 /// Sixteen bytes from the kernel's randomness, as hex.
@@ -702,6 +741,17 @@ fn path_of(uri: &Uri) -> String {
     }
 }
 
+/// The headers named by `Connection`, each of which is hop-by-hop whatever its name says.
+fn connection_named(headers: &HeaderMap) -> Vec<HeaderName> {
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|list| list.split(','))
+        .filter_map(|token| token.trim().parse().ok())
+        .collect()
+}
+
 /// The request the next hop reads: this proxy's framing, and the client's method and headers
 /// otherwise.
 fn forwarded(
@@ -712,14 +762,7 @@ fn forwarded(
 ) -> io::Result<Request<Full<Bytes>>> {
     // A header the client named in `Connection` is hop-by-hop whatever its name says, so it is
     // collected here rather than trusted to be one of the names below.
-    let named: Vec<HeaderName> = parts
-        .headers
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|list| list.split(','))
-        .filter_map(|token| token.trim().parse().ok())
-        .collect();
+    let named = connection_named(&parts.headers);
     let mut headers = HeaderMap::new();
     for (name, value) in &parts.headers {
         if !hop(name) && !framed(name) && !named.contains(name) {
@@ -777,12 +820,14 @@ fn framed(name: &HeaderName) -> bool {
 /// Passes an answer through: its status, its headers, and a body that streams as it arrives.
 fn relayed(response: Response<Incoming>, connection: Carried) -> Response<Reply> {
     let (parts, body) = response.into_parts();
+    let named = connection_named(&parts.headers);
     let mut answer = Response::new(Reply::Relayed(Relayed { body, connection }));
     *answer.status_mut() = parts.status;
     for (name, value) in &parts.headers {
-        // Everything the connection describes goes, except the length: hyper relays the body the
-        // origin declared, and a `HEAD` answer is nothing but that header.
-        if !hop(name) {
+        // Everything the connection describes goes, including the headers named in `Connection`,
+        // except the length: hyper relays the body the origin declared, and a `HEAD` answer is
+        // nothing but that header.
+        if !hop(name) && !named.contains(name) {
             answer.headers_mut().append(name.clone(), value.clone());
         }
     }
@@ -996,10 +1041,9 @@ pub(super) fn head_end(buffer: &[u8]) -> Option<usize> {
         })
 }
 
-// Transport-neutral, but gated as it arrived: the shared half's tests run in the bwrap suite, and a
-// seatbelt-only build carries none of them.
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-#[cfg(test)]
+// Transport-neutral, and the proxy module exists only where a host that reaches it compiles; a
+// Unix pair or socket keeps the fixtures to those Unix platforms.
+#[cfg(all(test, unix))]
 mod tests {
     #![expect(
         clippy::unwrap_used,
@@ -1169,11 +1213,63 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn a_response_connection_header_hides_the_headers_it_names() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_until(&mut socket, b"\r\n\r\n").await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close, X-Hop\r\nX-Hop: secret\r\nX-Keep: yes\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+        });
+        let config = Arc::new(
+            ProxyConfig::new(&policy(
+                NetMode::AllowList,
+                &["127.0.0.1"],
+                Vec::new(),
+                None,
+            ))
+            .unwrap(),
+        );
+        let (mut client, task) = serve_with(config).await;
+        let credential = basic_credential(TOKEN);
+        let head = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: Basic {credential}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        let head = String::from_utf8_lossy(&response).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200 "), "{head}");
+        assert!(
+            !head.contains("\r\nx-hop:"),
+            "the origin named X-Hop as hop-by-hop: {head}"
+        );
+        assert!(
+            head.contains("\r\nx-keep: yes"),
+            "an ordinary response header was dropped: {head}"
+        );
+        origin.await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
     #[test]
     fn a_basic_credential_is_the_token_and_an_empty_password() {
         // The vector is RFC 4648's, so the encoder is pinned by something other than itself.
         assert_eq!(basic_credential("abc"), "YWJjOg==");
         assert_eq!(basic_credential("ab"), "YWI6");
+    }
+
+    #[test]
+    fn a_token_comparison_folds_every_byte() {
+        assert!(same_token("abcdef", "abcdef"));
+        assert!(!same_token("abcdef", "abcdeg"));
+        assert!(!same_token("abcde", "abcdef"));
+        assert!(!same_token("abcdef", "abcde"));
     }
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -1215,6 +1311,23 @@ mod tests {
         assert!(
             response.starts_with(b"HTTP/1.1 401 "),
             "an unauthorized request must be refused before the policy answers: {}",
+            String::from_utf8_lossy(&response)
+        );
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_transport_with_a_token_refuses_the_wrong_one() {
+        let (mut client, task) = serve_with_token(TOKEN).await;
+        let credential = basic_credential("ffffffffffffffffffffffffffffffff");
+        let head = format!(
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {credential}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 401 "),
+            "a wrong credential must be refused: {}",
             String::from_utf8_lossy(&response)
         );
         task.await.unwrap().unwrap();
@@ -1286,5 +1399,64 @@ mod tests {
         // The refusal is also a failure of the connection, so a host that logs `serve`'s result
         // sees a head it could not parse rather than a request it answered.
         assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_half_head_is_closed_at_the_header_timeout_and_a_full_head_is_answered() {
+        assert_eq!(
+            HEADER_READ_TIMEOUT,
+            Duration::from_secs(10),
+            "the production header deadline is the documented ten seconds"
+        );
+        let short = Duration::from_millis(100);
+        let config = allowed("other.test");
+
+        // A connection that sends less than a full head must be closed once its deadline passes
+        // rather than holding a task and descriptor forever.
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(serve_with_header_timeout(
+            server,
+            Arc::clone(&config),
+            Arc::from(TOKEN),
+            short,
+        ));
+        client
+            .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n")
+            .await
+            .unwrap();
+        let mut chunk = [0u8; 64];
+        match timeout(Duration::from_secs(2), client.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(read)) => panic!(
+                "a partial head was answered instead of timed out: {}",
+                String::from_utf8_lossy(&chunk[..read])
+            ),
+            Err(_) => panic!("a partial request head stayed open past the header timeout"),
+        }
+        assert!(
+            task.await.unwrap().is_err(),
+            "the timed-out connection reports its failure"
+        );
+
+        // A head that arrives whole inside the same deadline still gets the policy's answer.
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(serve_with_header_timeout(
+            server,
+            config,
+            Arc::from(TOKEN),
+            short,
+        ));
+        let credential = basic_credential(TOKEN);
+        let head = format!(
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {credential}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 403 "),
+            "a complete head inside the deadline is answered by the policy: {}",
+            String::from_utf8_lossy(&response)
+        );
+        task.await.unwrap().unwrap();
     }
 }

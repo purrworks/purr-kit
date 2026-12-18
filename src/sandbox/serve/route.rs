@@ -74,41 +74,41 @@ pub(super) async fn answer<B: Backend + 'static>(
             }
             close_boundary(id, state, &identity).await
         }
-        Route::Sessions => {
+        Route::Sessions(boundary) => {
             if request.method() != Method::POST {
                 return method_not_allowed(&path, "POST");
             }
-            start_session(request, state, &identity).await
+            start_session(boundary, request, state, &identity).await
         }
-        Route::Input(id) => {
+        Route::Input(boundary, id) => {
             if request.method() != Method::POST {
                 return method_not_allowed(&path, "POST");
             }
-            session_input(id, request, state, &identity).await
+            session_input(boundary, id, request, state, &identity).await
         }
-        Route::InputClose(id) => {
+        Route::InputClose(boundary, id) => {
             if request.method() != Method::POST {
                 return method_not_allowed(&path, "POST");
             }
-            session_input_close(id, state, &identity).await
+            session_input_close(boundary, id, state, &identity).await
         }
-        Route::Output(id) => {
+        Route::Output(boundary, id) => {
             if request.method() != Method::GET {
                 return method_not_allowed(&path, "GET");
             }
-            session_output(id, &query, state, &identity).await
+            session_output(boundary, id, &query, state, &identity).await
         }
-        Route::Terminate(id) => {
+        Route::Terminate(boundary, id) => {
             if request.method() != Method::POST {
                 return method_not_allowed(&path, "POST");
             }
-            session_terminate(id, state, &identity).await
+            session_terminate(boundary, id, state, &identity).await
         }
-        Route::Session(id) => {
+        Route::Session(boundary, id) => {
             if request.method() == Method::GET {
-                session_state(id, state, &identity).await
+                session_state(boundary, id, state, &identity).await
             } else if request.method() == Method::DELETE {
-                close_session(id, state, &identity).await
+                close_session(boundary, id, state, &identity).await
             } else {
                 method_not_allowed(&path, "GET, DELETE")
             }
@@ -122,18 +122,18 @@ enum Route<'a> {
     Capabilities,
     Boundaries,
     Boundary(&'a str),
-    Sessions,
-    Input(&'a str),
-    InputClose(&'a str),
-    Output(&'a str),
-    Terminate(&'a str),
-    Session(&'a str),
+    Sessions(&'a str),
+    Input(&'a str, &'a str),
+    InputClose(&'a str, &'a str),
+    Output(&'a str, &'a str),
+    Terminate(&'a str, &'a str),
+    Session(&'a str, &'a str),
 }
 
 impl<'a> Route<'a> {
     fn parse(path: &'a str) -> Option<Self> {
         // One leading and one trailing slash are allowed; an empty segment inside the path is not
-        // collapsed away, because `/v1//sessions` names no route this endpoint answers.
+        // collapsed away, because `/v1/boundaries//sessions` names no route this endpoint answers.
         let path = path.strip_prefix('/').unwrap_or(path);
         let path = path.strip_suffix('/').unwrap_or(path);
         if path.is_empty() {
@@ -151,12 +151,22 @@ impl<'a> Route<'a> {
             ["v1", "capabilities"] => Self::Capabilities,
             ["v1", "boundaries"] => Self::Boundaries,
             ["v1", "boundaries", id] => Self::Boundary(id),
-            ["v1", "sessions"] => Self::Sessions,
-            ["v1", "sessions", id, "input"] => Self::Input(id),
-            ["v1", "sessions", id, "input", "close"] => Self::InputClose(id),
-            ["v1", "sessions", id, "output"] => Self::Output(id),
-            ["v1", "sessions", id, "terminate"] => Self::Terminate(id),
-            ["v1", "sessions", id] => Self::Session(id),
+            ["v1", "boundaries", boundary, "sessions"] => Self::Sessions(boundary),
+            ["v1", "boundaries", boundary, "sessions", id, "input"] => Self::Input(boundary, id),
+            [
+                "v1",
+                "boundaries",
+                boundary,
+                "sessions",
+                id,
+                "input",
+                "close",
+            ] => Self::InputClose(boundary, id),
+            ["v1", "boundaries", boundary, "sessions", id, "output"] => Self::Output(boundary, id),
+            ["v1", "boundaries", boundary, "sessions", id, "terminate"] => {
+                Self::Terminate(boundary, id)
+            }
+            ["v1", "boundaries", boundary, "sessions", id] => Self::Session(boundary, id),
             _ => return None,
         })
     }
@@ -285,7 +295,7 @@ async fn close_boundary<B: Backend + 'static>(
         }
         let boundary = entry.remove();
         let mut sessions = state.sessions.lock().await;
-        sessions.retain(|_, served| served.boundary != id);
+        sessions.retain(|_, served| served.boundary.as_str() != id);
         boundary
     };
     match boundary.manager.close().await {
@@ -295,20 +305,21 @@ async fn close_boundary<B: Backend + 'static>(
 }
 
 async fn start_session<B: Backend + 'static>(
+    boundary: &str,
     request: Request<Incoming>,
     state: Arc<State<B>>,
     identity: &Identity,
 ) -> Response<Full<Bytes>> {
-    let SessionRequest { boundary, mut spec } = match decode(request).await {
+    let SessionRequest { mut spec } = match decode(request).await {
         Ok(value) => value,
         Err(refusal) => return refusal.response(),
     };
     let (manager, confine) = {
         let boundaries = state.boundaries.lock().await;
-        let Some(open) = boundaries.get(&boundary) else {
-            return failure(&not_found_boundary_at(&boundary, "boundary"));
+        let Some(open) = boundaries.get(boundary) else {
+            return failure(&not_found_boundary_at(boundary, "boundary"));
         };
-        if let Err(error) = check_owner(open, identity, &boundary) {
+        if let Err(error) = check_owner(open, identity, boundary) {
             return failure(&error);
         }
         (Arc::clone(&open.manager), open.confine.clone())
@@ -363,11 +374,14 @@ async fn start_session<B: Backend + 'static>(
     // before it starts the next one, so a caller that retries under the same id must not be refused
     // here for a session that is already over.
     let replaced = !boundaries
-        .get(&boundary)
+        .get(boundary)
         .is_some_and(|open| Arc::ptr_eq(&open.manager, &manager));
+    // The watcher records an ending asynchronously, so its slot can still be empty just after the
+    // process ended. Ask the session's own `wait` whether the exit is already known instead of
+    // refusing a new session for an id the manager has already accepted as free.
     let taken = sessions
         .get(&id)
-        .is_some_and(|open| open.ending().is_none());
+        .is_some_and(|open| open.ending().is_none() && !has_ended(open.session.as_ref()));
     if replaced || taken {
         drop(sessions);
         drop(boundaries);
@@ -391,7 +405,7 @@ async fn start_session<B: Backend + 'static>(
     sessions.insert(
         id.clone(),
         Served {
-            boundary,
+            boundary: boundary.to_owned(),
             owner: identity.clone(),
             manager: Arc::clone(&manager),
             session: Arc::clone(&session),
@@ -406,15 +420,16 @@ async fn start_session<B: Backend + 'static>(
 }
 
 async fn session_input<B: Backend + 'static>(
+    boundary: &str,
     id: &str,
     request: Request<Incoming>,
     state: Arc<State<B>>,
     identity: &Identity,
 ) -> Response<Full<Bytes>> {
-    let Some(found) = find(&state, id).await else {
-        return not_found_session(id);
+    let Some(found) = find(&state, boundary, id).await else {
+        return not_found_session(boundary, id);
     };
-    if let Err(error) = owns(&state, &found, identity).await {
+    if let Err(error) = owns(&state, &found, boundary, identity).await {
         return failure(&error);
     }
     let bytes = match read_body(request).await {
@@ -428,14 +443,15 @@ async fn session_input<B: Backend + 'static>(
 }
 
 async fn session_input_close<B: Backend + 'static>(
+    boundary: &str,
     id: &str,
     state: Arc<State<B>>,
     identity: &Identity,
 ) -> Response<Full<Bytes>> {
-    let Some(found) = find(&state, id).await else {
-        return not_found_session(id);
+    let Some(found) = find(&state, boundary, id).await else {
+        return not_found_session(boundary, id);
     };
-    if let Err(error) = owns(&state, &found, identity).await {
+    if let Err(error) = owns(&state, &found, boundary, identity).await {
         return failure(&error);
     }
     match found.session.close_input().await {
@@ -445,15 +461,16 @@ async fn session_input_close<B: Backend + 'static>(
 }
 
 async fn session_output<B: Backend + 'static>(
+    boundary: &str,
     id: &str,
     query: &str,
     state: Arc<State<B>>,
     identity: &Identity,
 ) -> Response<Full<Bytes>> {
-    let Some(found) = find(&state, id).await else {
-        return not_found_session(id);
+    let Some(found) = find(&state, boundary, id).await else {
+        return not_found_session(boundary, id);
     };
-    if let Err(error) = owns(&state, &found, identity).await {
+    if let Err(error) = owns(&state, &found, boundary, identity).await {
         return failure(&error);
     }
     let after = match number(query, "after") {
@@ -474,14 +491,15 @@ async fn session_output<B: Backend + 'static>(
 }
 
 async fn session_terminate<B: Backend + 'static>(
+    boundary: &str,
     id: &str,
     state: Arc<State<B>>,
     identity: &Identity,
 ) -> Response<Full<Bytes>> {
-    let Some(found) = find(&state, id).await else {
-        return not_found_session(id);
+    let Some(found) = find(&state, boundary, id).await else {
+        return not_found_session(boundary, id);
     };
-    if let Err(error) = owns(&state, &found, identity).await {
+    if let Err(error) = owns(&state, &found, boundary, identity).await {
         return failure(&error);
     }
     match found.session.terminate().await {
@@ -491,14 +509,15 @@ async fn session_terminate<B: Backend + 'static>(
 }
 
 async fn session_state<B: Backend + 'static>(
+    boundary: &str,
     id: &str,
     state: Arc<State<B>>,
     identity: &Identity,
 ) -> Response<Full<Bytes>> {
-    let Some(found) = find(&state, id).await else {
-        return not_found_session(id);
+    let Some(found) = find(&state, boundary, id).await else {
+        return not_found_session(boundary, id);
     };
-    if let Err(error) = owns(&state, &found, identity).await {
+    if let Err(error) = owns(&state, &found, boundary, identity).await {
         return failure(&error);
     }
     let (running, exit, failure) = match found.ending {
@@ -523,23 +542,24 @@ async fn session_state<B: Backend + 'static>(
 }
 
 async fn close_session<B: Backend + 'static>(
+    boundary: &str,
     id: &str,
     state: Arc<State<B>>,
     identity: &Identity,
 ) -> Response<Full<Bytes>> {
-    let Some(found) = find(&state, id).await else {
-        return not_found_session(id);
+    let Some(found) = find(&state, boundary, id).await else {
+        return not_found_session(boundary, id);
     };
-    if let Err(error) = owns(&state, &found, identity).await {
+    if let Err(error) = owns(&state, &found, boundary, identity).await {
         return failure(&error);
     }
     let session = found.session;
     match session.close().await {
         Ok(()) => {
-            // Removed only when the id still names this session: closing is awaited, and an id whose
-            // session ended is free again, so a start can have replaced this one while the close was
-            // in flight. Removing by id alone would then drop the newcomer's handle and leave its
-            // process running with nothing that could end it.
+            // Removed only when the key still names this session: closing is awaited, and an id
+            // whose session ended is free again, so a start can have replaced this one while the
+            // close was in flight. Removing by id alone would then drop the newcomer's handle and
+            // leave its process running with nothing that could end it.
             let mut sessions = state.sessions.lock().await;
             if sessions
                 .get(id)
@@ -573,9 +593,14 @@ struct Found {
     ending: Option<Ending>,
 }
 
-async fn find<B: Backend + 'static>(state: &State<B>, id: &str) -> Option<Found> {
+async fn find<B: Backend + 'static>(state: &State<B>, boundary: &str, id: &str) -> Option<Found> {
     let sessions = state.sessions.lock().await;
     let served = sessions.get(id)?;
+    // The boundary in the route is part of the address: an id reused by another boundary must not
+    // resolve through an old boundary's path, even for the same identity.
+    if served.boundary.as_str() != boundary {
+        return None;
+    }
     Some(Found {
         session: Arc::clone(&served.session),
         boundary: served.boundary.clone(),
@@ -598,18 +623,24 @@ fn check_owner(boundary: &Boundary, identity: &Identity, id: &str) -> Result<()>
     Err(Error::denied(format!("boundary {id:?} was opened by another identity")).at("id"))
 }
 
-/// Whether `identity` may act on a session, according to the authority stamped at registration.
+/// Whether `identity` may act on a session through `boundary`, according to the authority stamped
+/// at registration.
 ///
 /// The boundary id is reusable, so ownership read through it after `find` is a race: a close
 /// followed by another identity opening the same id would authorize the new owner for the old
-/// session. The stamped owner and manager are the authority the session was registered under: the
-/// owner check refuses another identity, and the manager pointer refuses a boundary reopened under
-/// the same id even by the same identity.
+/// session. The stamped boundary, owner and manager are the authority the session was registered
+/// under: the route's boundary must be the one the session was registered in, the owner check
+/// refuses another identity, and the manager pointer refuses a boundary reopened under the same id
+/// even by the same identity.
 async fn owns<B: Backend + 'static>(
     state: &State<B>,
     found: &Found,
+    boundary: &str,
     identity: &Identity,
 ) -> Result<()> {
+    if found.boundary.as_str() != boundary {
+        return Err(not_found_session_error(boundary, found.session.id()));
+    }
     if found.owner != *identity {
         return Err(Error::denied(format!(
             "session belongs to boundary {:?}, which another identity opened",
@@ -618,10 +649,29 @@ async fn owns<B: Backend + 'static>(
         .at("id"));
     }
     let boundaries = state.boundaries.lock().await;
-    match boundaries.get(&found.boundary) {
-        Some(boundary) if Arc::ptr_eq(&boundary.manager, &found.manager) => Ok(()),
-        _ => Err(not_found_boundary(&found.boundary)),
+    match boundaries.get(boundary) {
+        Some(open) if Arc::ptr_eq(&open.manager, &found.manager) => Ok(()),
+        _ => Err(not_found_boundary(boundary)),
     }
+}
+
+/// Whether a session's exit is already known, without parking on one still running.
+///
+/// A first poll that is `Ready(Ok(_))` means the session has ended; a pending poll is dropped
+/// rather than awaited, so a duplicate id that is genuinely still running still conflicts. A
+/// ready error is left for the background watcher to record as a failure: treating it as an
+/// ending here would let a transient wait failure replace a session that may still be running.
+///
+/// The poll is one synchronous poll with a no-op waker and never awaits, so the caller's locks are
+/// held for a single poll and not across an I/O wait. A remote session's first poll starts its
+/// state request and therefore stays pending until the watcher records the ending; that lag fails
+/// safe by refusing reuse briefly instead of letting a duplicate replace a running session.
+fn has_ended(session: &dyn Session) -> bool {
+    use std::task::{Context, Poll, Waker};
+
+    let mut wait = session.wait();
+    let mut context = Context::from_waker(Waker::noop());
+    matches!(wait.as_mut().poll(&mut context), Poll::Ready(Ok(_)))
 }
 
 fn not_found_boundary(id: &str) -> Error {
@@ -758,8 +808,15 @@ fn status_for(kind: ErrorKind) -> StatusCode {
     }
 }
 
-fn not_found_session(id: &str) -> Response<Full<Bytes>> {
-    failure(&Error::not_found(format!("session {id:?} is not open")).at("id"))
+fn not_found_session(boundary: &str, id: &str) -> Response<Full<Bytes>> {
+    failure(&not_found_session_error(boundary, id))
+}
+
+fn not_found_session_error(boundary: &str, id: &str) -> Error {
+    Error::not_found(format!(
+        "session {id:?} is not open in boundary {boundary:?}"
+    ))
+    .at("id")
 }
 
 fn method_not_allowed(path: &str, allowed: &str) -> Response<Full<Bytes>> {

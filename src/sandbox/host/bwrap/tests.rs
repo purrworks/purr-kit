@@ -7,11 +7,11 @@
 
 use std::path::PathBuf;
 
-use super::profile::{Profile, namespace_args, resolved, shell_quote};
+use super::profile::{Profile, is_executable, namespace_args, resolve_in, resolved, shell_quote};
 use super::proxy::{PROXY_DIR, ProxyEndpoint};
 use super::*;
 use crate::error::ErrorKind;
-use crate::sandbox::{Files, NetMode, NetPolicy, SessionSpec};
+use crate::sandbox::{Files, NetMode, NetPolicy, Resources, SessionSpec};
 
 fn profile() -> Profile {
     Profile {
@@ -198,6 +198,67 @@ fn a_workdir_outside_the_reads_is_refused() {
 
     assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
     assert_eq!(error.field.as_deref(), Some("options.work_dir"));
+}
+
+#[test]
+fn a_workdir_that_escapes_the_reads_through_dot_dot_is_refused() {
+    let mut spec = spec(&["sh"]);
+    spec.options.work_dir = Some("/data/../etc".to_owned());
+
+    let error = profile()
+        .argv(&spec, &confine(&["/data"], &["/data"], false))
+        .unwrap_err();
+
+    assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("options.work_dir"));
+}
+
+#[test]
+fn a_workdir_inside_the_reads_is_passed_lexically_clean() {
+    let profile = Profile {
+        base: Vec::new(),
+        ..profile()
+    };
+    let mut spec = spec(&["sh"]);
+    spec.options.work_dir = Some("/data/sub/../work".to_owned());
+
+    let argv = profile
+        .argv(&spec, &confine(&["/data"], &["/data"], false))
+        .unwrap();
+
+    assert!(has_value(&argv, "--chdir", "/data/work"), "{argv:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_lookup_skips_a_file_without_an_executable_bit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("bwrap-exec-{}", std::process::id()));
+    let first = dir.join("first");
+    let second = dir.join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let plain = first.join("tool");
+    let runnable = second.join("tool");
+    std::fs::write(&plain, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&runnable, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&runnable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        !is_executable(&plain),
+        "a non-executable file is not a program"
+    );
+    assert!(is_executable(&runnable));
+    let path = std::env::join_paths([&first, &second]).unwrap();
+    assert_eq!(resolve_in("tool", &path), Some(runnable));
+    let only_plain = std::env::join_paths([&first]).unwrap();
+    assert_eq!(resolve_in("tool", &only_plain), None);
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -437,6 +498,44 @@ fn a_boundary_without_a_runtime_is_refused_rather_than_panicking() {
         Poll::Ready(Ok(_)) => panic!("a boundary was opened without a runtime"),
         Poll::Pending => panic!("open parked instead of refusing a missing runtime"),
     }
+}
+
+#[tokio::test]
+async fn a_direct_bwrap_open_refuses_an_enforcement_it_cannot_keep() {
+    use crate::sandbox::Backend;
+
+    // A direct call skips `Sandbox::open`; the capability gate must still run, and before the probe
+    // so an unsupported boundary reports its own dimension rather than a missing binary.
+    let host = Bwrap::new().binary("/purr-kit-definitely-missing-bwrap");
+    let Err(error) = host
+        .open(&Confine {
+            resources: Resources {
+                memory_bytes: Some(1 << 30),
+                ..Resources::default()
+            },
+            ..Confine::default()
+        })
+        .await
+    else {
+        panic!("a direct bwrap open must refuse a memory ceiling it cannot enforce");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert!(error.message.contains("memory ceiling"), "{error}");
+
+    let Err(error) = host
+        .open(&Confine {
+            exec: crate::sandbox::ExecPolicy {
+                timeout_millis: Some(1_000),
+                ..crate::sandbox::ExecPolicy::default()
+            },
+            ..Confine::default()
+        })
+        .await
+    else {
+        panic!("a direct bwrap open must refuse a deadline it cannot enforce");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("exec.timeout_millis"));
 }
 
 #[tokio::test]

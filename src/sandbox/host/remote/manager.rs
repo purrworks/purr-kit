@@ -12,6 +12,10 @@ use crate::sandbox::{Session, SessionInfo, SessionManager, SessionSpec};
 
 /// The sessions started through one boundary, kept by the id the endpoint gave the boundary.
 ///
+/// Every request names the boundary as well as the session id, because an id may be reused by
+/// another boundary after this session ends. A handle therefore cannot reach a session that reused
+/// an id elsewhere, even when both boundaries belong to the same identity.
+///
 /// The boundary lives on the endpoint until it is closed, so a client that drops this handle
 /// without [`SessionManager::close`] leaves the far side holding a boundary whose process and
 /// socket outlive the connection that opened them. Closing is the call that ends them.
@@ -31,12 +35,13 @@ impl SessionManager for Manager {
     async fn start(&self, spec: SessionSpec) -> Result<Box<dyn Session>> {
         let answer = self
             .wire
-            .start(&SessionRequest {
-                boundary: self.boundary.clone(),
-                spec,
-            })
+            .start(&self.boundary, &SessionRequest { spec })
             .await?;
-        Ok(Box::new(ClientSession::new(Arc::clone(&self.wire), answer)))
+        Ok(Box::new(ClientSession::new(
+            Arc::clone(&self.wire),
+            self.boundary.clone(),
+            answer,
+        )))
     }
 
     /// No sessions, because the protocol has no route that lists them.
@@ -48,7 +53,7 @@ impl SessionManager for Manager {
     }
 
     async fn terminate(&self, id: &str) -> Result<()> {
-        self.wire.terminate(id).await
+        self.wire.terminate(&self.boundary, id).await
     }
 
     /// Close is idempotent: an endpoint that no longer knows this boundary has reached the state

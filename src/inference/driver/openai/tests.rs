@@ -244,6 +244,83 @@ fn two_routes_of_different_operations_in_one_call_are_refused() {
 }
 
 #[tokio::test]
+async fn zero_embedding_dimensions_are_refused_before_the_socket_is_opened() {
+    let config = Config {
+        endpoint: Endpoint::Compatible {
+            base_url: "http://127.0.0.1:1".to_owned(),
+            api_version: None,
+        },
+        auth: Auth::Bearer("sk-1".to_owned()),
+        ..Config::default()
+    };
+    let built = Driver::new(config).unwrap();
+    let request = crate::inference::EmbedRequest {
+        input: vec![crate::message::Content::text("a document")],
+        dimensions: Some(0),
+        ..crate::inference::EmbedRequest::default()
+    };
+    let error = built
+        .provider()
+        .embed(
+            &crate::inference::ModelRef::new("openai/text-embedding-3-small").unwrap(),
+            request,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("dimensions"));
+}
+
+#[tokio::test]
+async fn a_stream_refusal_whose_body_stalls_is_bounded_by_the_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let _ = stream.read(&mut request).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    });
+    let config = Config {
+        endpoint: Endpoint::Compatible {
+            base_url: format!("http://{address}"),
+            api_version: None,
+        },
+        auth: Auth::Bearer("sk-1".to_owned()),
+        timeout: std::time::Duration::from_millis(100),
+        ..Config::default()
+    };
+    let built = Driver::new(config).unwrap();
+    let request = ModelRequest {
+        messages: std::sync::Arc::from([crate::message::Message::user("hi")]),
+        ..ModelRequest::default()
+    };
+    let started = std::time::Instant::now();
+    let error = built
+        .generate_stream(
+            &crate::inference::ModelRef::new("openai/gpt-5").unwrap(),
+            request,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::Timeout, "{error}");
+    assert_eq!(error.field.as_deref(), Some("body"));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the refusal body wait was not bounded by the configured timeout"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_stream_of_an_audio_route_says_that_it_does_not_stream() {
     // Two more dialects to parse — `sse` for speech, fragments for a transcript — and neither is
     // shipped, so the refusal names streaming rather than quietly answering whole.

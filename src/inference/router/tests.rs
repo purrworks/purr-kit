@@ -595,6 +595,82 @@ async fn an_unmatched_hint_is_refused_at_model_hint_without_dispatching() {
 }
 
 #[tokio::test]
+async fn an_exact_hint_shared_across_providers_picks_the_first_target_serving_the_operation() {
+    let first_calls = Arc::new(Mutex::new(Vec::new()));
+    let second_calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("first", provider(&first_calls))
+        .unwrap();
+    router
+        .register_provider("second", provider(&second_calls))
+        .unwrap();
+    router
+        .register_target(target("first", "vendor/shared", "one", "first copy"))
+        .unwrap();
+    router
+        .register_target(target_with(
+            "second",
+            "vendor/shared",
+            "two",
+            "second copy",
+            Capabilities {
+                operations: vec![Operation::Embed],
+                embedding_dimensions: Some(4),
+                ..Capabilities::default()
+            },
+        ))
+        .unwrap();
+
+    let response = router.embed("shared", embed_request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/shared").unwrap());
+    assert!(
+        calls_of(&first_calls).is_empty(),
+        "the first registered target does not embed, so it must be skipped"
+    );
+    assert_eq!(
+        calls_of(&second_calls),
+        vec![Call::Embed(ModelRef::new("vendor/shared").unwrap())]
+    );
+
+    router.generate("shared", request()).await.unwrap();
+    assert_eq!(
+        calls_of(&first_calls),
+        vec![Call::Generate(ModelRef::new("vendor/shared").unwrap())],
+        "without an operation the first registered target still wins"
+    );
+}
+
+#[tokio::test]
+async fn a_fuzzy_embed_or_decide_with_no_capable_match_is_unsupported_not_unknown() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    router
+        .register_target(target(
+            "primary",
+            "vendor/chat",
+            "model chat",
+            "model answers questions",
+        ))
+        .unwrap();
+
+    let error = router.embed("model", embed_request()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("capabilities"), "{error:?}");
+
+    let error = router
+        .decide("model", decision_request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("capabilities"), "{error:?}");
+    assert!(calls_of(&calls).is_empty(), "nothing may be dispatched");
+}
+
+#[tokio::test]
 async fn a_shared_model_reference_across_providers_resolves_to_the_first_registered_target() {
     let first_calls = Arc::new(Mutex::new(Vec::new()));
     let second_calls = Arc::new(Mutex::new(Vec::new()));
@@ -1061,6 +1137,123 @@ fn registration_refuses_bad_providers_targets_and_duplicates() {
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.field.as_deref(), Some("name"));
+}
+
+#[tokio::test]
+async fn many_targets_registered_before_a_query_rank_and_filter_from_the_lazy_index() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    for index in 0..32 {
+        let model = format!("vendor/model-{index:02}");
+        let name = format!("alias-{index:02}");
+        let description = if index % 2 == 0 {
+            "even descriptor"
+        } else {
+            "odd descriptor"
+        };
+        let capabilities = if index == 31 {
+            Capabilities {
+                operations: vec![Operation::Embed],
+                embedding_dimensions: Some(4),
+                ..Capabilities::default()
+            }
+        } else {
+            Capabilities::default()
+        };
+        router
+            .register_target(target_with(
+                "primary",
+                &model,
+                &name,
+                description,
+                capabilities,
+            ))
+            .unwrap();
+    }
+
+    let response = router.generate("even descriptor", request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/model-00").unwrap());
+    let response = router.generate("odd descriptor", request()).await.unwrap();
+    assert_eq!(
+        response.model,
+        ModelRef::new("vendor/model-01").unwrap(),
+        "equal scores keep registration order"
+    );
+
+    let error = router.embed("alias-00", embed_request()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("capabilities"));
+
+    let response = router.embed("model-31", embed_request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/model-31").unwrap());
+    assert_eq!(
+        calls_of(&calls),
+        vec![
+            Call::Generate(ModelRef::new("vendor/model-00").unwrap()),
+            Call::Generate(ModelRef::new("vendor/model-01").unwrap()),
+            Call::Embed(ModelRef::new("vendor/model-31").unwrap()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_target_registered_after_a_query_joins_the_rebuilt_index() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    router
+        .register_target(target("primary", "vendor/alpha", "alpha", "first model"))
+        .unwrap();
+    let response = router.generate("first model", request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/alpha").unwrap());
+
+    router
+        .register_target(target("primary", "vendor/beta", "beta", "second model"))
+        .unwrap();
+    let response = router.generate("second model", request()).await.unwrap();
+    assert_eq!(
+        response.model,
+        ModelRef::new("vendor/beta").unwrap(),
+        "the target registered after the first query must be in the rebuilt index"
+    );
+    let response = router.generate("alpha", request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/alpha").unwrap());
+    assert_eq!(
+        calls_of(&calls),
+        vec![
+            Call::Generate(ModelRef::new("vendor/alpha").unwrap()),
+            Call::Generate(ModelRef::new("vendor/beta").unwrap()),
+            Call::Generate(ModelRef::new("vendor/alpha").unwrap()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_exact_hint_folds_non_ascii_case_and_whitespace() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    router
+        .register_target(target(
+            "primary",
+            "vendor/overlay",
+            "ÜberModell",
+            "a model with a non-ascii alias",
+        ))
+        .unwrap();
+    let response = router.generate("  übermodell  ", request()).await.unwrap();
+    assert_eq!(response.model, ModelRef::new("vendor/overlay").unwrap());
+    assert_eq!(
+        calls_of(&calls),
+        vec![Call::Generate(ModelRef::new("vendor/overlay").unwrap())]
+    );
 }
 
 #[tokio::test]

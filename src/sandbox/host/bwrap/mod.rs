@@ -130,6 +130,14 @@ impl Backend for Bwrap {
     }
 
     async fn open(&self, confine: &Confine) -> Result<Arc<dyn SessionManager>> {
+        // A direct `Backend::open` bypasses `Sandbox::open`, so the capability gate runs here too,
+        // before the probe can touch an external binary and before a boundary could be handed out
+        // weaker than its configuration claims.
+        confine.validate()?;
+        self.profile
+            .capabilities()
+            .enforcement
+            .can_enforce(confine)?;
         // The probe and the supervisor both spawn tasks, and `tokio::spawn` outside a runtime
         // panics rather than failing. Checked first so this host answers what the local host
         // answers, at the point a caller can still choose another backend.
@@ -139,7 +147,6 @@ impl Backend for Bwrap {
             )
             .at("runtime"));
         }
-        confine.net.validate()?;
         // The mount list is the boundary, so it is built here as well as in `argv`: a read list
         // that does not cover a runtime path is refused where the boundary is created, not on
         // the first command. The same call also refuses a write set outside its read set.

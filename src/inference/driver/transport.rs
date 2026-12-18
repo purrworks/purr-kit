@@ -70,6 +70,12 @@ pub(crate) fn endpoint_url(
     url
 }
 
+/// The largest successful non-streaming response body a driver buffers before decoding.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The largest error response body kept for a vendor's own refusal prose.
+const MAX_ERROR_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// One driver's HTTP client, with the deadlines a call carries.
 ///
 /// The underlying client has no total deadline: `reqwest`'s client-level timeout includes reading
@@ -147,6 +153,69 @@ impl Client {
             builder.send().await.map_err(transport)
         }
     }
+}
+
+/// Read a whole non-streaming response body, refusing one above its response class limit.
+///
+/// A declared `Content-Length` is refused before the body is read, and the streaming read keeps a
+/// running total because a server may omit the header or understate it.
+pub(crate) async fn body_bytes(response: reqwest::Response) -> Result<Vec<u8>> {
+    let limit = if response.status().is_success() {
+        MAX_RESPONSE_BYTES
+    } else {
+        MAX_ERROR_RESPONSE_BYTES
+    };
+    read_limited(response, limit).await
+}
+
+/// Read a whole non-streaming response as lossy UTF-8, bounded by [`body_bytes`].
+pub(crate) async fn body_text(response: reqwest::Response) -> Result<String> {
+    let bytes = body_bytes(response).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Read one response body within the call's deadline.
+///
+/// A streamed request deliberately carries no total `reqwest` deadline, because its body belongs to
+/// the driver's idle window. A non-success answer's body is not a stream, so reading it is bounded
+/// by the configured deadline instead of waiting for as long as the peer holds the socket open.
+pub(crate) async fn body_text_within(
+    response: reqwest::Response,
+    timeout: Duration,
+) -> Result<String> {
+    match tokio::time::timeout(timeout, body_text(response)).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::new(
+            ErrorKind::Timeout,
+            format!("no response body arrived within {timeout:?}"),
+        )
+        .at("body")),
+    }
+}
+
+/// Read one response body into memory, never accumulating past `limit` bytes.
+async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    if let Some(length) = response.content_length()
+        && length > limit as u64
+    {
+        return Err(Error::new(
+            ErrorKind::Unusable,
+            format!("the response body is {length} bytes, above the {limit}-byte limit"),
+        )
+        .at("body"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                format!("the response body exceeded the {limit}-byte limit"),
+            )
+            .at("body"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// One response header, when it is there and readable.
@@ -539,5 +608,99 @@ mod tests {
         assert_eq!(days_from_civil(1969, 12, 31), -1);
         assert_eq!(days_from_civil(2000, 3, 1), 11_017);
         assert_eq!(days_from_civil(1600, 1, 1), -135_140);
+    }
+
+    #[tokio::test]
+    async fn a_declared_response_length_above_the_limit_is_refused_before_reading() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let response = direct_client()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+        let error = read_limited(response, 16).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{error}");
+        assert_eq!(error.field.as_deref(), Some("body"));
+        assert!(
+            error.message.contains("1024") && error.message.contains("16"),
+            "{error:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_response_body_that_never_arrives_is_bounded_by_its_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\nConnection: close\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let response = direct_client()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = body_text_within(response, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout, "{error}");
+        assert_eq!(error.field.as_deref(), Some("body"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the body wait was not bounded by the call's deadline"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_response_body_without_a_length_is_bounded_while_reading() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let mut answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+            answer.extend_from_slice(&[b'x'; 64]);
+            let _ = stream.write_all(&answer).await;
+        });
+
+        let response = direct_client()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+        let error = read_limited(response, 16).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{error}");
+        assert!(
+            error.message.contains("16") && error.message.contains("exceeded"),
+            "{error:?}"
+        );
+        server.abort();
     }
 }

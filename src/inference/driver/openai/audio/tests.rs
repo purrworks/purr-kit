@@ -360,7 +360,7 @@ fn a_recording_whose_source_is_a_url_is_refused_rather_than_fetched() {
 #[test]
 fn a_clip_becomes_one_audio_part_in_the_container_that_was_asked_for() {
     let response = speech(
-        &[1, 2, 3],
+        vec![1, 2, 3],
         AudioResponseFormat::Wav,
         &model(),
         Some("req_1".to_owned()),
@@ -397,7 +397,7 @@ fn a_clip_becomes_one_audio_part_in_the_container_that_was_asked_for() {
 fn a_speech_answer_counts_characters_rather_than_bytes_and_nothing_else() {
     // The endpoint reports no usage, so the only meter is the one the driver can count exactly: the
     // text it sent, in characters. Anything else in `Usage` would be a number nobody measured.
-    let usage = speech(&[0], AudioResponseFormat::Mp3, &model(), None, "héllo")
+    let usage = speech(vec![0], AudioResponseFormat::Mp3, &model(), None, "héllo")
         .unwrap()
         .outcome
         .usage;
@@ -413,7 +413,7 @@ fn a_speech_answer_counts_characters_rather_than_bytes_and_nothing_else() {
 fn a_clip_whose_length_was_not_measured_carries_no_duration() {
     // A WAV header carries a length and an MP3 needs a decoder; a duration this crate did not read
     // is not a duration it writes down, and zero would be a measurement nobody made.
-    let response = speech(&[0], AudioResponseFormat::Pcm, &model(), None, "hi").unwrap();
+    let response = speech(vec![0], AudioResponseFormat::Pcm, &model(), None, "hi").unwrap();
     match &response.message.content.0[0] {
         Part::Audio {
             duration_millis, ..
@@ -424,7 +424,7 @@ fn a_clip_whose_length_was_not_measured_carries_no_duration() {
 
 #[test]
 fn a_speech_answer_with_no_bytes_is_refused_rather_than_reported_as_an_empty_clip() {
-    let error = speech(&[], AudioResponseFormat::Mp3, &model(), None, "hi")
+    let error = speech(Vec::new(), AudioResponseFormat::Mp3, &model(), None, "hi")
         .err()
         .unwrap();
     assert_eq!(error.kind, ErrorKind::Unusable);
@@ -433,7 +433,7 @@ fn a_speech_answer_with_no_bytes_is_refused_rather_than_reported_as_an_empty_cli
 
 #[test]
 fn a_transcript_is_the_prose_and_nothing_else_when_it_carries_no_timestamps() {
-    let response = transcription(&json!({"text": "hello there"}), &model(), None).unwrap();
+    let response = transcription(json!({"text": "hello there"}), &model(), None).unwrap();
     assert_eq!(response.message.content.0.len(), 1);
     match &response.message.content.0[0] {
         Part::Text { text } => assert_eq!(text, "hello there"),
@@ -441,7 +441,7 @@ fn a_transcript_is_the_prose_and_nothing_else_when_it_carries_no_timestamps() {
     }
     assert_eq!(response.finish, FinishReason::Stop);
 
-    let error = transcription(&json!({"usage": null}), &model(), None)
+    let error = transcription(json!({"usage": null}), &model(), None)
         .err()
         .unwrap();
     assert_eq!(error.kind, ErrorKind::Unusable);
@@ -457,7 +457,7 @@ fn a_verbose_transcript_keeps_its_timestamps_as_one_json_part() {
         "segments": [{"id": 0, "start": 0.0, "end": 1.0, "text": "hello there"}],
         "words": [{"word": "hello", "start": 0.0, "end": 0.5}]
     });
-    let response = transcription(&body, &model(), None).unwrap();
+    let response = transcription(body, &model(), None).unwrap();
     assert_eq!(response.message.content.0.len(), 2);
     match &response.message.content.0[1] {
         Part::Data { media_type, value } => {
@@ -472,7 +472,7 @@ fn a_verbose_transcript_keeps_its_timestamps_as_one_json_part() {
 #[test]
 fn a_token_accounting_transcript_counts_tokens() {
     let usage = transcription(
-        &json!({
+        json!({
             "text": "hi",
             "usage": {"type": "tokens", "input_tokens": 12, "output_tokens": 2}
         }),
@@ -496,7 +496,7 @@ fn a_duration_accounting_transcript_counts_milliseconds_rounded() {
     // The wire bills by the minute, in seconds; this vocabulary's meter is milliseconds, so the
     // conversion happens once, here, and rounds rather than truncating a part-second away.
     let usage = transcription(
-        &json!({"text": "hi", "usage": {"type": "duration", "seconds": 1.5}}),
+        json!({"text": "hi", "usage": {"type": "duration", "seconds": 1.5}}),
         &model(),
         None,
     )
@@ -507,7 +507,7 @@ fn a_duration_accounting_transcript_counts_milliseconds_rounded() {
     assert_eq!(usage.input_tokens, 0, "a duration is not a token count");
 
     let rounded = transcription(
-        &json!({"text": "hi", "usage": {"type": "duration", "seconds": 0.1234}}),
+        json!({"text": "hi", "usage": {"type": "duration", "seconds": 0.1234}}),
         &model(),
         None,
     )
@@ -520,7 +520,7 @@ fn a_duration_accounting_transcript_counts_milliseconds_rounded() {
 #[test]
 fn an_unreported_account_stays_unreported_rather_than_zero() {
     // Absence is not zero: a transcript that reported no usage is not one that cost nothing.
-    let response = transcription(&json!({"text": "hi"}), &model(), None).unwrap();
+    let response = transcription(json!({"text": "hi"}), &model(), None).unwrap();
     assert_eq!(response.outcome.usage, Usage::default());
     assert!(response.outcome.usage.work.is_empty());
 }
@@ -528,7 +528,7 @@ fn an_unreported_account_stays_unreported_rather_than_zero() {
 #[test]
 fn an_accounting_shape_this_driver_does_not_read_is_refused_rather_than_dropped() {
     let error = transcription(
-        &json!({"text": "hi", "usage": {"type": "credits", "credits": 3}}),
+        json!({"text": "hi", "usage": {"type": "credits", "credits": 3}}),
         &model(),
         None,
     )
@@ -571,8 +571,20 @@ fn a_call_that_names_one_audio_route_gets_it() {
 #[test]
 fn an_empty_timestamp_list_is_still_a_report() {
     let body: Value = json!({"text": "hi", "segments": []});
-    let response = transcription(&body, &model(), None).unwrap();
+    let response = transcription(body, &model(), None).unwrap();
     assert!(matches!(response.message.content.0[1], Part::Data { .. }));
+}
+
+#[test]
+fn a_timestamp_field_that_is_not_a_list_is_refused_at_its_name() {
+    for key in ["segments", "words"] {
+        let mut body = json!({"text": "hi"});
+        body[key] = json!("not a list");
+        let error = transcription(body, &model(), None).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some(key));
+        assert!(error.message.contains("not a list"), "{error:?}");
+    }
 }
 
 #[test]

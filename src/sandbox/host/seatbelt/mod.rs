@@ -147,6 +147,14 @@ impl Backend for Seatbelt {
     }
 
     async fn open(&self, confine: &Confine) -> Result<Arc<dyn SessionManager>> {
+        // A direct `Backend::open` bypasses `Sandbox::open`, so the capability gate runs here too,
+        // before the probe can touch an external binary and before a boundary could be handed out
+        // weaker than its configuration claims.
+        confine.validate()?;
+        self.profile
+            .capabilities()
+            .enforcement
+            .can_enforce(confine)?;
         // The probe and the supervisor both spawn tasks, and `tokio::spawn` outside a runtime
         // panics rather than failing. Checked first so this host answers what the local host
         // answers, at the point a caller can still choose another backend.
@@ -156,7 +164,6 @@ impl Backend for Seatbelt {
             )
             .at("runtime"));
         }
-        confine.net.validate()?;
         // The profile is the boundary, so the read list is checked here as well as in `argv`: a
         // boundary that omits a runtime path is refused where the operator creates it, not on the
         // first command.

@@ -160,20 +160,12 @@ impl Assembler {
             .at("output.choices"));
         }
         let choice = &choices[0];
-        if let Some(message) = choice.get("message").filter(|message| message.is_object()) {
-            let before = self.parts.text.len();
-            response::message_parts(message, &mut self.parts)?;
-            if self.parts.text.len() > before {
-                let text = self.parts.text[before..].to_owned();
-                self.pending.push_back(StreamEvent::Text { index: 0, text });
-            }
-        }
-        match choice.get("finish_reason") {
+        let finishes = match choice.get("finish_reason") {
             // This wire spells "still generating" as JSON null on some frames, as the string `"null"`
             // on others, and as an empty string on some transcription frames. None is a finish.
-            None | Some(Value::Null) => {}
-            Some(Value::String(reason)) if reason.is_empty() || reason == "null" => {}
-            Some(Value::String(_)) => self.settle(choice)?,
+            None | Some(Value::Null) => false,
+            Some(Value::String(reason)) if reason.is_empty() || reason == "null" => false,
+            Some(Value::String(_)) => true,
             Some(_) => {
                 return Err(Error::new(
                     ErrorKind::Unusable,
@@ -181,6 +173,36 @@ impl Assembler {
                 )
                 .at("output.choices[0].finish_reason"));
             }
+        };
+        match choice.get("message") {
+            Some(message) if message.is_object() => {
+                let before = self.parts.text.len();
+                response::message_parts(message, &mut self.parts)?;
+                if self.parts.text.len() > before {
+                    let text = self.parts.text[before..].to_owned();
+                    self.pending.push_back(StreamEvent::Text { index: 0, text });
+                }
+            }
+            // A terminal frame may carry only its finish reason; every other frame that does not
+            // carry an object is malformed rather than an empty increment.
+            Some(Value::Null) | None if finishes => {}
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    "a transcription stream frame's message is not an object",
+                )
+                .at("output.choices[0].message"));
+            }
+            None => {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    "a transcription stream frame carries no message object",
+                )
+                .at("output.choices[0].message"));
+            }
+        }
+        if finishes {
+            self.settle(choice)?;
         }
         Ok(self.pending.pop_front())
     }
@@ -508,6 +530,88 @@ mod tests {
         let answer = assembler.result().unwrap();
         assert_eq!(answer.message.content.as_text(), "hello");
         assert_eq!(answer.finish, FinishReason::Stop);
+    }
+
+    #[test]
+    fn a_non_object_message_is_refused_rather_than_skipped() {
+        let mut non_terminal = assembler();
+        let bad = frame(json!({
+            "output": {"choices": [{
+                "finish_reason": null,
+                "message": "not an object"
+            }]}
+        }));
+        let error = non_terminal.apply(&bad).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("output.choices[0].message"));
+        assert_eq!(non_terminal.result().unwrap_err().kind, ErrorKind::Unusable);
+
+        let mut terminal = assembler();
+        let terminal_bad = frame(json!({
+            "output": {"choices": [{
+                "finish_reason": "stop",
+                "message": ["not", "an", "object"]
+            }]}
+        }));
+        let error = terminal.apply(&terminal_bad).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("output.choices[0].message"));
+        assert_eq!(terminal.result().unwrap_err().kind, ErrorKind::Unusable);
+    }
+
+    #[test]
+    fn a_missing_message_is_tolerated_only_on_a_terminal_frame() {
+        let mut terminal = assembler();
+        terminal
+            .apply(&frame(json!({
+                "output": {"choices": [{"finish_reason": null, "message": {"content": "hi"}}]}
+            })))
+            .unwrap();
+        terminal
+            .apply(&frame(json!({
+                "output": {"choices": [{"finish_reason": "stop"}]},
+                "usage": {"seconds": 0.5}
+            })))
+            .unwrap();
+        assert!(terminal.settled());
+        assert_eq!(terminal.result().unwrap().message.content.as_text(), "hi");
+
+        let mut missing = assembler();
+        let error = missing
+            .apply(&frame(json!({
+                "output": {"choices": [{"finish_reason": null}]}
+            })))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("output.choices[0].message"));
+        assert_eq!(missing.result().unwrap_err().kind, ErrorKind::Unusable);
+
+        let mut null = assembler();
+        let error = null
+            .apply(&frame(json!({
+                "output": {"choices": [{"finish_reason": null, "message": null}]}
+            })))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("output.choices[0].message"));
+    }
+
+    #[test]
+    fn a_terminal_null_message_settles_the_text_that_arrived() {
+        let mut terminal = assembler();
+        terminal
+            .apply(&frame(json!({
+                "output": {"choices": [{"finish_reason": null, "message": {"content": "hi"}}]}
+            })))
+            .unwrap();
+        terminal
+            .apply(&frame(json!({
+                "output": {"choices": [{"finish_reason": "stop", "message": null}]},
+                "usage": {"seconds": 0.5}
+            })))
+            .unwrap();
+        assert!(terminal.settled());
+        assert_eq!(terminal.result().unwrap().message.content.as_text(), "hi");
     }
 
     #[test]

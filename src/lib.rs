@@ -17,7 +17,7 @@
 //! | `sandbox::proto`, `sandbox::serve` | The protocol the remote host and its endpoint share, behind `sandbox-remote` and `sandbox-serve`: the wire vocabulary, the version every request names, and `Endpoint`, which answers one connection's routes for one `Sandbox`, plus `Identity`, who that connection serves. `serve_as` takes a stream it did not open and the identity its caller authenticated, so the listener, TLS, the gateway and signals stay the caller's; `serve` is `serve_as` with `Identity::Anonymous`. |
 //! | [`search`] | A question, a document, and Okapi BM25 over a name and a description. |
 //! | [`skill`] | Instructions with a name, one line, and a path to the body. |
-//! | `tracing` | The telemetry layer, crate-internal: the event and span macros, and the three rules that decide what may be one. Empty unless the `tracing` feature is on. |
+//! | `tracing` | The telemetry layer, crate-internal: the event and span macros, and the three rules that decide what may be one. Disabled unless the `tracing` feature is on: no event, a unit span and no field evaluated. |
 //!
 //! What is absent is as deliberate as what is present. There is no loop, no storage and no session:
 //! the application owns the conversation and decides when to call a model or run a tool. An
@@ -33,7 +33,7 @@
 //! it compiles is the endpoint a remote host talks to. `router-lua` is an implementation feature as
 //! well: the core router ranks and dispatches without it, while the feature adds the Lua policy and
 //! with it a bundled Lua 5.4 VM. The `tracing` feature is a fifth kind: it enables no implementation, it turns on the events this crate
-//! emits about its own work, and a build without it expands every one of them to nothing.
+//! emits about its own work, and a build without it emits none of them and evaluates none of their fields.
 //! `docs/architecture.md` states the rules that decide where a type lives.
 
 pub mod error;

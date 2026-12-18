@@ -264,6 +264,27 @@ impl Drop for Fake {
 }
 
 #[tokio::test]
+async fn a_direct_seatbelt_open_refuses_an_enforcement_it_cannot_keep() {
+    use crate::sandbox::{Backend, Resources};
+
+    let host = Seatbelt::new().binary("/purr-kit-definitely-missing-sandbox-exec");
+    let Err(error) = host
+        .open(&Confine {
+            resources: Resources {
+                memory_bytes: Some(1 << 30),
+                ..Resources::default()
+            },
+            ..Confine::default()
+        })
+        .await
+    else {
+        panic!("a direct seatbelt open must refuse a memory ceiling it cannot enforce");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert!(error.message.contains("memory ceiling"), "{error}");
+}
+
+#[tokio::test]
 async fn a_missing_sandbox_exec_is_unsupported() {
     let error = probe(Path::new("/nonexistent/sandbox-exec"))
         .await

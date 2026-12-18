@@ -31,5 +31,6 @@
    `tests/no_error_level.rs` 读 `src/`, 出现这个调用就红, 所以这条规则是机械的而不是愿望。
 
 这一层是 `src/tracing.rs`: 两个宏, `event!` 与 `span!`。开着 `tracing` 特性时它们转发到 `::tracing`——
-用绝对路径, 因为模块与 crate 同名——关掉时展开成空, 一个单位值 span, 并且不读时钟。span 是在工作开始处创建的
+用绝对路径, 因为模块与 crate 同名——关掉时不发事件, 返回一个禁用的单位值 span, 字段与父 span 表达式只做类型检查
+而不求值, 也不读时钟。span 是在工作开始处创建的
 `info_span!` 值, 而不是 `#[instrument]`: 属性宏会给每个构建引入一个过程宏, 而手写的 span 能带上 driver 已经算好的字段。

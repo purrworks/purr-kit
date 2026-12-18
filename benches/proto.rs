@@ -66,7 +66,6 @@ fn main() {
         id: Some("bench".to_owned()),
     };
     let session = SessionRequest {
-        boundary: "bench".to_owned(),
         spec: SessionSpec {
             argv: vec!["sh".to_owned(), "-c".to_owned(), "true".to_owned()],
             ..SessionSpec::default()

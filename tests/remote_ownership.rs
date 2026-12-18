@@ -35,7 +35,9 @@ use std::time::Duration;
 
 use purr_kit::sandbox::host::local::Local;
 use purr_kit::sandbox::host::remote::{Remote, RemoteTarget};
-use purr_kit::sandbox::proto::{BoundaryRequest, Credential, SessionRequest};
+use purr_kit::sandbox::proto::{
+    BoundaryRequest, Credential, PROTOCOL_HEADER, PROTOCOL_VERSION, SessionRequest,
+};
 use purr_kit::sandbox::serve::{Endpoint, Identity};
 use purr_kit::sandbox::{Confine, Sandbox, SessionSpec};
 use tokio::net::{UnixListener, UnixStream};
@@ -200,7 +202,7 @@ async fn exchange(
 
     let mut stream = tokio::io::BufReader::new(io);
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\npurr-sandbox-protocol: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\n{PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream
@@ -287,7 +289,6 @@ async fn a_sockets_peer_credential_becomes_the_identity_that_owns_a_boundary() {
         // The owner may start a session in its own boundary. A refusal of everybody would pass the
         // assertion below for the wrong reason, so this one is checked first.
         let start = serde_json::to_string(&SessionRequest {
-            boundary: "peer-boundary".to_owned(),
             spec: SessionSpec {
                 argv: vec![program("sh"), "-c".to_owned(), "true".to_owned()],
                 ..SessionSpec::default()
@@ -295,7 +296,14 @@ async fn a_sockets_peer_credential_becomes_the_identity_that_owns_a_boundary() {
         })
         .unwrap();
         assert_eq!(
-            ask_as(&endpoint, Some(&socket.path()), &start, "/v1/sessions", None).await,
+            ask_as(
+                &endpoint,
+                Some(&socket.path()),
+                &start,
+                "/v1/boundaries/peer-boundary/sessions",
+                None
+            )
+            .await,
             200,
             "the owner may start a session in its own boundary"
         );
@@ -308,7 +316,7 @@ async fn a_sockets_peer_credential_becomes_the_identity_that_owns_a_boundary() {
                 &endpoint,
                 None,
                 &start,
-                "/v1/sessions",
+                "/v1/boundaries/peer-boundary/sessions",
                 Some(Identity::Named("uid-somebody-else".to_owned()))
             )
             .await,
@@ -342,7 +350,6 @@ async fn a_sockets_peer_credential_becomes_the_identity_that_owns_a_boundary() {
 
         // And the socket's peer cannot start a session in the boundary the other identity opened.
         let other_start = serde_json::to_string(&SessionRequest {
-            boundary: "other-boundary".to_owned(),
             spec: SessionSpec {
                 argv: vec![program("sh"), "-c".to_owned(), "true".to_owned()],
                 ..SessionSpec::default()
@@ -354,7 +361,7 @@ async fn a_sockets_peer_credential_becomes_the_identity_that_owns_a_boundary() {
                 &endpoint,
                 Some(&socket.path()),
                 &other_start,
-                "/v1/sessions",
+                "/v1/boundaries/other-boundary/sessions",
                 None
             )
             .await,

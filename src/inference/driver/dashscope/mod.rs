@@ -91,7 +91,8 @@ use reqwest::header::HeaderMap;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::transport::{
-    Client, answered, header, insert, now, request_id, request_span, retry_after_millis, transport,
+    Client, answered, body_text, body_text_within, header, insert, now, request_id, request_span,
+    retry_after_millis,
 };
 use crate::inference::{
     GenerateResponse, Generator, ModelRef, ModelRequest, Provider, Stream, accept,
@@ -240,8 +241,31 @@ impl DashScope {
         let retry_after = header(response.headers(), "retry-after");
         answered(&span, status.as_u16(), None, request_id.as_deref(), marked);
         if !status.is_success() {
-            let text = response.text().await.map_err(transport)?;
+            let text = body_text_within(response, self.config.timeout).await?;
             let mut error = error::status_error(status.as_u16(), &text);
+            if let Some(delay) = retry_after
+                .as_deref()
+                .and_then(|value| retry_after_millis(value, now()))
+            {
+                error = error.retry_after(delay);
+            }
+            return Err(error);
+        }
+        // A success status is not yet an event stream: a JSON refusal or a gateway page under 200
+        // would otherwise reach the SSE parser and be reported as a truncated stream, hiding the
+        // provider's own kind, message and request id.
+        let event_stream = header(response.headers(), "content-type").is_some_and(|value| {
+            value.split(';').next().is_some_and(|media_type| {
+                media_type.trim().eq_ignore_ascii_case("text/event-stream")
+            })
+        });
+        if !event_stream {
+            let text = body_text_within(response, self.config.timeout).await?;
+            let body = serde_json::from_str::<serde_json::Value>(&text).ok();
+            let mut error = body
+                .as_ref()
+                .and_then(error::body_error)
+                .unwrap_or_else(|| error::status_error(status.as_u16(), &text));
             if let Some(delay) = retry_after
                 .as_deref()
                 .and_then(|value| retry_after_millis(value, now()))
@@ -274,7 +298,7 @@ impl DashScope {
         // are facts a caller acts on.
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
-        let text = response.text().await.map_err(transport)?;
+        let text = body_text(response).await?;
         answered(
             &span,
             status.as_u16(),

@@ -22,11 +22,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-    PaginatedRequestParams, Resource, ResourceContents, ServerCapabilities, ServerConfig,
-    Tool as ListedTool,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+    ListToolsResult, PaginatedRequestParams, Resource, ResourceContents, ServerCapabilities,
+    ServerConfig, Tool as ListedTool,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::{
@@ -55,6 +56,12 @@ struct Server {
     /// Whether this server also lists a tool the first one does not, which is how a test tells two
     /// servers apart behind one URL.
     extra: bool,
+    /// How long `tools/list` waits before answering, for a request-timeout test.
+    list_delay: Option<Duration>,
+    /// How long `tools/call` waits before answering, for a request-timeout test.
+    call_delay: Option<Duration>,
+    /// Whether a listing advertises a long cache TTL and public scope.
+    cache_hint: bool,
 }
 
 impl Server {
@@ -64,6 +71,9 @@ impl Server {
             calls: Arc::new(AtomicU32::new(0)),
             bad_name: false,
             extra: false,
+            list_delay: None,
+            call_delay: None,
+            cache_hint: false,
         }
     }
 }
@@ -93,6 +103,9 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        if let Some(delay) = self.list_delay {
+            tokio::time::sleep(delay).await;
+        }
         self.listings.fetch_add(1, Ordering::SeqCst);
         let mut tools = vec![
             listed("echo", "Echo the text back"),
@@ -106,7 +119,12 @@ impl ServerHandler for Server {
         if self.extra {
             tools.push(listed("second", "Only the second server has this one"));
         }
-        Ok(ListToolsResult::with_all_items(tools))
+        let mut result = ListToolsResult::with_all_items(tools);
+        if self.cache_hint {
+            result.ttl_ms = Some(60_000);
+            result.cache_scope = Some(CacheScope::Public);
+        }
+        Ok(result)
     }
 
     async fn call_tool(
@@ -114,6 +132,9 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if let Some(delay) = self.call_delay {
+            tokio::time::sleep(delay).await;
+        }
         self.calls.fetch_add(1, Ordering::SeqCst);
         let result = match request.name.as_ref() {
             "echo" => {
@@ -191,6 +212,7 @@ impl ServerHandler for Server {
 struct Connected {
     source: Mcp,
     calls: Arc<AtomicU32>,
+    listings: Arc<AtomicU32>,
     /// The server's task, kept so that a test can end the connection by ending it.
     server: tokio::task::JoinHandle<()>,
 }
@@ -199,12 +221,23 @@ impl Connected {
     /// Connect a source to a server over a duplex pair.
     fn new(server: Server) -> Self {
         let calls = Arc::clone(&server.calls);
+        let listings = Arc::clone(&server.listings);
         let (reader, writer, task) = pair(server);
         Self {
             source: Mcp::stream("in-process", reader, writer),
             calls,
+            listings,
             server: task,
         }
+    }
+
+    /// Apply the public timeout bounds to the source before its first listing.
+    fn with_timeouts(mut self, connect: Duration, request: Duration) -> Self {
+        self.source = self
+            .source
+            .with_connect_timeout(connect)
+            .with_request_timeout(request);
+        self
     }
 }
 
@@ -229,12 +262,87 @@ fn pair(
     (reader, writer, task)
 }
 
+/// What the gate in front of a test endpoint does to each POST.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateMode {
+    /// Let the request reach the MCP server.
+    Pass,
+    /// Refuse every POST with HTTP 401, with or without a challenge header.
+    Unauthorized { challenge: bool },
+    /// Refuse every POST with HTTP 403, with or without a challenge header.
+    Forbidden { challenge: bool },
+    /// Refuse every POST with HTTP 404, so a session-attached POST looks expired.
+    NotFound,
+}
+
+/// A shared switch a test flips while the endpoint is running.
+#[derive(Clone)]
+struct Gate {
+    mode: Arc<std::sync::Mutex<GateMode>>,
+}
+
+impl Gate {
+    fn new(mode: GateMode) -> Self {
+        Self {
+            mode: Arc::new(std::sync::Mutex::new(mode)),
+        }
+    }
+
+    fn set(&self, mode: GateMode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+
+    fn current(&self) -> GateMode {
+        *self.mode.lock().unwrap()
+    }
+}
+
+/// Refuse selected POSTs before they reach the MCP service.
+async fn gate_middleware(
+    axum::extract::State(gate): axum::extract::State<Gate>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{HeaderValue, Method, StatusCode};
+    use axum::response::IntoResponse;
+
+    if request.method() != Method::POST {
+        return next.run(request).await;
+    }
+    let refusal = match gate.current() {
+        GateMode::Pass => return next.run(request).await,
+        GateMode::Unauthorized { challenge } => {
+            Some((StatusCode::UNAUTHORIZED, challenge, "Bearer realm=\"test\""))
+        }
+        GateMode::Forbidden { challenge } => Some((
+            StatusCode::FORBIDDEN,
+            challenge,
+            "Bearer error=\"insufficient_scope\"",
+        )),
+        GateMode::NotFound => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    };
+    let Some((status, challenge, header)) = refusal else {
+        return next.run(request).await;
+    };
+    let mut response = status.into_response();
+    if challenge {
+        response
+            .headers_mut()
+            .insert("www-authenticate", HeaderValue::from_static(header));
+    }
+    response
+}
+
 /// A server on a loopback port, with the router that serves it.
 struct Endpoint {
     url: String,
     port: u16,
     /// The service's own token, kept so that stopping the endpoint stops its sessions too.
     config: StreamableHttpServerConfig,
+    /// How many sessions the factory built, which is how a test sees a re-handshake.
+    sessions: Arc<AtomicU32>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -248,13 +356,25 @@ struct Endpoint {
 /// `port` is rebindable on purpose: the reconnect test puts a second server behind the same address,
 /// which is the one thing a pair of streams cannot do.
 async fn serve(port: u16, server: Server) -> Endpoint {
+    serve_gated(port, server, Gate::new(GateMode::Pass)).await
+}
+
+/// Serve a server behind a gate that can refuse a request after the connection is established.
+async fn serve_gated(port: u16, server: Server, gate: Gate) -> Endpoint {
     let config = StreamableHttpServerConfig::default();
+    let sessions = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&sessions);
     let service: StreamableHttpService<Server, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(server.clone()),
+        move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(server.clone())
+        },
         Default::default(),
         config.clone(),
     );
-    let router = axum::Router::new().nest_service("/mcp", service);
+    let router = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn_with_state(gate, gate_middleware));
     let listener = bind(port).await;
     let port = listener.local_addr().unwrap().port();
     let task = tokio::spawn(async move {
@@ -264,6 +384,7 @@ async fn serve(port: u16, server: Server) -> Endpoint {
         url: format!("http://127.0.0.1:{port}/mcp"),
         port,
         config,
+        sessions,
         task,
     }
 }
@@ -1022,6 +1143,31 @@ async fn undecodable(server_side: tokio::io::DuplexStream) {
     }
 }
 
+#[test]
+fn a_large_text_or_structured_failure_is_summarized_within_the_budget() {
+    let text = "a".repeat(5_000);
+    let summary = super::content::summary(&Content::new([Part::Text { text }]));
+    assert!(summary.len() <= 1024, "{} bytes", summary.len());
+    assert!(summary.ends_with("..."), "{summary:?}");
+
+    let multibyte = "\u{732b}".repeat(1_000);
+    let summary = super::content::summary(&Content::new([Part::Text { text: multibyte }]));
+    assert!(summary.len() <= 1024, "{} bytes", summary.len());
+    assert!(summary.ends_with("..."), "{summary:?}");
+    assert!(
+        summary.chars().all(|character| character != '\u{fffd}'),
+        "the truncation kept whole UTF-8 characters: {summary:?}"
+    );
+
+    let summary = super::content::summary(&Content::new([Part::Data {
+        media_type: Some("application/json".to_owned()),
+        value: json!({"blob": "x".repeat(5_000)}),
+    }]));
+    assert!(summary.len() <= 1024, "{} bytes", summary.len());
+    assert!(summary.ends_with("..."), "{summary:?}");
+    assert!(summary.contains("blob"), "{summary:?}");
+}
+
 #[tokio::test]
 async fn an_inlined_payload_arrives_as_the_bytes_it_encoded() {
     let inline = MediaSource::Inline {
@@ -1092,4 +1238,361 @@ async fn a_text_resource_arrives_as_its_text_and_a_link_as_its_uri() {
         } => assert_eq!(media_type, "application/pdf"),
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_hung_handshake_times_out_and_the_stream_pair_is_not_retried() {
+    let (client, _server_side) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(client);
+    let source = Mcp::stream("hanging", reader, writer)
+        .with_connect_timeout(Duration::from_millis(50))
+        .with_request_timeout(Duration::from_secs(1));
+
+    let started = std::time::Instant::now();
+    let error = listing_error(&source).await;
+    assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+    assert!(error.message.contains("hanging"), "{error:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the handshake wait was bounded"
+    );
+
+    let started = std::time::Instant::now();
+    let error = listing_error(&source).await;
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    assert!(error.message.contains("hanging"), "{error:?}");
+    assert!(
+        error.message.contains("cannot be reconnected"),
+        "the consumed pair is not offered for a retry: {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the consumed stream pair did not start a second handshake"
+    );
+}
+
+#[tokio::test]
+async fn a_second_listing_is_not_blocked_forever_behind_a_hung_handshake() {
+    let (client, _server_side) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(client);
+    let source = Mcp::stream("hanging", reader, writer)
+        .with_connect_timeout(Duration::from_millis(50))
+        .with_request_timeout(Duration::from_secs(1));
+
+    let started = std::time::Instant::now();
+    let (first, second) = tokio::join!(source.list(), source.list());
+    let errors = [
+        match first {
+            Ok(_) => panic!("the first listing answered a hung handshake"),
+            Err(error) => error,
+        },
+        match second {
+            Ok(_) => panic!("the second listing answered a hung handshake"),
+            Err(error) => error,
+        },
+    ];
+    assert!(
+        errors.iter().any(|error| error.kind == ErrorKind::Timeout),
+        "the first listing hit the hung handshake: {errors:?}"
+    );
+    for error in errors {
+        assert!(
+            matches!(error.kind, ErrorKind::Timeout | ErrorKind::Unavailable),
+            "a waiting listing failed with an unrelated error: {error:?}"
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a second listing waited too long behind the first"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_handshake_consumes_the_streams_and_a_later_listing_refuses_to_reuse_them() {
+    let (client, server_side) = tokio::io::duplex(1 << 16);
+    let (reader, writer) = tokio::io::split(client);
+    let wire = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (read, mut write) = tokio::io::split(server_side);
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        if let Ok(Some(_line)) = lines.next_line().await {
+            // Half an initialize answer: a restored stream would read this partial frame before
+            // the next handshake's bytes and mis-frame both.
+            let _ = write
+                .write_all(br#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersi"#)
+                .await;
+            let _ = write.flush().await;
+        }
+        std::future::pending::<()>().await;
+    });
+    let source = Mcp::stream("consumed", reader, writer)
+        .with_connect_timeout(Duration::from_millis(100))
+        .with_request_timeout(Duration::from_secs(1));
+
+    let error = listing_error(&source).await;
+    assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+
+    let started = std::time::Instant::now();
+    let error = listing_error(&source).await;
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    assert!(
+        error.message.contains("consumed") && error.message.contains("cannot be reconnected"),
+        "the failure says the pair was consumed and cannot be reused: {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the second listing attempted another handshake over the consumed streams"
+    );
+    wire.abort();
+}
+
+#[tokio::test]
+async fn a_listing_that_never_answers_times_out() {
+    let mut connected = Connected::new(Server {
+        list_delay: Some(Duration::from_secs(5)),
+        ..Server::new()
+    })
+    .with_timeouts(Duration::from_secs(1), Duration::from_millis(50));
+
+    let started = std::time::Instant::now();
+    let error = listing_error(&connected.source).await;
+    assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+    assert!(error.message.contains("in-process"), "{error:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the listing was not bounded"
+    );
+    connected.server.abort();
+    let _ = (&mut connected.server).await;
+}
+
+#[tokio::test]
+async fn a_call_that_never_answers_times_out() {
+    let mut connected = Connected::new(Server {
+        call_delay: Some(Duration::from_secs(5)),
+        ..Server::new()
+    })
+    .with_timeouts(Duration::from_secs(1), Duration::from_millis(50));
+    let tools = connected.source.list().await.unwrap();
+    let echo = tools
+        .iter()
+        .find(|tool| tool.definition().name.as_str() == "echo")
+        .unwrap();
+
+    let error = call(echo).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("tool"));
+    assert!(error.message.contains("echo"), "{error:?}");
+    connected.server.abort();
+    let _ = (&mut connected.server).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hung_child_is_killed_when_the_handshake_times_out() {
+    let pid_file = marker("hung-child");
+    let script = r#"printf '%s\n' "$$" > "$1"
+i=0
+while [ "$i" -lt 200 ]; do
+  sleep 0.05
+  i=$((i+1))
+done
+"#;
+    let mut command = tokio::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg(script)
+        .arg("purr-kit-mcp")
+        .arg(&pid_file);
+    let source = Mcp::child("hung", command)
+        .with_connect_timeout(Duration::from_millis(200))
+        .with_request_timeout(Duration::from_secs(1));
+
+    let error = listing_error(&source).await;
+    assert_eq!(error.kind, ErrorKind::Timeout, "{error:?}");
+
+    let mut pid = String::new();
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            let trimmed = text.trim().to_owned();
+            if !trimmed.is_empty() {
+                pid = trimmed;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!pid.is_empty(), "the child did not record its pid");
+    let mut alive = true;
+    for _ in 0..200 {
+        let status = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {pid} 2>/dev/null"))
+            .status()
+            .await
+            .unwrap();
+        if !status.success() {
+            alive = false;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !alive,
+        "the child process {pid} survived the cancelled handshake"
+    );
+    let _ = std::fs::remove_file(&pid_file);
+}
+
+#[tokio::test]
+async fn every_listing_asks_the_server_and_failure_is_not_a_stale_cache() {
+    let server = Server {
+        cache_hint: true,
+        ..Server::new()
+    };
+    let mut connected = Connected::new(server);
+    assert_eq!(definitions(&connected.source).await.len(), 4);
+    assert_eq!(connected.listings.load(Ordering::SeqCst), 1);
+    assert_eq!(definitions(&connected.source).await.len(), 4);
+    assert_eq!(
+        connected.listings.load(Ordering::SeqCst),
+        2,
+        "a cached response must not hide the second request"
+    );
+
+    connected.server.abort();
+    let _ = (&mut connected.server).await;
+    let error = listing_error(&connected.source).await;
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+}
+
+#[tokio::test]
+async fn an_http_failure_never_leaks_a_url_token() {
+    const SECRET: &str = "sk-test-URL-SECRET";
+    let source = Mcp::http(
+        "remote",
+        format!("http://user:{SECRET}@127.0.0.1:1/mcp?token={SECRET}"),
+    );
+    let error = listing_error(&source).await;
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    assert!(!error.message.contains(SECRET), "{error:?}");
+    assert!(!error.message.contains("http://"), "{error:?}");
+    assert!(error.message.contains("remote"), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_call_failure_never_leaks_a_url_token() {
+    const SECRET: &str = "sk-test-CALL-URL-SECRET";
+    let endpoint = serve(0, Server::new()).await;
+    let source = Mcp::http("served", format!("{}?token={SECRET}", endpoint.url));
+    let tools = source.list().await.unwrap();
+    let echo = tools
+        .iter()
+        .find(|tool| tool.definition().name.as_str() == "echo")
+        .unwrap();
+    endpoint.stop().await;
+    let error = call(echo).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    assert!(!error.message.contains(SECRET), "{error:?}");
+    assert!(!error.message.contains("http://"), "{error:?}");
+}
+
+#[tokio::test]
+async fn an_http_auth_refusal_is_denied_with_or_without_a_challenge() {
+    const SECRET: &str = "sk-test-AUTH-SECRET";
+    for mode in [
+        GateMode::Unauthorized { challenge: true },
+        GateMode::Forbidden { challenge: true },
+        GateMode::Unauthorized { challenge: false },
+        GateMode::Forbidden { challenge: false },
+    ] {
+        let gate = Gate::new(mode);
+        let endpoint = serve_gated(0, Server::new(), gate).await;
+        let source = Mcp::http("served", format!("{}?token={SECRET}", endpoint.url));
+        let error = listing_error(&source).await;
+        assert_eq!(error.kind, ErrorKind::Denied, "{mode:?}: {error:?}");
+        assert!(!error.message.contains(SECRET), "{error:?}");
+        assert!(error.message.contains("served"), "{error:?}");
+        endpoint.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_call_after_authorization_is_refused_with_denied_and_never_replayed() {
+    const SECRET: &str = "sk-test-CALL-SECRET";
+    for mode in [
+        GateMode::Unauthorized { challenge: true },
+        GateMode::Forbidden { challenge: true },
+        GateMode::Unauthorized { challenge: false },
+        GateMode::Forbidden { challenge: false },
+    ] {
+        let gate = Gate::new(GateMode::Pass);
+        let server = Server::new();
+        let calls = Arc::clone(&server.calls);
+        let endpoint = serve_gated(0, server, gate.clone()).await;
+        let source = Mcp::http("served", format!("{}?token={SECRET}", endpoint.url));
+        let tools = source.list().await.unwrap();
+        let echo = tools
+            .iter()
+            .find(|tool| tool.definition().name.as_str() == "echo")
+            .unwrap();
+        gate.set(mode);
+        let error = call(echo).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Denied, "{mode:?}: {error:?}");
+        assert!(!error.message.contains(SECRET), "{error:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the refused call was replayed"
+        );
+        endpoint.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_session_expiry_is_reported_without_replay_and_the_next_refresh_reconnects() {
+    let gate = Gate::new(GateMode::Pass);
+    let server = Server::new();
+    let calls = Arc::clone(&server.calls);
+    let endpoint = serve_gated(0, server, gate.clone()).await;
+    let source = Mcp::http("served", endpoint.url.clone());
+    let tools = source.list().await.unwrap();
+    assert_eq!(endpoint.sessions.load(Ordering::SeqCst), 1);
+    let echo = tools
+        .iter()
+        .find(|tool| tool.definition().name.as_str() == "echo")
+        .unwrap();
+
+    gate.set(GateMode::NotFound);
+    let error = call(echo).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the expired call was replayed"
+    );
+    assert_eq!(
+        endpoint.sessions.load(Ordering::SeqCst),
+        1,
+        "a tool call must not trigger an automatic handshake"
+    );
+
+    let error = listing_error(&source).await;
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    assert_eq!(
+        endpoint.sessions.load(Ordering::SeqCst),
+        1,
+        "a listing must not trigger an automatic handshake"
+    );
+
+    gate.set(GateMode::Pass);
+    let tools = source.list().await.unwrap();
+    assert_eq!(tools.len(), 4);
+    assert_eq!(
+        endpoint.sessions.load(Ordering::SeqCst),
+        2,
+        "the refresh after expiry reconnected"
+    );
+    endpoint.stop().await;
 }

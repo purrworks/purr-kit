@@ -470,10 +470,13 @@ impl Assembler {
         let object = call.as_object().ok_or_else(|| {
             Error::new(ErrorKind::Unusable, "a tool call is not an object").at(&at)
         })?;
-        let wire_index = object
-            .get("index")
-            .and_then(Value::as_u64)
-            .unwrap_or(position as u64);
+        let wire_index = match object.get("index") {
+            None | Some(Value::Null) => position as u64,
+            Some(value) => value.as_u64().ok_or_else(|| {
+                Error::new(ErrorKind::Unusable, "a tool call's index is not an integer")
+                    .at(format!("{at}.index"))
+            })?,
+        };
         let id = match object.get("id") {
             None | Some(Value::Null) => None,
             Some(Value::String(id)) => Some(id.clone()),
@@ -587,6 +590,16 @@ impl Assembler {
             )
             .at("output.choices[0].finish_reason"));
         }
+        // Whole parts already ended when their `Part` event went out; the delta-backed parts close
+        // here, in ascending index order, once the answer they built was validated. The indices are
+        // read before the parts move into the answer.
+        let ending_parts: Vec<u32> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| !matches!(slot, Slot::Whole(_)))
+            .map(|(index, _)| u32::try_from(index).unwrap_or(u32::MAX))
+            .collect();
         let message = self.message()?;
         let finish = response::finish_reason(
             &Value::String(reason.to_owned()),
@@ -621,28 +634,22 @@ impl Assembler {
             warnings: self.warnings.clone(),
         };
         self.answer = Some(Ok(answer));
-        // Whole parts already ended when their `Part` event went out; the delta-backed parts
-        // close here, in ascending index order, once the answer they built was validated.
-        for (index, slot) in self.parts.iter().enumerate() {
-            if !matches!(slot, Slot::Whole(_)) {
-                self.pending.push_back(StreamEvent::PartEnd {
-                    index: u32::try_from(index).unwrap_or(u32::MAX),
-                });
-            }
+        for index in ending_parts {
+            self.pending.push_back(StreamEvent::PartEnd { index });
         }
         self.pending.push_back(StreamEvent::End { finish });
         Ok(())
     }
 
-    /// The assembled turn.
-    fn message(&self) -> Result<Message> {
-        let mut parts = Vec::with_capacity(self.parts.len());
-        for (index, slot) in self.parts.iter().enumerate() {
-            let at = format!("output.choices[0].message.content[{index}]");
+    /// The assembled turn, moving each slot out of the assembler.
+    fn message(&mut self) -> Result<Message> {
+        let slots = std::mem::take(&mut self.parts);
+        let mut parts = Vec::with_capacity(slots.len());
+        for (index, slot) in slots.into_iter().enumerate() {
             parts.push(match slot {
-                Slot::Text(text) => Part::Text { text: text.clone() },
+                Slot::Text(text) => Part::Text { text },
                 Slot::Reasoning(text) => Part::Reasoning {
-                    text: text.clone(),
+                    text,
                     signature: None,
                     id: None,
                     source: Some(self.vendor.clone()),
@@ -652,19 +659,20 @@ impl Assembler {
                     name,
                     arguments,
                 } => {
-                    let id = id.clone().ok_or_else(|| {
+                    let at = || format!("output.choices[0].message.content[{index}]");
+                    let id = id.ok_or_else(|| {
                         Error::new(
                             ErrorKind::Unusable,
                             "a tool call's stream ended before its id arrived",
                         )
-                        .at(&at)
+                        .at(at())
                     })?;
-                    let name = name.clone().ok_or_else(|| {
+                    let name = name.ok_or_else(|| {
                         Error::new(
                             ErrorKind::Unusable,
                             "a tool call's stream ended before its name arrived",
                         )
-                        .at(&at)
+                        .at(at())
                     })?;
                     let name = crate::message::ToolName::new(name).map_err(|error| {
                         Error::new(
@@ -673,17 +681,17 @@ impl Assembler {
                                 "the model called a tool by a name this crate cannot carry: {error}"
                             ),
                         )
-                        .at(&at)
+                        .at(at())
                     })?;
                     let arguments = if arguments.is_empty() {
                         ToolArguments::empty()
                     } else {
-                        ToolArguments::new(arguments).map_err(|_| {
+                        ToolArguments::new(&arguments).map_err(|_| {
                             Error::new(
                                 ErrorKind::Unusable,
                                 "a tool call's streamed arguments are not a JSON object",
                             )
-                            .at(&at)
+                            .at(at())
                         })?
                     };
                     Part::ToolCall {
@@ -699,14 +707,11 @@ impl Assembler {
                     media_type,
                     bytes,
                 } => Part::Audio {
-                    source: MediaSource::Inline {
-                        media_type: media_type.clone(),
-                        bytes: bytes.clone(),
-                    },
-                    format: format.clone(),
+                    source: MediaSource::Inline { media_type, bytes },
+                    format,
                     duration_millis: None,
                 },
-                Slot::Whole(part) => part.clone(),
+                Slot::Whole(part) => part,
             });
         }
         if parts.is_empty() {
@@ -990,6 +995,79 @@ mod tests {
             matches!(second, StreamEvent::ToolCall { ref id, .. } if id.as_deref() == Some("call_2"))
         );
         assert!(assembler.drain().is_none());
+    }
+
+    #[test]
+    fn a_malformed_tool_call_index_is_refused_rather_than_treated_as_missing() {
+        for bad_index in [json!("zero"), json!(1.5), json!(-1)] {
+            let mut assembler = assembler();
+            assembler.apply(&text_frame("")).unwrap();
+            let bad = frame(json!({
+                "output": {"choices": [{
+                    "index": 0,
+                    "finish_reason": null,
+                    "message": {"role": "assistant", "content": "", "tool_calls": [{
+                        "index": bad_index, "id": "call_1",
+                        "function": {"name": "read", "arguments": "{}"}
+                    }]}
+                }]}
+            }));
+            let error = assembler.apply(&bad).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{bad_index}");
+            assert_eq!(
+                error.field.as_deref(),
+                Some("output.choices[0].message.tool_calls[0].index")
+            );
+            assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Unusable);
+        }
+    }
+
+    #[test]
+    fn a_tool_call_without_an_index_falls_back_to_its_position() {
+        let mut assembler = assembler();
+        assembler.apply(&text_frame("")).unwrap();
+        let calls = frame(json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call_1", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "call_2", "function": {"name": "b", "arguments": "{}"}}
+                ]}
+            }]}
+        }));
+        let first = assembler.apply(&calls).unwrap().unwrap();
+        assert!(
+            matches!(&first, StreamEvent::ToolCall { id, .. } if id.as_deref() == Some("call_1"))
+        );
+        let second = assembler.drain().unwrap().unwrap();
+        assert!(
+            matches!(&second, StreamEvent::ToolCall { id, .. } if id.as_deref() == Some("call_2"))
+        );
+    }
+
+    #[test]
+    fn a_null_tool_call_index_falls_back_to_its_position_like_a_missing_one() {
+        let mut assembler = assembler();
+        assembler.apply(&text_frame("")).unwrap();
+        let calls = frame(json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"index": null, "id": "call_1", "function": {"name": "a", "arguments": "{}"}},
+                    {"index": null, "id": "call_2", "function": {"name": "b", "arguments": "{}"}}
+                ]}
+            }]}
+        }));
+        let first = assembler.apply(&calls).unwrap().unwrap();
+        assert!(
+            matches!(&first, StreamEvent::ToolCall { index: 0, id, .. } if id.as_deref() == Some("call_1"))
+        );
+        let second = assembler.drain().unwrap().unwrap();
+        assert!(
+            matches!(&second, StreamEvent::ToolCall { index: 1, id, .. } if id.as_deref() == Some("call_2"))
+        );
     }
 
     #[test]
@@ -1345,6 +1423,81 @@ mod tests {
                 finish: FinishReason::Stop
             }
         ));
+    }
+
+    #[test]
+    fn settling_moves_every_part_kind_into_the_answer_before_closing_deltas() {
+        let mut assembler = assembler();
+        let mut events = Vec::new();
+        let mixed = frame(json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {
+                    "role": "assistant",
+                    "reasoning_content": "why",
+                    "content": [
+                        {"text": "hello"},
+                        {"image": "data:image/png;base64,AQID"},
+                        {"audio": {"data": "BAUG", "format": "wav"}}
+                    ],
+                    "tool_calls": [{
+                        "index": 0, "id": "call_1",
+                        "function": {"name": "read", "arguments": "{\"path\":\"/a\"}"}
+                    }]
+                }
+            }]}
+        }));
+        let event = assembler.apply(&mixed).unwrap();
+        push_events(&mut assembler, event, &mut events);
+        let event = assembler.apply(&terminal_frame("tool_calls")).unwrap();
+        push_events(&mut assembler, event, &mut events);
+
+        let part_ends: Vec<u32> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::PartEnd { index } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            part_ends,
+            vec![2, 0, 1, 3, 4],
+            "the whole part closes when it arrives, then delta parts in index order: {events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(StreamEvent::End {
+                finish: FinishReason::ToolCalls
+            })
+        ));
+
+        let answer = assembler.result().unwrap();
+        let parts = &answer.message.content.0;
+        assert!(matches!(
+            &parts[0],
+            Part::Reasoning { text, source, .. }
+                if text == "why" && source.as_deref() == Some("dashscope")
+        ));
+        assert!(matches!(&parts[1], Part::Text { text } if text == "hello"));
+        assert!(matches!(
+            &parts[2],
+            Part::Image {
+                source: MediaSource::Inline { media_type, bytes }
+            } if media_type == "image/png" && bytes == &[1, 2, 3]
+        ));
+        assert!(matches!(
+            &parts[3],
+            Part::Audio {
+                source: MediaSource::Inline { bytes, .. },
+                format: Some(format),
+                ..
+            } if bytes == &[4, 5, 6] && format == "wav"
+        ));
+        let call = answer.message.content.tool_calls()[0];
+        assert_eq!(call.id, "call_1");
+        assert_eq!(call.name.as_str(), "read");
+        assert_eq!(call.arguments.raw(), "{\"path\":\"/a\"}");
     }
 
     #[test]
