@@ -81,6 +81,18 @@ fn program(name: &str) -> String {
         .unwrap_or_else(|| name.to_owned())
 }
 
+/// A command line that stays alive long enough for another test step to observe it.
+#[cfg(unix)]
+fn sleeping() -> Vec<String> {
+    vec![program("sleep"), "30".to_owned()]
+}
+
+/// A command line that stays alive long enough for another test step to observe it.
+#[cfg(not(unix))]
+fn sleeping() -> Vec<String> {
+    shell("ping -n 31 127.0.0.1 >NUL")
+}
+
 /// A command line that copies its input to its output, so a test can see what it wrote arrive.
 fn echo_stdin() -> Vec<String> {
     if cfg!(unix) {
@@ -656,10 +668,7 @@ async fn a_manager_cannot_terminate_a_session_in_another_boundary() {
         let sandbox = Sandbox::new(remote);
         let first = sandbox.open(&Confine::default()).await.unwrap();
         let second = sandbox.open(&Confine::default()).await.unwrap();
-        let session = second
-            .start(spec(vec![program("sleep"), "30".to_owned()]))
-            .await
-            .unwrap();
+        let session = second.start(spec(sleeping())).await.unwrap();
 
         let error = first.terminate(session.id()).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::NotFound, "{error:?}");
