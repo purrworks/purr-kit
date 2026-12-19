@@ -1083,6 +1083,43 @@ async fn an_embedder_only_provider_can_be_a_router_target() {
 }
 
 #[tokio::test]
+async fn a_generatorless_provider_behind_a_chat_target_is_refused_before_policy_or_dispatch() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let embedder = Arc::new(Fake::new(&calls));
+    let mut router = Router::new();
+    router
+        .register_provider("embeddings", Arc::new(Provider::from_embedder(embedder)))
+        .unwrap();
+    router
+        .register_target(target(
+            "embeddings",
+            "vendor/chat",
+            "chat",
+            "an embedding-only provider behind a chat target",
+        ))
+        .unwrap();
+    let policy = TestPolicy::new(Some(RouteDecision {
+        provider: "embeddings".to_owned(),
+        model: ModelRef::new("vendor/chat").unwrap(),
+        operation: Operation::Chat,
+    }));
+    let seen = Arc::clone(&policy.seen);
+    let router = router.with_policy(policy);
+
+    let error = router.generate("chat", request()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(error.field.as_deref(), Some("operation"));
+    assert!(
+        calls_of(&calls).is_empty(),
+        "the provider must not be called"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the policy must not be called"
+    );
+}
+
+#[tokio::test]
 async fn a_decider_only_provider_can_be_a_router_target() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let decider = Arc::new(Fake::new(&calls));

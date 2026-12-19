@@ -191,8 +191,9 @@ pub trait Decider: Send + Sync {
 ///
 /// At least one capability is named by a constructor: [`Provider::new`] takes a generator,
 /// [`Provider::from_embedder`] and [`Provider::from_decider`] build providers that serve only
-/// embeddings or decisions. Asking a provider with no generator to generate fails as `Unsupported`
-/// at `operation`; embedding and decision calls need no placeholder generator.
+/// embeddings or decisions. A valid generation request on a provider with no generator fails as
+/// `Unsupported` at `operation` after the existing conversation and output-shape validation, which
+/// still fails as `Invalid` first; embedding and decision calls need no placeholder generator.
 #[derive(Clone)]
 pub struct Provider {
     generator: Option<Arc<dyn Generator>>,
@@ -312,9 +313,11 @@ impl Provider {
     /// # Errors
     ///
     /// The conversation is not well formed (an unanswered tool call, a part under a role that cannot
-    /// say it), the request names a part kind other than [`PartKind::Text`], [`PartKind::Image`],
-    /// [`PartKind::Audio`] or [`PartKind::Video`], carries an option the driver does not declare, the
-    /// provider failed, or the answer contradicts its own totals.
+    /// say it) or the request names a part kind other than [`PartKind::Text`], [`PartKind::Image`],
+    /// [`PartKind::Audio`] or [`PartKind::Video`] ([`ErrorKind::Invalid`] at the offending field,
+    /// checked before the generator is consulted); this provider serves no generation operation
+    /// ([`ErrorKind::Unsupported`] at `operation`); the request carries an option the driver does
+    /// not declare; the provider failed; or the answer contradicts its own totals.
     pub async fn generate(
         &self,
         model: &ModelRef,
@@ -334,11 +337,13 @@ impl Provider {
     ///
     /// # Errors
     ///
-    /// The conversation is not well formed, the request names a part kind other than the four
-    /// generation shapes, carries an unknown option, or the provider refused to start. The returned
-    /// stream validates every usage
-    /// event and its assembled answer when [`Stream::result`] is called, so a contradictory interim
-    /// account or final answer is refused there.
+    /// The conversation is not well formed or the request names a part kind other than the four
+    /// generation shapes ([`ErrorKind::Invalid`] at the offending field, checked before the
+    /// generator is consulted); this provider serves no generation operation
+    /// ([`ErrorKind::Unsupported`] at `operation`); the request carries an unknown option; or the
+    /// provider refused to start. The returned stream validates every usage event and its assembled
+    /// answer when [`Stream::result`] is called, so a contradictory interim account or final answer
+    /// is refused there.
     pub async fn generate_stream(
         &self,
         model: &ModelRef,
@@ -365,9 +370,11 @@ impl Provider {
     ///
     /// # Errors
     ///
-    /// The conversation is not well formed, the request names a part kind other than a generation
-    /// shape, the operation is not a served generation operation or disagrees with `output`, an
-    /// option is not declared for that operation, the provider failed, or the answer contradicts
+    /// The conversation is not well formed or the request names a part kind other than a generation
+    /// shape ([`ErrorKind::Invalid`] at the offending field, checked before the generator is
+    /// consulted); this provider serves no generation operation ([`ErrorKind::Unsupported`] at
+    /// `operation`); the operation is not a served generation operation or disagrees with `output`;
+    /// an option is not declared for that operation; the provider failed; or the answer contradicts
     /// its own totals.
     pub async fn generate_for(
         &self,
@@ -388,8 +395,8 @@ impl Provider {
     ///
     /// # Errors
     ///
-    /// The same request and operation refusals as [`Provider::generate_for`], or the provider
-    /// refused to start.
+    /// The same request, missing-generator and operation refusals as [`Provider::generate_for`], or
+    /// the provider refused to start.
     pub async fn generate_stream_for(
         &self,
         operation: Operation,

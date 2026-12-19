@@ -42,9 +42,11 @@ the last release; the crate version is unchanged until a release cuts it.
 - **Breaking:** `Provider` no longer requires a `Generator`. `Provider::new(generator)` stays the
   generation constructor, `Provider::from_embedder` and `Provider::from_decider` build providers with
   no generation operation, and `Provider::generator()` now returns `Option<&dyn Generator>`. A
-  provider without a generator refuses every generation door (`generate`, `generate_stream`,
-  `generate_for`, `generate_stream_for`) as `Unsupported` at `operation`, while `embed` and `decide`
-  work without a placeholder generator and a `Router` target may be a pure embedder or decider.
+  valid generation request on a provider without a generator is refused by every generation door
+  (`generate`, `generate_stream`, `generate_for`, `generate_stream_for`) as `Unsupported` at
+  `operation`, after the existing conversation and output-shape validation (which still fails as
+  `Invalid` first), while `embed` and `decide` work without a placeholder generator and a `Router`
+  target may be a pure embedder or decider.
   Built-in drivers' `provider()` doors are unchanged. Migration: in driver tests replace
   `provider.generator().method()` with `provider.generator().unwrap().method()` (or assert
   `provider.generator().is_none()`), and build an embedding-only or decision-only provider with

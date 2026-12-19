@@ -337,9 +337,10 @@ error ← message ← inference ← tool
 
 `Provider` 持有可选的 generator、embedder 与 decider 能力，且至少有一个由构造函数指名：
 `Provider::new` 接一个 generator，`Provider::from_embedder` 与 `Provider::from_decider` 构造没有
-生成操作的供应商（`Provider::generator()` 返回 `Option<&dyn Generator>`）。没有 generator 的供应商
-在每一扇生成门上——带不带 operation、整段或流式——都在 `operation` 上报 `Unsupported`；`embed` 与
-`decide` 不需要占位 generator，Router 的目标也可以只指向 embedder 或 decider。
+生成操作的供应商（`Provider::generator()` 返回 `Option<&dyn Generator>`）。对没有 generator 的供应商，
+合法的生成请求通过任一条生成门——带不带 operation、整段或流式——都会在现有对话与输出形状校验之后
+于 `operation` 上报 `Unsupported`（畸形请求仍先报 `Invalid`）；`embed` 与 `decide` 不需要占位
+generator，Router 的目标也可以只指向 embedder 或 decider。
 
 一次调用指定的模型是调用的参数，而不是请求结构里的字段：`Provider::generate`、`generate_stream`、
 `embed` 与 `decide`，以及它们背后的 trait，都在请求旁边接收一个 `&ModelRef`。同一份对话因此可以不改请求

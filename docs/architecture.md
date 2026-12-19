@@ -460,9 +460,11 @@ passed.
 `Provider` carries optional generator, embedder and decider capabilities, and at least one is named
 by a constructor: `Provider::new` takes a generator, while `Provider::from_embedder` and
 `Provider::from_decider` build a provider with no generation operation (`Provider::generator()`
-returns `Option<&dyn Generator>`). Every generation door on a provider without one — operation-less
-or operation-aware, whole or streamed — fails as `Unsupported` at `operation`, while `embed` and
-`decide` need no placeholder generator and a router target can point at a pure embedder or decider.
+returns `Option<&dyn Generator>`). A valid generation request on a provider without one — through
+any generation door, operation-less or operation-aware, whole or streamed — fails as `Unsupported`
+at `operation` after the existing conversation and output-shape validation (which still fails as
+`Invalid` first), while `embed` and `decide` need no placeholder generator and a router target can
+point at a pure embedder or decider.
 
 The model a call names is an argument of the call, not a field of the request: `Provider::generate`,
 `generate_stream`, `embed` and `decide` — and the traits behind them — take a `&ModelRef` beside the
