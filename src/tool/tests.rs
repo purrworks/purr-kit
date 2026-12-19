@@ -2330,6 +2330,7 @@ async fn a_tool_the_index_found_runs_under_the_name_it_answered_with() {
     let index: Box<dyn ToolIndex> = Box::new(Lexical::new());
     let found = index
         .search(Query::new("deploy"), &registry.definitions())
+        .await
         .unwrap();
     assert_eq!(found, [tool_name("deploy")]);
 
@@ -2440,6 +2441,7 @@ async fn a_description_override_moves_a_tool_in_a_search() {
     assert!(
         index
             .search(Query::new("kubernetes"), &registry.definitions())
+            .await
             .unwrap()
             .is_empty(),
         "the tool's own description says nothing about a manifest"
@@ -2454,6 +2456,7 @@ async fn a_description_override_moves_a_tool_in_a_search() {
     assert_eq!(
         index
             .search(Query::new("kubernetes"), &registry.definitions())
+            .await
             .unwrap(),
         [tool_name("readme")],
         "the query reaches it once the description says what it is for"
@@ -2476,24 +2479,25 @@ async fn an_empty_description_leaves_a_tool_findable_only_by_its_name() {
     registry.refresh().await;
 
     let index = Lexical::new();
-    let searched = |text: &str| {
+    async fn searched(index: &Lexical, registry: &Registry, text: &str) -> Vec<ToolName> {
         index
             .search(Query::new(text), &registry.definitions())
+            .await
             .unwrap()
-    };
+    }
     assert_eq!(registry.definitions()[0].description, "");
     assert_eq!(
-        searched("readme"),
+        searched(&index, &registry, "readme").await,
         [tool_name("readme")],
         "the name is still indexed"
     );
     assert_eq!(
-        searched("report"),
+        searched(&index, &registry, "report").await,
         [tool_name("report")],
         "a description still finds the tool that has one"
     );
     assert!(
-        searched("shipped").is_empty(),
+        searched(&index, &registry, "shipped").await.is_empty(),
         "and the description that was emptied matches nothing"
     );
 }

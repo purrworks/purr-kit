@@ -340,6 +340,7 @@ mod tests {
         }
         let error = provider
             .generator()
+            .unwrap()
             .generate_for(Operation::Transcribe, &model(), ModelRequest::default())
             .await
             .unwrap_err();

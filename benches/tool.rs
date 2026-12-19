@@ -93,6 +93,7 @@ fn report(label: &str, elapsed: Duration) {
 }
 
 fn main() {
+    let runtime = tokio::runtime::Runtime::new().expect("a benchmark runtime");
     for size in [10, 100, 1000] {
         let tools = catalogue(size);
         let documents = documents(&tools);
@@ -108,8 +109,8 @@ fn main() {
         report(
             &format!("search two words, {size} tools"),
             time(50, || {
-                Lexical::new()
-                    .search(Query::new(QUERY), &tools)
+                runtime
+                    .block_on(Lexical::new().search(Query::new(QUERY), &tools))
                     .expect("search")
             }),
         );

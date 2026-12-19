@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use async_trait::async_trait;
+
 use super::Directory;
 use crate::error::Result;
 use crate::search::Query;
@@ -63,6 +65,11 @@ impl Refresh {
 ///
 /// A refresh that fails keeps the previous snapshot serving. An agent whose skills failed to re-read is
 /// degraded; an agent whose skills vanished because a file was half-written is broken.
+///
+/// Refreshing and [`Live::snapshot`] stay synchronous: a refresh runs on the caller's thread and a
+/// snapshot is an `Arc` the caller can hold, inspect and render synchronously. The [`SkillIndex`]
+/// methods are async and must be polled; they perform no I/O and resolve from the held snapshot
+/// without creating a runtime, thread or background task.
 pub struct Live {
     root: PathBuf,
     current: RwLock<Arc<Directory>>,
@@ -158,16 +165,17 @@ impl Live {
     }
 }
 
+#[async_trait]
 impl SkillIndex for Live {
-    fn search(&self, query: Query<'_>) -> Result<Vec<Skill>> {
+    async fn search(&self, query: Query<'_>) -> Result<Vec<Skill>> {
         // The snapshot is taken once, so one query answers from one catalogue even if a refresh lands
         // while it runs.
         let snapshot = self.snapshot();
-        snapshot.search(query)
+        snapshot.search(query).await
     }
 
-    fn list(&self) -> Result<Vec<Skill>> {
-        self.snapshot().list()
+    async fn list(&self) -> Result<Vec<Skill>> {
+        self.snapshot().list().await
     }
 }
 
@@ -261,8 +269,8 @@ mod tests {
         skills.iter().map(|skill| skill.name.as_str()).collect()
     }
 
-    #[test]
-    fn a_new_skill_arrives_and_is_reported_by_name() {
+    #[tokio::test]
+    async fn a_new_skill_arrives_and_is_reported_by_name() {
         let root = Root::new();
         root.write("review", "Check a diff");
         let live = Live::open(root.path()).unwrap();
@@ -280,11 +288,11 @@ mod tests {
         );
         assert!(refresh.changed.is_empty() && refresh.removed.is_empty());
         assert!(!refresh.is_empty());
-        assert_eq!(names(&live.list().unwrap()), ["release", "review"]);
+        assert_eq!(names(&live.list().await.unwrap()), ["release", "review"]);
     }
 
-    #[test]
-    fn a_removed_skill_disappears_and_is_reported() {
+    #[tokio::test]
+    async fn a_removed_skill_disappears_and_is_reported() {
         let root = Root::new();
         root.write("review", "Check a diff");
         root.write("release", "Cut a version");
@@ -301,7 +309,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["release"]
         );
-        assert_eq!(names(&live.list().unwrap()), ["review"]);
+        assert_eq!(names(&live.list().await.unwrap()), ["review"]);
     }
 
     #[test]
@@ -352,8 +360,8 @@ mod tests {
         assert!(refresh.is_empty(), "{refresh:?}");
     }
 
-    #[test]
-    fn a_failed_refresh_keeps_the_previous_catalogue() {
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_the_previous_catalogue() {
         // A half-written file is transient; an empty catalogue is not. The difference is whether the
         // agent recovers when the writer finishes.
         let root = Root::new();
@@ -364,14 +372,14 @@ mod tests {
         assert!(live.refresh().is_err());
 
         assert_eq!(
-            names(&live.list().unwrap()),
+            names(&live.list().await.unwrap()),
             ["review"],
             "the old snapshot still serves"
         );
     }
 
-    #[test]
-    fn a_snapshot_taken_before_a_refresh_is_unaffected() {
+    #[tokio::test]
+    async fn a_snapshot_taken_before_a_refresh_is_unaffected() {
         let root = Root::new();
         root.write("review", "Check a diff");
         let live = Live::open(root.path()).unwrap();
@@ -381,12 +389,12 @@ mod tests {
         live.refresh().unwrap();
 
         assert_eq!(
-            names(&before.list().unwrap()),
+            names(&before.list().await.unwrap()),
             ["review"],
             "an Arc is a value"
         );
         assert_eq!(
-            names(&live.snapshot().list().unwrap()),
+            names(&live.snapshot().list().await.unwrap()),
             ["release", "review"]
         );
     }
@@ -412,32 +420,32 @@ mod tests {
         assert!(!refresh.is_empty(), "a skill still appeared");
     }
 
-    #[test]
-    fn a_query_answers_from_one_snapshot() {
+    #[tokio::test]
+    async fn a_query_answers_from_one_snapshot() {
         // Not a concurrency proof, but the property the lock exists for: a search takes one snapshot
         // and does not consult the cell again while it runs.
         let root = Root::new();
         root.write("review", "Check a diff");
         let live = Live::open(root.path()).unwrap();
 
-        let hits = live.search(Query::new("review")).unwrap();
+        let hits = live.search(Query::new("review")).await.unwrap();
         assert_eq!(hits.len(), 1);
 
         root.write("release", "Cut a version");
         live.refresh().unwrap();
-        assert_eq!(live.search(Query::new("review")).unwrap().len(), 1);
+        assert_eq!(live.search(Query::new("review")).await.unwrap().len(), 1);
     }
 
-    #[test]
-    fn a_skill_that_appears_is_searchable_without_reopening() {
+    #[tokio::test]
+    async fn a_skill_that_appears_is_searchable_without_reopening() {
         let root = Root::new();
         let live = Live::open(root.path()).unwrap();
-        assert!(live.list().unwrap().is_empty());
+        assert!(live.list().await.unwrap().is_empty());
 
         root.write("review", "Check a diff");
         live.refresh().unwrap();
 
-        let hits = live.search(Query::new("diff")).unwrap();
+        let hits = live.search(Query::new("diff")).await.unwrap();
         assert_eq!(names(&hits), ["review"]);
     }
 
@@ -460,8 +468,8 @@ mod tests {
         assert!(live.refresh().unwrap().warnings.is_empty());
     }
 
-    #[test]
-    fn an_older_refresh_finishing_late_does_not_replace_a_newer_snapshot() {
+    #[tokio::test]
+    async fn an_older_refresh_finishing_late_does_not_replace_a_newer_snapshot() {
         let root = Root::new();
         root.write("review", "Check a diff");
         let live = Live::open(root.path()).unwrap();
@@ -505,7 +513,7 @@ mod tests {
         });
 
         assert_eq!(
-            names(&live.list().unwrap()),
+            names(&live.list().await.unwrap()),
             ["release", "review"],
             "the newer snapshot keeps serving after the older build finishes"
         );
@@ -513,6 +521,7 @@ mod tests {
 
     #[test]
     fn a_reader_is_not_gated_while_a_refresh_compares_snapshots() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         let root = Root::new();
         root.write("review", "Check a diff");
         let live = Live::open(root.path()).unwrap();
@@ -535,12 +544,18 @@ mod tests {
 
             entered_rx.recv().unwrap();
             assert_eq!(
-                names(&live.list().unwrap()),
+                names(&runtime.block_on(live.list()).unwrap()),
                 ["review"],
                 "a reader still gets the serving snapshot while a refresh is comparing"
             );
             assert_eq!(live.snapshot().skills().len(), 1);
-            assert_eq!(live.search(Query::new("diff")).unwrap().len(), 1);
+            assert_eq!(
+                runtime
+                    .block_on(live.search(Query::new("diff")))
+                    .unwrap()
+                    .len(),
+                1
+            );
             release_tx.send(()).unwrap();
             assert!(refresh.join().unwrap().is_empty());
         });
@@ -589,12 +604,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_empty_refresh_still_serves() {
+    #[tokio::test]
+    async fn an_empty_refresh_still_serves() {
         let root = Root::new();
         let live = Live::open(root.path()).unwrap();
         assert!(live.refresh().unwrap().is_empty());
-        assert!(live.list().unwrap().is_empty());
-        assert!(live.search(Query::new("anything")).unwrap().is_empty());
+        assert!(live.list().await.unwrap().is_empty());
+        assert!(
+            live.search(Query::new("anything"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
