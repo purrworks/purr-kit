@@ -543,6 +543,21 @@ fn progress_parts() -> Vec<Part> {
     ]
 }
 
+/// The parts canonicalized by serialized JSON and sorted, keeping duplicates.
+///
+/// rmcp dispatches every notification to its own handler task, so on a multi-thread runtime the sink
+/// sees scheduler order rather than the order the server wrote. Delivery is the documented contract,
+/// not restored wire order, so comparing canonicalized parts still pins exact content, count and
+/// multiplicity without depending on which handler ran first.
+fn canonical_parts(parts: impl IntoIterator<Item = Part>) -> Vec<String> {
+    let mut canonical: Vec<String> = parts
+        .into_iter()
+        .map(|part| serde_json::to_string(&part).unwrap())
+        .collect();
+    canonical.sort_unstable();
+    canonical
+}
+
 /// Whether the connection's progress hub holds no subscription or buffered token.
 async fn progress_idle(source: &Mcp) -> bool {
     let state = source.state.lock().await;
@@ -861,22 +876,15 @@ async fn two_connections_keep_their_progress_hubs_isolated() {
     assert_eq!(second_result.unwrap(), Content::text("second"));
     assert_eq!(first_recorder.events().len(), progress_parts().len());
     assert_eq!(second_recorder.events().len(), progress_parts().len());
+    let expected = canonical_parts(progress_parts());
     assert_eq!(
-        first_recorder
-            .events()
-            .into_iter()
-            .map(|event| event.part)
-            .collect::<Vec<_>>(),
-        progress_parts(),
+        canonical_parts(first_recorder.events().into_iter().map(|event| event.part)),
+        expected,
         "the first sink only saw its own call"
     );
     assert_eq!(
-        second_recorder
-            .events()
-            .into_iter()
-            .map(|event| event.part)
-            .collect::<Vec<_>>(),
-        progress_parts(),
+        canonical_parts(second_recorder.events().into_iter().map(|event| event.part)),
+        expected,
         "the second sink only saw its own call"
     );
 }

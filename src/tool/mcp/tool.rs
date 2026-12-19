@@ -143,8 +143,9 @@ impl Remote {
     /// The timeout wraps the whole wait, and dropping the future sends the protocol's cancellation
     /// best-effort. Early notifications are buffered by `ProgressHub` until this call subscribes, and
     /// the subscription is kept briefly after the response so notifications already spawned by the
-    /// service can drain in order before the token is unregistered. Without a sink the same request
-    /// path runs with no subscriber and discards any notifications the server still sent.
+    /// service can drain before the token is unregistered, in scheduler-dependent order. Without a
+    /// sink the same request path runs with no subscriber and discards any notifications the server
+    /// still sent.
     async fn call_with_progress(
         &self,
         request: CallToolRequestParams,
