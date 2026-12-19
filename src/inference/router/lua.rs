@@ -8,7 +8,9 @@
 //! `debug` or network surface, and no Rust callback, credential or store crosses into Lua: the
 //! script sees one table of plain data — including a safe request summary with kind, requested
 //! output, unique input `PartKind`s, option ids, `max_output_tokens` and measurements, never message
-//! contents or credential values — and returns `nil` or
+//! contents or credential values. Unsigned measurements that fit in a Lua integer are integers;
+//! values above `i64::MAX` are exact base-10 strings so no value is rounded through `f64`. The script
+//! returns `nil` or
 //! `{ provider = "...", model = "...", operation = "..." }`.
 //!
 //! `nil` asks for the router's default selection only when the call already fixes an operation
@@ -374,6 +376,9 @@ fn context_table(lua: &Lua, context: &RouteContext<'_>) -> Result<Table> {
 }
 
 /// Build the safe request summary a Lua policy sees: shapes and counts, never contents or values.
+///
+/// `max_output_tokens` and measurement values are Lua integers when they fit in `i64`; a `u64`
+/// measurement above `i64::MAX` is an exact decimal string so no precision is lost.
 fn request_table(lua: &Lua, request: RoutingRequest<'_>) -> Result<Table> {
     let table = lua.create_table().map_err(policy_failure)?;
     let (kind, output, options, max_output_tokens, measurement) = match request {
@@ -409,18 +414,21 @@ fn request_table(lua: &Lua, request: RoutingRequest<'_>) -> Result<Table> {
         .map_err(policy_failure)?;
     if let Some(max_output_tokens) = max_output_tokens {
         table
-            .set("max_output_tokens", lua_u64(u64::from(max_output_tokens)))
+            .set(
+                "max_output_tokens",
+                lua_u64(lua, u64::from(max_output_tokens))?,
+            )
             .map_err(policy_failure)?;
     }
     let measurement_table = lua.create_table().map_err(policy_failure)?;
     if let Some(input_tokens) = measurement.input_tokens {
         measurement_table
-            .set("input_tokens", lua_u64(input_tokens))
+            .set("input_tokens", lua_u64(lua, input_tokens)?)
             .map_err(policy_failure)?;
     }
     if let Some(max_input_bytes) = measurement.max_input_bytes {
         measurement_table
-            .set("max_input_bytes", lua_u64(max_input_bytes))
+            .set("max_input_bytes", lua_u64(lua, max_input_bytes)?)
             .map_err(policy_failure)?;
     }
     table
@@ -429,11 +437,17 @@ fn request_table(lua: &Lua, request: RoutingRequest<'_>) -> Result<Table> {
     Ok(table)
 }
 
-/// Convert a `u64` into a Lua number, keeping an exact integer when it fits.
-fn lua_u64(value: u64) -> Value {
+/// Convert a `u64` into a Lua value without losing precision.
+///
+/// Values that fit in Lua's signed 64-bit integer remain numbers; larger values become their exact
+/// base-10 string so a script never sees a rounded value.
+fn lua_u64(lua: &Lua, value: u64) -> Result<Value> {
     match i64::try_from(value) {
-        Ok(value) => Value::Integer(value),
-        Err(_) => Value::Number(value as f64),
+        Ok(value) => Ok(Value::Integer(value)),
+        Err(_) => Ok(Value::String(
+            lua.create_string(value.to_string())
+                .map_err(policy_failure)?,
+        )),
     }
 }
 
@@ -1310,7 +1324,9 @@ mod tests {
                 assert(ctx.request.options[1] == "test/option")
                 assert(#ctx.request.options == 1)
                 assert(ctx.request.max_output_tokens == 64)
+                assert(math.type(ctx.request.measurement.input_tokens) == "integer")
                 assert(ctx.request.measurement.input_tokens == 120)
+                assert(math.type(ctx.request.measurement.max_input_bytes) == "integer")
                 assert(ctx.request.measurement.max_input_bytes == 4096)
                 assert(ctx.request.messages == nil)
                 assert(ctx.request.instructions == nil)
@@ -1420,6 +1436,65 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(decision.operation, Operation::Decide);
+    }
+
+    #[test]
+    fn the_request_summary_preserves_large_u64_measurements_exactly() {
+        let candidates = vec![media_candidate()];
+        let policy = LuaPolicy::new(
+            r#"function route(ctx)
+                assert(type(ctx.request.measurement.input_tokens) == "string")
+                assert(ctx.request.measurement.input_tokens == "18446744073709551615")
+                assert(type(ctx.request.measurement.max_input_bytes) == "string")
+                assert(ctx.request.measurement.max_input_bytes == "9223372036854775808")
+                return { provider = "media", model = "vendor/media", operation = "chat" }
+            end"#,
+        )
+        .unwrap();
+        let mut request = ModelRequest::default();
+        request.measurement.input_tokens = Some(u64::MAX);
+        request.measurement.max_input_bytes = Some(9_223_372_036_854_775_808);
+        policy
+            .choose(&RouteContext {
+                model_hint: "anything",
+                candidates: &candidates,
+                operation: None,
+                request: RoutingRequest::Generate(&request),
+                classification: None,
+            })
+            .unwrap()
+            .unwrap();
+
+        let boundary = LuaPolicy::new(
+            r#"function route(ctx)
+                assert(math.type(ctx.request.measurement.input_tokens) == "integer")
+                assert(ctx.request.measurement.input_tokens == 9223372036854775807)
+                assert(type(ctx.request.measurement.max_input_bytes) == "string")
+                assert(ctx.request.measurement.max_input_bytes == "9223372036854775808")
+                assert(math.type(ctx.request.max_output_tokens) == "integer")
+                assert(ctx.request.max_output_tokens == 4294967295)
+                return { provider = "media", model = "vendor/media", operation = "chat" }
+            end"#,
+        )
+        .unwrap();
+        let request = ModelRequest {
+            max_output_tokens: Some(u32::MAX),
+            measurement: RequestMeasurement {
+                input_tokens: Some(9_223_372_036_854_775_807),
+                max_input_bytes: Some(9_223_372_036_854_775_808),
+            },
+            ..ModelRequest::default()
+        };
+        boundary
+            .choose(&RouteContext {
+                model_hint: "anything",
+                candidates: &candidates,
+                operation: None,
+                request: RoutingRequest::Generate(&request),
+                classification: None,
+            })
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

@@ -4,7 +4,8 @@ use async_trait::async_trait;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{
-    DecisionResponse, EmbedResponse, GenerateResponse, Limits, ModelRef, Stream, StreamEvent, Usage,
+    DecisionResponse, EmbedResponse, GenerateResponse, Limits, ModelRef, ReasoningAccounting,
+    Stream, StreamEvent, Usage,
 };
 use crate::message::{Content, Part, PartKind, Role};
 
@@ -114,14 +115,26 @@ impl ResponseCheck {
             )
             .at("outcome.usage.input_tokens"));
         }
+        let output_side_tokens = match usage.details.output.reasoning_accounting {
+            ReasoningAccounting::IncludedInOutput => usage.output_tokens,
+            ReasoningAccounting::Additional | ReasoningAccounting::Unknown => {
+                let reasoning = usage.details.output.reasoning_tokens.unwrap_or(0);
+                usage.output_tokens.checked_add(reasoning).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Unusable,
+                        "provider reported output and reasoning tokens that overflow the output total",
+                    )
+                    .at("outcome.usage.output_tokens")
+                })?
+            }
+        };
         if let Some(limit) = self.limits.max_output_tokens
-            && usage.output_tokens > u64::from(limit)
+            && output_side_tokens > u64::from(limit)
         {
             return Err(Error::new(
                 ErrorKind::Unusable,
                 format!(
-                    "provider reported {} output tokens, exceeding the route target's max_output_tokens limit {limit}",
-                    usage.output_tokens
+                    "provider reported {output_side_tokens} output-side tokens, exceeding the route target's max_output_tokens limit {limit}"
                 ),
             )
             .at("outcome.usage.output_tokens"));

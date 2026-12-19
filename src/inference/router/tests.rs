@@ -11,10 +11,11 @@ use async_trait::async_trait;
 use super::*;
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{
-    Capabilities, Decider, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse,
+    Capabilities, Decider, DecisionRequest, DecisionResponse, Details, EmbedRequest, EmbedResponse,
     Embedder, FinishReason, GenerateResponse, Generator, Lifecycle, Limits, ModelRef, ModelRequest,
-    Operation, Options, Outcome, Provider, ProviderOptions, Question, QuestionKind,
-    RequestMeasurement, RoutingRequest, Stream, StreamEvent, Usage, Verdict,
+    Operation, Options, Outcome, OutputTokenUsage, Provider, ProviderOptions, Question,
+    QuestionKind, ReasoningAccounting, RequestMeasurement, RoutingRequest, Stream, StreamEvent,
+    Usage, Verdict,
 };
 use crate::message::{
     Content, MediaSource, Message, Part, PartKind, Role, ToolArguments, ToolCall, ToolDefinition,
@@ -74,9 +75,28 @@ impl Fake {
 
 #[async_trait]
 impl Generator for Fake {
+    fn accepts_for(&self, operation: Operation) -> Option<&'static [&'static str]> {
+        operation.output_kind().is_some().then_some(&[])
+    }
+
     async fn generate(&self, model: &ModelRef, _request: ModelRequest) -> Result<GenerateResponse> {
         self.record(Call::Generate(model.clone()))?;
         Ok(self.answer(model))
+    }
+
+    async fn generate_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
+        if operation.output_kind().is_none() {
+            return Err(Error::unsupported(format!(
+                "this test generator does not serve generation operation {operation:?}"
+            ))
+            .at("operation"));
+        }
+        self.generate(model, request).await
     }
 
     async fn generate_stream(
@@ -89,6 +109,21 @@ impl Generator for Fake {
             answer: self.answer(model),
             sent: false,
         }))
+    }
+
+    async fn generate_stream_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        if operation.output_kind().is_none() {
+            return Err(Error::unsupported(format!(
+                "this test generator does not serve generation operation {operation:?}"
+            ))
+            .at("operation"));
+        }
+        self.generate_stream(model, request).await
     }
 }
 
@@ -4594,6 +4629,10 @@ struct FixedResponses {
 
 #[async_trait]
 impl Generator for FixedResponses {
+    fn accepts_for(&self, operation: Operation) -> Option<&'static [&'static str]> {
+        operation.output_kind().is_some().then_some(&[])
+    }
+
     async fn generate(
         &self,
         _model: &ModelRef,
@@ -4602,12 +4641,42 @@ impl Generator for FixedResponses {
         Ok(self.generate.clone())
     }
 
+    async fn generate_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
+        if operation.output_kind().is_none() {
+            return Err(Error::unsupported(format!(
+                "this test generator does not serve generation operation {operation:?}"
+            ))
+            .at("operation"));
+        }
+        self.generate(model, request).await
+    }
+
     async fn generate_stream(
         &self,
         _model: &ModelRef,
         _request: ModelRequest,
     ) -> Result<Box<dyn Stream>> {
         Err(Error::internal("no stream"))
+    }
+
+    async fn generate_stream_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        if operation.output_kind().is_none() {
+            return Err(Error::unsupported(format!(
+                "this test generator does not serve generation operation {operation:?}"
+            ))
+            .at("operation"));
+        }
+        self.generate_stream(model, request).await
     }
 }
 
@@ -5121,4 +5190,440 @@ async fn a_prior_stream_error_is_preserved_by_the_routed_stream() {
     assert_eq!(stream.next().await.unwrap().unwrap_err(), failure);
     assert!(stream.next().await.is_none());
     assert_eq!(stream.result().unwrap_err(), failure);
+}
+
+#[tokio::test]
+async fn invalid_generation_output_kinds_are_invalid_at_output_before_classifier_or_policy() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    router
+        .register_provider("primary", provider(&calls))
+        .unwrap();
+    router
+        .register_target(target("primary", "vendor/model", "model", "chat model"))
+        .unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let classifier = TestClassifier::answering(
+        RoutingClassification::new(serde_json::json!({})),
+        Arc::clone(&order),
+    );
+    let policy = TestPolicy::new(None);
+    let seen = Arc::clone(&policy.seen);
+    let router = router.with_classifier(classifier).with_policy(policy);
+
+    for kind in [
+        PartKind::File,
+        PartKind::Data,
+        PartKind::ToolCall,
+        PartKind::ToolResult,
+        PartKind::Reasoning,
+    ] {
+        let mut request = request();
+        request.output = Some(kind);
+        let error = router.generate("model", request).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{kind:?}");
+        assert_eq!(error.field.as_deref(), Some("output"), "{kind:?}");
+    }
+    assert!(calls_of(&calls).is_empty(), "provider must not be called");
+    assert!(
+        order.lock().unwrap().is_empty(),
+        "classifier must not be called"
+    );
+    assert!(seen.lock().unwrap().is_empty(), "policy must not be called");
+}
+
+struct ChatOnlyGenerator {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Generator for ChatOnlyGenerator {
+    async fn generate(&self, model: &ModelRef, _request: ModelRequest) -> Result<GenerateResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(GenerateResponse {
+            model: model.clone(),
+            message: Message::assistant("ok"),
+            finish: FinishReason::Stop,
+            outcome: Outcome::default(),
+            warnings: Vec::new(),
+        })
+    }
+
+    async fn generate_stream(
+        &self,
+        _model: &ModelRef,
+        _request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        Err(Error::internal("no stream"))
+    }
+}
+
+#[tokio::test]
+async fn a_video_operation_the_provider_does_not_serve_is_filtered_before_policy() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(Provider::new(Arc::new(ChatOnlyGenerator {
+        calls: Arc::clone(&calls),
+    })));
+    let mut router = Router::new();
+    router.register_provider("primary", provider).unwrap();
+    router
+        .register_target(target_with(
+            "primary",
+            "vendor/video",
+            "video",
+            "declares video",
+            Capabilities {
+                outputs: vec![PartKind::Video],
+                operations: vec![Operation::Video],
+                ..Capabilities::default()
+            },
+        ))
+        .unwrap();
+    let decision = RouteDecision {
+        provider: "primary".to_owned(),
+        model: ModelRef::new("vendor/video").unwrap(),
+        operation: Operation::Video,
+    };
+    let policy = TestPolicy::new(Some(decision));
+    let seen = Arc::clone(&policy.seen);
+    let router = router.with_policy(policy);
+    let mut request = request();
+    request.output = Some(PartKind::Video);
+
+    let error = router.generate("video", request).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("operation"), "{error:?}");
+    assert!(seen.lock().unwrap().is_empty(), "policy must not run");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not run");
+}
+
+struct FixedAnswerStream {
+    answer: GenerateResponse,
+}
+
+#[async_trait]
+impl Stream for FixedAnswerStream {
+    async fn next(&mut self) -> Option<Result<StreamEvent>> {
+        None
+    }
+
+    fn result(self: Box<Self>) -> Result<GenerateResponse> {
+        Ok(self.answer)
+    }
+
+    async fn close(self: Box<Self>) {}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CapturedCall {
+    operation: Operation,
+    max_output_tokens: Option<u32>,
+    streamed: bool,
+}
+
+struct ChatAndImageGenerator {
+    seen: Arc<Mutex<Vec<CapturedCall>>>,
+}
+
+#[async_trait]
+impl Generator for ChatAndImageGenerator {
+    fn accepts(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn accepts_for(&self, operation: Operation) -> Option<&'static [&'static str]> {
+        matches!(operation, Operation::Chat | Operation::Image).then_some(&[])
+    }
+
+    async fn generate(
+        &self,
+        _model: &ModelRef,
+        _request: ModelRequest,
+    ) -> Result<GenerateResponse> {
+        Err(Error::internal("use the operation-aware door"))
+    }
+
+    async fn generate_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
+        self.seen.lock().unwrap().push(CapturedCall {
+            operation,
+            max_output_tokens: request.max_output_tokens,
+            streamed: false,
+        });
+        match operation {
+            Operation::Chat => Ok(GenerateResponse {
+                model: model.clone(),
+                message: Message::assistant("ok"),
+                finish: FinishReason::Stop,
+                outcome: Outcome::default(),
+                warnings: Vec::new(),
+            }),
+            Operation::Image => Ok(GenerateResponse {
+                model: model.clone(),
+                message: Message {
+                    role: Role::Assistant,
+                    content: Content::new([media_part(PartKind::Image, inline_source(1))]),
+                    metadata: None,
+                },
+                finish: FinishReason::Stop,
+                outcome: Outcome::default(),
+                warnings: Vec::new(),
+            }),
+            _ => Err(Error::unsupported(format!(
+                "this test generator does not serve {operation:?}"
+            ))
+            .at("operation")),
+        }
+    }
+
+    async fn generate_stream(
+        &self,
+        _model: &ModelRef,
+        _request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        Err(Error::internal("use the operation-aware door"))
+    }
+
+    async fn generate_stream_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        self.seen.lock().unwrap().push(CapturedCall {
+            operation,
+            max_output_tokens: request.max_output_tokens,
+            streamed: true,
+        });
+        if operation != Operation::Chat {
+            return Err(Error::unsupported("only chat streams here").at("operation"));
+        }
+        Ok(Box::new(FixedAnswerStream {
+            answer: GenerateResponse {
+                model: model.clone(),
+                message: Message::assistant("ok"),
+                finish: FinishReason::Stop,
+                outcome: Outcome {
+                    usage: Usage {
+                        output_tokens: 101,
+                        ..Usage::default()
+                    },
+                    ..Outcome::default()
+                },
+                warnings: Vec::new(),
+            },
+        }))
+    }
+}
+
+#[tokio::test]
+async fn a_multi_operation_target_injects_its_ceiling_only_into_chat() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(Provider::new(Arc::new(ChatAndImageGenerator {
+        seen: Arc::clone(&seen),
+    })));
+    let build = |operation: Operation| {
+        let mut router = Router::new();
+        router
+            .register_provider("primary", Arc::clone(&provider))
+            .unwrap();
+        router
+            .register_target(RouteTarget {
+                limits: Limits {
+                    max_output_tokens: Some(100),
+                    ..Limits::default()
+                },
+                ..target_with(
+                    "primary",
+                    "vendor/model",
+                    "model",
+                    "chat and image",
+                    Capabilities {
+                        outputs: vec![PartKind::Text, PartKind::Image],
+                        operations: vec![Operation::Chat, Operation::Image],
+                        ..Capabilities::default()
+                    },
+                )
+            })
+            .unwrap();
+        let decision = RouteDecision {
+            provider: "primary".to_owned(),
+            model: ModelRef::new("vendor/model").unwrap(),
+            operation,
+        };
+        router.with_policy(TestPolicy::new(Some(decision)))
+    };
+
+    build(Operation::Chat)
+        .generate("model", request())
+        .await
+        .unwrap();
+    let mut image_request = request();
+    image_request.output = Some(PartKind::Image);
+    build(Operation::Image)
+        .generate("model", image_request)
+        .await
+        .unwrap();
+
+    let mut stream = build(Operation::Chat)
+        .generate_stream("model", request())
+        .await
+        .unwrap();
+    assert!(stream.next().await.is_none());
+    let error = stream.result().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable, "{error:?}");
+    assert_eq!(
+        error.field.as_deref(),
+        Some("outcome.usage.output_tokens"),
+        "{error:?}"
+    );
+
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [
+            CapturedCall {
+                operation: Operation::Chat,
+                max_output_tokens: Some(100),
+                streamed: false,
+            },
+            CapturedCall {
+                operation: Operation::Image,
+                max_output_tokens: None,
+                streamed: false,
+            },
+            CapturedCall {
+                operation: Operation::Chat,
+                max_output_tokens: Some(100),
+                streamed: true,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn additional_reasoning_tokens_count_toward_the_output_ceiling() {
+    let build = |usage: Usage, limits: Limits| {
+        let generate = GenerateResponse {
+            outcome: Outcome {
+                usage,
+                ..Outcome::default()
+            },
+            ..valid_generate_response("vendor/model")
+        };
+        let responses = FixedResponses {
+            generate,
+            embed: valid_embed_response("vendor/model"),
+            decide: valid_decide_response("vendor/model"),
+        };
+        let mut router = Router::new();
+        router
+            .register_provider("primary", fixed_provider(responses))
+            .unwrap();
+        router
+            .register_target(RouteTarget {
+                limits,
+                ..all_operations_target(Limits::default())
+            })
+            .unwrap();
+        router.with_policy(ChatChoicePolicy)
+    };
+    let reasoning = |output_tokens, tokens, accounting| Usage {
+        output_tokens,
+        details: Details {
+            output: OutputTokenUsage {
+                reasoning_tokens: Some(tokens),
+                reasoning_accounting: accounting,
+            },
+            ..Details::default()
+        },
+        ..Usage::default()
+    };
+    let limit = Limits {
+        max_output_tokens: Some(100),
+        ..Limits::default()
+    };
+
+    let error = build(reasoning(100, 1, ReasoningAccounting::Additional), limit)
+        .generate("model", request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("outcome.usage.output_tokens"));
+
+    let error = build(reasoning(100, 1, ReasoningAccounting::Unknown), limit)
+        .generate("model", request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("outcome.usage.output_tokens"));
+
+    build(
+        reasoning(100, 1, ReasoningAccounting::IncludedInOutput),
+        limit,
+    )
+    .generate("model", request())
+    .await
+    .unwrap();
+    build(reasoning(99, 1, ReasoningAccounting::Additional), limit)
+        .generate("model", request())
+        .await
+        .unwrap();
+
+    let error = build(
+        reasoning(u64::MAX, 1, ReasoningAccounting::Additional),
+        Limits::default(),
+    )
+    .generate("model", request())
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("outcome.usage.output_tokens"));
+}
+
+#[tokio::test]
+async fn streamed_additional_reasoning_tokens_are_checked_at_result() {
+    let answer = GenerateResponse {
+        outcome: Outcome {
+            usage: Usage {
+                output_tokens: 100,
+                details: Details {
+                    output: OutputTokenUsage {
+                        reasoning_tokens: Some(1),
+                        reasoning_accounting: ReasoningAccounting::Additional,
+                    },
+                    ..Details::default()
+                },
+                ..Usage::default()
+            },
+            ..Outcome::default()
+        },
+        ..valid_generate_response("vendor/model")
+    };
+    let provider = Arc::new(Provider::new(Arc::new(ScriptedRoutedGenerator {
+        events: Vec::new(),
+        answer: Ok(answer),
+        closes: None,
+    })));
+    let mut router = Router::new();
+    router.register_provider("primary", provider).unwrap();
+    router
+        .register_target(RouteTarget {
+            limits: Limits {
+                max_output_tokens: Some(100),
+                ..Limits::default()
+            },
+            ..target("primary", "vendor/model", "model", "chat model")
+        })
+        .unwrap();
+    let router = router.with_policy(ChatChoicePolicy);
+
+    let mut stream = router.generate_stream("model", request()).await.unwrap();
+    assert!(stream.next().await.is_none());
+    let error = stream.result().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("outcome.usage.output_tokens"));
 }

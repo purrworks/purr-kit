@@ -77,6 +77,17 @@ impl Operation {
             Self::Decide,
         ]
     }
+
+    /// The output shape this generation operation produces, or `None` for embedding and decision.
+    pub(crate) const fn output_kind(self) -> Option<PartKind> {
+        match self {
+            Self::Chat | Self::Transcribe => Some(PartKind::Text),
+            Self::Speech => Some(PartKind::Audio),
+            Self::Image => Some(PartKind::Image),
+            Self::Video => Some(PartKind::Video),
+            Self::Embed | Self::Decide => None,
+        }
+    }
 }
 
 /// What a model accepts, produces and serves.
@@ -178,6 +189,11 @@ pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_input_tokens: Option<u32>,
     /// Cap on output tokens in one response.
+    ///
+    /// The router installs this ceiling on a routed conversation (`Operation::Chat`) request when the
+    /// caller left `ModelRequest.max_output_tokens` unset, and checks returned usage against it.
+    /// Operations whose request shapes carry no token ceiling (image, speech, transcription) do not
+    /// receive an injected value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     /// Cap on a single binary input (an audio payload, say) in bytes. Token

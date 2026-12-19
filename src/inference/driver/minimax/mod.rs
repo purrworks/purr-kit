@@ -85,7 +85,8 @@ use crate::inference::driver::transport::{
     retry_after_millis,
 };
 use crate::inference::{
-    GenerateResponse, Generator, ModelRef, ModelRequest, Provider, ProviderOptions, Stream, accept,
+    GenerateResponse, Generator, ModelRef, ModelRequest, Operation, Provider, ProviderOptions,
+    Stream, accept,
 };
 use crate::message::PartKind;
 use crate::tracing::{Marked, event};
@@ -104,6 +105,8 @@ use config::Resource;
 
 /// The option names this driver's generator understands.
 const ACCEPTS: &[&str] = &[ImagesOptions::ID, SpeechOptions::ID];
+const IMAGE_ACCEPTS: &[&str] = &[ImagesOptions::ID];
+const SPEECH_ACCEPTS: &[&str] = &[SpeechOptions::ID];
 
 /// One host, one credential, and the deadlines between them.
 #[derive(Debug, Clone)]
@@ -325,6 +328,43 @@ fn route(request: &ModelRequest) -> Result<Route> {
     }
 }
 
+/// Which route one selected generation operation names.
+///
+/// MiniMax serves only image and speech generation; no operation-less default exists here.
+fn route_for(operation: Operation, request: &ModelRequest) -> Result<Route> {
+    crate::inference::provider::operation_output(operation, request)?;
+    match operation {
+        Operation::Image => {
+            accept(&request.options, IMAGE_ACCEPTS)?;
+            require_option::<ImagesOptions>(&request.options, operation)?;
+            Ok(Route::Images)
+        }
+        Operation::Speech => {
+            accept(&request.options, SPEECH_ACCEPTS)?;
+            require_option::<SpeechOptions>(&request.options, operation)?;
+            Ok(Route::Speech)
+        }
+        _ => Err(Error::unsupported(format!(
+            "this driver does not serve generation operation {operation:?}"
+        ))
+        .at("operation")),
+    }
+}
+
+fn require_option<T: ProviderOptions>(
+    options: &crate::inference::Options,
+    operation: Operation,
+) -> Result<()> {
+    if options.get::<T>().is_some() {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "the {operation:?} operation requires the {} option set",
+        T::ID
+    ))
+    .at(format!("options.{}", T::ID)))
+}
+
 /// What one whole call answered with, before it is read.
 #[derive(Debug)]
 struct Posted {
@@ -367,9 +407,62 @@ impl Generator for MiniMax {
         ACCEPTS
     }
 
+    fn accepts_for(&self, operation: Operation) -> Option<&'static [&'static str]> {
+        match operation {
+            Operation::Image => Some(IMAGE_ACCEPTS),
+            Operation::Speech => Some(SPEECH_ACCEPTS),
+            Operation::Chat
+            | Operation::Transcribe
+            | Operation::Video
+            | Operation::Embed
+            | Operation::Decide => None,
+        }
+    }
+
     async fn generate(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
         accept(&request.options, ACCEPTS)?;
         let route = route(&request)?;
+        self.dispatch_generate(route, model, request).await
+    }
+
+    async fn generate_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
+        let route = route_for(operation, &request)?;
+        self.dispatch_generate(route, model, request).await
+    }
+
+    async fn generate_stream(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        accept(&request.options, ACCEPTS)?;
+        let route = route(&request)?;
+        self.dispatch_stream(route, model, request).await
+    }
+
+    async fn generate_stream_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        let route = route_for(operation, &request)?;
+        self.dispatch_stream(route, model, request).await
+    }
+}
+
+impl MiniMax {
+    async fn dispatch_generate(
+        &self,
+        route: Route,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
         event!(
             info,
             route = crate::tracing::debug(route),
@@ -382,13 +475,12 @@ impl Generator for MiniMax {
         }
     }
 
-    async fn generate_stream(
+    async fn dispatch_stream(
         &self,
+        route: Route,
         model: &ModelRef,
         request: ModelRequest,
     ) -> Result<Box<dyn Stream>> {
-        accept(&request.options, ACCEPTS)?;
-        let route = route(&request)?;
         event!(
             info,
             route = crate::tracing::debug(route),

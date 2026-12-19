@@ -49,6 +49,9 @@ pub struct Details {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cache_writes: BTreeMap<CacheTtl, u64>,
     /// Output-side detail.
+    ///
+    /// `output_tokens` is the generated total; when reasoning is `Additional` (or `Unknown`), response
+    /// limit checks count reported reasoning tokens beside the total rather than assuming inclusion.
     #[serde(default)]
     pub output: OutputTokenUsage,
 }

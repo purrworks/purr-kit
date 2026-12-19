@@ -28,6 +28,14 @@ the last release; the crate version is unchanged until a release cuts it.
   `Default`. Measurements are caller assertions: drivers ignore them, the router uses them only for
   targets that declare the matching `Limits`, and the crate performs no token counting or URL size
   resolution.
+- **Breaking:** `Generator` gains operation-aware declarations `accepts_for`, `generate_for` and
+  `generate_stream_for`; their defaults serve only `Chat` through the existing methods and refuse
+  every other generation operation. `Provider` gains `generate_for` and `generate_stream_for`, and
+  `accepted_options` / `project_options` now read per-operation declarations instead of sharing one
+  generator option list across every generation operation. Existing direct
+  `Provider::generate` / `generate_stream` and existing custom `Generator` implementations remain
+  compatible wrappers; built-in drivers declare their real operations and validate that
+  operation, route and options agree before any network call.
 - **Breaking:** `ProviderOptions` gains a defaulted `requires_hosted_web_search(&self) -> bool`
   method; `Options::requires_hosted_web_search()` returns true when any carried option asks for it,
   and OpenAI `ResponsesOptions` returns true when its hosted tools contain `WebSearch`. The router
@@ -37,25 +45,31 @@ the last release; the crate version is unchanged until a release cuts it.
   selector by provider registration, active `Lifecycle` at dispatch time, declared
   `Capabilities.inputs`, requested generation output kind, measurable `Limits`, provider operation
   availability, options and the hosted-web-search capability required by each candidate's projected
-  option set. The classifier and policy see only
-  eligible candidates; option validation and projection count only eligible targets; a selected
-  target's `max_output_tokens` ceiling is installed when the caller left it unset; and explicit
-  policy decisions are revalidated. A matched hint whose targets are all filtered returns the
-  constraint error rather than `UnknownModel`.
+  option set. The classifier and policy see only eligible candidates; option validation and
+  projection count only eligible targets; an option the selected provider accepts only for another
+  operation is refused as `Invalid` rather than projected away; a selected target's
+  `max_output_tokens` ceiling is installed only on `Chat` requests (never injected into image,
+  speech or transcription request shapes); and explicit policy decisions are revalidated. Generation
+  output shapes are checked before candidate filtering, so `File`, `Data`, `ToolCall`, `ToolResult`
+  and `Reasoning` are `Invalid` at `output` matching direct `Provider`. A matched hint whose targets
+  are all filtered returns the constraint error rather than `UnknownModel`.
 - **Breaking:** routed responses are checked against the selected target: `GenerateResponse`,
   `EmbedResponse` and `DecisionResponse` must name the exact selected canonical `ModelRef`
   (provider aliases must be registered under the canonical reference the provider returns),
   generation responses must be assistant messages whose every `PartKind` is declared by
   `Capabilities.outputs`, and reported usage above declared `Limits.max_input_tokens` or
-  `Limits.max_output_tokens` is `Unusable`. Routed streams apply the same checks in
-  `Stream::result` while delegating `next` and `close` unchanged. Direct `Provider` calls keep their
-  own boundary and do not gain these model-catalog checks.
+  `Limits.max_output_tokens` is `Unusable`; `Additional` reasoning tokens are counted beside
+  `output_tokens`, `Unknown` is counted conservatively, and overflow is `Unusable`. Routed streams
+  apply the same checks in `Stream::result` while delegating `next` and `close` unchanged. Direct
+  `Provider` calls keep their own boundary and do not gain these model-catalog checks.
 - **Breaking:** `router-lua` decisions now require `operation` (`chat`, `transcribe`, `speech`,
   `image`, `video`, `embed`, `decide`) and validate it like a Rust `RouteDecision`; `nil` keeps the
   default only for fixed embedding/decision calls and generation without an operation fails closed.
   The Lua context adds a safe `request` summary (kind, requested output, unique input `PartKind`s,
-  option ids, `max_output_tokens`, measurement values) without message contents or option values.
-  VM limits and the removed globals/string patterns are unchanged.
+  option ids, `max_output_tokens`, measurement values) without message contents or option values;
+  `u64` measurements above `i64::MAX` are exact base-10 strings rather than lossy floats, while
+  ordinary values stay Lua integers. VM limits and the removed globals/string patterns are
+  unchanged.
 
 ### Added
 

@@ -175,8 +175,9 @@ tool/mcp/    transport  服务器在哪，以及这个来源与它保持的那�
 相同的 `inputs` 与 `outputs`，只在 `Operation` 上不同；两者之间不做任何推断。空的 `outputs` 不声明任何
 输出形状，`embedding_dimensions` 也不声明输出种类或 operation。
 
-`inference::router` 是每次调用各自选一次目标并派发的选择器，不是循环，也不是存储：在任何分类器或
-策略运行之前，它先把已注册目标过滤成一组可用候选。目标只有在以下条件全部成立时才可用：供应商已注册；
+`inference::router` 是每次调用各自选一次目标并派发的选择器，不是循环，也不是存储：它先校验生成请求的
+输出形状——非生成内容种类在 `output` 上报 `Invalid`，与 `Provider` 一致——再在任何分类器或策略运行之前
+把已注册目标过滤成一组可用候选。目标只有在以下条件全部成立时才可用：供应商已注册；
 派发时刻其 `Lifecycle` 仍有效；`Capabilities.inputs` 接受请求里的每一种输入内容类型（instructions、
 消息、嵌套的工具结果内容、向量文档与判定输入）；生成请求要求的输出种类（`ModelRequest::output` 为
 `None` 时即文本）已在 `Capabilities.outputs` 中声明，且目标声明了至少一个兼容的 operation；目标声明的每个
@@ -186,8 +187,13 @@ tool/mcp/    transport  服务器在哪，以及这个来源与它保持的那�
 后 BM25 的默认选择；生成调用不会虚构 operation，所以它的策略必须返回一个指明 operation 的
 `RouteDecision`。每个显式选择都会重新按同一组约束、目标声明的与供应商可提供的 operation、以及
 operation 与输出种类的兼容性校验，并在最终校验前立刻再次读取派发时钟上的 `Lifecycle`，因此在分类器或
-策略运行期间退役的目标仍会被拒绝；调用方未设置 `max_output_tokens` 时会填入所选目标的输出上限，然后通过
-该供应商的公开方法派发一次。它不重试；回退由调用方自己决定。`RouteTarget` 与 `RouteCandidate` 带着路由
+策略运行期间退役的目标仍会被拒绝。属于所选供应商但对应另一个 operation 的 option 会以 `Invalid` 拒绝，
+而不是被投影静默丢弃；只有选中的 `Chat` 请求且调用方未设置 `max_output_tokens` 时才会填入目标的输出上限，
+因为 image、speech 与 transcription 的请求形状没有这个字段。派发通过按所选 operation 工作的
+`Provider::generate_for` / `Provider::generate_stream_for` 执行一次。`Generator` 按 operation 声明自己
+支持的 operation 与接受的 option id，默认保守地只支持 `Chat`，并校验自己的具体路由与 options 和所选
+operation 一致；不带 operation 的 `Provider::generate` / `Provider::generate_stream` 保持原有兼容行为。
+它不重试；回退由调用方自己决定。`RouteTarget` 与 `RouteCandidate` 带着路由
 决定要读的模型事实——`Capabilities`、`Limits` 与 `Lifecycle`；`RouteDecision` 指名供应商、模型与
 `Operation`，`RouteContext` 则带着 `RoutingRequest`，让策略能从实际请求选出生成操作的种类。分类器与
 策略都是应用实现的 seam：分类器能看到请求（`RoutingRequest`）和排好序的可用候选，策略能看到请求、可用
@@ -196,14 +202,16 @@ operation 与输出种类的兼容性校验，并在最终校验前立刻再次�
 Lua 上下文只暴露安全的请求摘要——请求种类、要求的输出、去重后的输入 `PartKind`、option id、
 `max_output_tokens` 与测量值——不暴露消息内容或 option 值。Lua 决策必须带有按 wire 名拼写的
 `operation`；`nil` 只在固定 `embed` 或 `decide` operation 时回退到默认选择，生成决策缺少 operation 则失败关闭。
+能放进 Lua 整数的测量值保持数字形式，更大的 `u64` 值使用精确十进制字符串。
 指令预算只统计 Lua 字节码：C 库调用在原生代码里运行，由内存上限和输入大小约束，而不是由 hook
 中断，所以脚本属于可信配置，限额应保持保守。
 
 路由调用返回之后，响应仍须与约束选中的目标一致：`GenerateResponse`、`EmbedResponse` 与
 `DecisionResponse` 必须写明精确选中的 `ModelRef`（因此供应商的别名必须按供应商实际返回的规范引用注册），
 生成响应必须是 assistant 消息，且其中每个返回的 `PartKind` 都已在 `Capabilities.outputs` 中声明；
-返回的 usage 不得超过目标声明的 `Limits.max_input_tokens` 与 `Limits.max_output_tokens`。响应侧的违规是
-响应坐标上的 `Unusable`。路由流把 `next` 与 `close` 原样委托给供应商流，并在 `result` 中、拿到拼装答案
+返回的 usage 不得超过目标声明的 `Limits.max_input_tokens` 与 `Limits.max_output_tokens`。输出侧记账在
+accounting 为 `Additional` 时把报告的 reasoning token 加到 `output_tokens` 上（`Unknown` 时也保守计入），
+溢出为 `Unusable`。响应侧的违规是响应坐标上的 `Unusable`。路由流把 `next` 与 `close` 原样委托给供应商流，并在 `result` 中、拿到拼装答案
 之后执行同样的检查。直接调用 `Provider` 不会获得 Router 的可用性过滤、模型目录或响应检查；它保持自己的请求与
 响应边界。
 
@@ -213,8 +221,10 @@ Router 只用可用候选校验每个 option 名字；如果没有任何可用�
 `options.<id>` 上的 `Invalid` 拒绝，拼写错误不会被悄悄丢弃，不可用的目标也不能让未知 option 显得被接受。
 选中目标后，Router 把请求的 options 投影为该供应商在对应调用种类下接受的子集，其余候选的条目留在调用方的
 原始请求里，供应用自己的回退复用。
+生成调用中，option 必须被某个可用目标声明且与该目标的兼容 operation 匹配；若所选供应商只针对另一个
+operation 接受该 option，则拒绝而不是投影掉。
 没有匹配 options 的供应商仍以空集合运行并采用自己的默认行为；依赖 options 选择路由的驱动仍按自己的
-契约拒绝请求。`Provider::accepted_options` 暴露某个调用种类下驱动声明的 option 名字，
+契约拒绝请求。`Provider::accepted_options` 暴露某个 operation 下驱动声明的 option 名字，
 `Options::retain_accepted` 与 `Provider::project_options` 则为直接尝试供应商的调用方执行同样的投影；
 直接调用 `Provider` 仍保持严格：驱动不声明的 option 依然在 `options.<id>` 上报 `Invalid`。
 `ProviderOptions::requires_hosted_web_search` 回答一组 option 是否要求供应商自带的网络搜索，

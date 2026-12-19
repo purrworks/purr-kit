@@ -16,6 +16,11 @@
 //! - an answer whose accounting contradicts itself is refused after it, rather than being recorded
 //!   and added up later.
 //!
+//! The operation-less [`Provider::generate`] and [`Provider::generate_stream`] methods remain
+//! compatibility wrappers for direct callers and existing drivers; [`Provider::generate_for`] and
+//! [`Provider::generate_stream_for`] are the operation-aware doors the router uses. A driver's
+//! operation-aware declarations default conservatively to [`Operation::Chat`] only.
+//!
 //! A driver that wants to test itself calls its own trait methods directly.
 
 use std::sync::Arc;
@@ -58,6 +63,66 @@ pub trait Generator: Send + Sync {
     /// answering after the money was spent.
     fn accepts(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// The option names this driver understands for one generation operation, or `None` when it
+    /// does not serve that operation.
+    ///
+    /// The default serves only [`Operation::Chat`] with [`Generator::accepts`]; a driver that
+    /// serves another generation operation overrides this declaration and its operation-aware
+    /// methods below. No default claims every generation operation, and no default infers an
+    /// operation from options.
+    fn accepts_for(&self, operation: Operation) -> Option<&'static [&'static str]> {
+        (operation == Operation::Chat).then(|| self.accepts())
+    }
+
+    /// One call for one selected generation operation, answered whole.
+    ///
+    /// The default routes [`Operation::Chat`] to [`Generator::generate`] and refuses every other
+    /// operation as unsupported. Existing drivers keep their operation-less `generate` method as
+    /// the compatibility surface that method serves.
+    ///
+    /// # Errors
+    ///
+    /// The operation is not served, or the provider could not answer the request.
+    async fn generate_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
+        if operation == Operation::Chat {
+            self.generate(model, request).await
+        } else {
+            Err(Error::unsupported(format!(
+                "this generator does not serve generation operation {operation:?}"
+            ))
+            .at("operation"))
+        }
+    }
+
+    /// One call for one selected generation operation, answered incrementally.
+    ///
+    /// The default routes [`Operation::Chat`] to [`Generator::generate_stream`] and refuses every
+    /// other operation as unsupported.
+    ///
+    /// # Errors
+    ///
+    /// The operation is not served, the provider refused to start, or does not stream.
+    async fn generate_stream_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        if operation == Operation::Chat {
+            self.generate_stream(model, request).await
+        } else {
+            Err(Error::unsupported(format!(
+                "this generator does not serve generation operation {operation:?}"
+            ))
+            .at("operation"))
+        }
     }
 
     /// One call, answered whole.
@@ -156,9 +221,9 @@ impl Provider {
     /// The option names this provider accepts for one call kind, or `None` when it does not serve it.
     ///
     /// An embedding call reads the embedder's declarations and is `None` without an embedder; a
-    /// decision call reads the decider's and is `None` without a decider. Every other operation is a
-    /// generation call and reads the generator's declarations; a generation request names no
-    /// operation, so a caller may pass any generation operation such as [`Operation::Chat`].
+    /// decision call reads the decider's and is `None` without a decider. Each generation operation
+    /// reads the generator's declaration for that operation, so an operation the driver does not
+    /// serve is `None` rather than every generation operation sharing one list.
     #[must_use]
     pub fn accepted_options(&self, operation: Operation) -> Option<&'static [&'static str]> {
         match operation {
@@ -168,22 +233,22 @@ impl Provider {
             | Operation::Transcribe
             | Operation::Speech
             | Operation::Image
-            | Operation::Video => Some(self.generator.accepts()),
+            | Operation::Video => self.generator.accepts_for(operation),
         }
     }
 
     /// The request's options projected to the names this provider accepts for one call kind.
     ///
     /// This is the helper for a caller that keeps one multi-provider request and tries providers
-    /// itself: each attempt projects the same request's options for the provider it calls, and the
-    /// original request keeps the other candidates' options for the next attempt. An operation this
-    /// provider does not serve projects to an empty set, because no options can reach a driver that
-    /// is not there; the provider's own call still refuses the operation.
+    /// itself: each attempt projects the same request's options for the provider and operation it
+    /// calls, and the original request keeps the other candidates' options for the next attempt. An
+    /// operation this provider does not serve projects to an empty set, because no options can reach
+    /// a driver that is not there; the provider's own call still refuses the operation.
     ///
     /// Projection does not relax [`Provider::generate`], [`Provider::generate_stream`],
-    /// [`Provider::embed`] or [`Provider::decide`]: those still refuse an option they do not
-    /// declare, so a direct call without this projection keeps its strict check. A generation
-    /// request names no operation, so pass any generation operation such as [`Operation::Chat`].
+    /// [`Provider::generate_for`], [`Provider::generate_stream_for`], [`Provider::embed`] or
+    /// [`Provider::decide`]: those still refuse an option they do not declare, so a direct call
+    /// without this projection keeps its strict check.
     #[must_use]
     pub fn project_options(&self, operation: Operation, options: &Options) -> Options {
         self.accepted_options(operation)
@@ -201,6 +266,10 @@ impl Provider {
     }
 
     /// One call, answered whole, with the conversation, shape, options and accounting checked.
+    ///
+    /// This is the operation-less compatibility wrapper: it keeps the driver's combined accepted
+    /// option list and lets the driver infer its route from options. The operation-aware door is
+    /// [`Provider::generate_for`].
     ///
     /// The order is the order a caller can act on: the conversation's own structure first, because it
     /// is wrong whatever driver answers; then the shape this operation cannot honour; then the options
@@ -248,6 +317,74 @@ impl Provider {
             inner: stream,
             failure: None,
         }))
+    }
+
+    /// One call for one selected generation operation, answered whole.
+    ///
+    /// The operation-aware door [`Router`](crate::inference::router::Router) uses. It applies the
+    /// same conversation, output-shape, option and accounting checks as [`Provider::generate`], and
+    /// additionally refuses an operation the generator does not serve or one whose output shape
+    /// disagrees with the request. Direct [`Provider::generate`] keeps its operation-less
+    /// compatibility behavior.
+    ///
+    /// # Errors
+    ///
+    /// The conversation is not well formed, the request names a part kind other than a generation
+    /// shape, the operation is not a served generation operation or disagrees with `output`, an
+    /// option is not declared for that operation, the provider failed, or the answer contradicts
+    /// its own totals.
+    pub async fn generate_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
+        self.check_generation_request(operation, &request)?;
+        let response = self
+            .generator
+            .generate_for(operation, model, request)
+            .await?;
+        response.validate()?;
+        Ok(response)
+    }
+
+    /// One call for one selected generation operation, answered incrementally.
+    ///
+    /// The stream is wrapped in the same `CheckedStream` as [`Provider::generate_stream`], so
+    /// interim usage and the assembled answer are validated at the same door.
+    ///
+    /// # Errors
+    ///
+    /// The same request and operation refusals as [`Provider::generate_for`], or the provider
+    /// refused to start.
+    pub async fn generate_stream_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        self.check_generation_request(operation, &request)?;
+        let stream = self
+            .generator
+            .generate_stream_for(operation, model, request)
+            .await?;
+        Ok(Box::new(CheckedStream {
+            inner: stream,
+            failure: None,
+        }))
+    }
+
+    /// The shared conversation, output, operation and option checks for operation-aware generation.
+    fn check_generation_request(&self, operation: Operation, request: &ModelRequest) -> Result<()> {
+        crate::message::validate_well_formed(&request.messages)?;
+        operation_output(operation, request)?;
+        let accepted = self.generator.accepts_for(operation).ok_or_else(|| {
+            Error::unsupported(format!(
+                "this provider does not serve generation operation {operation:?}"
+            ))
+            .at("operation")
+        })?;
+        accept(&request.options, accepted)
     }
 
     /// Embed, with the options, the vector count and the requested width checked.
@@ -340,7 +477,7 @@ impl std::fmt::Debug for Provider {
 /// generation request can ask for: tool calls ride on an assistant turn, and the others are parts a
 /// response may carry rather than shapes to request. The check is here, once, at the door rather
 /// than in each driver.
-fn generation_output(request: &ModelRequest) -> Result<()> {
+pub(crate) fn generation_output(request: &ModelRequest) -> Result<()> {
     match request.output {
         None | Some(PartKind::Text | PartKind::Image | PartKind::Audio | PartKind::Video) => Ok(()),
         Some(kind) => Err(Error::invalid(format!(
@@ -348,6 +485,30 @@ fn generation_output(request: &ModelRequest) -> Result<()> {
         ))
         .at("output")),
     }
+}
+
+/// Refuse a generation request whose output shape disagrees with the selected operation.
+///
+/// The output shape is checked first, so an invalid content kind is still `Invalid` at `output`;
+/// then the selected operation must be a generation operation and must produce the requested shape
+/// (`None` means text). Drivers call this in their operation-aware seams as well, so a direct
+/// generator call cannot silently fall back to another route.
+pub(crate) fn operation_output(operation: Operation, request: &ModelRequest) -> Result<()> {
+    generation_output(request)?;
+    let Some(expected) = operation.output_kind() else {
+        return Err(Error::unsupported(format!(
+            "operation {operation:?} is not a generation operation"
+        ))
+        .at("operation"));
+    };
+    let requested = request.output.unwrap_or(PartKind::Text);
+    if requested != expected {
+        return Err(Error::unsupported(format!(
+            "operation {operation:?} produces {expected:?}, but this request asks for {requested:?}"
+        ))
+        .at("operation"));
+    }
+    Ok(())
 }
 
 /// A stream whose assembled answer is checked before it is handed over.
@@ -1197,8 +1358,11 @@ mod tests {
             .with_embedder(Arc::new(TaggingEmbedder))
             .with_decider(Arc::new(TaggingDecider));
 
+        assert_eq!(
+            provider.accepted_options(Operation::Chat),
+            Some(&["test/text"][..])
+        );
         for operation in [
-            Operation::Chat,
             Operation::Transcribe,
             Operation::Speech,
             Operation::Image,
@@ -1206,8 +1370,8 @@ mod tests {
         ] {
             assert_eq!(
                 provider.accepted_options(operation),
-                Some(&["test/text"][..]),
-                "{operation:?} is served by the generator"
+                None,
+                "the default generator serves only chat, not {operation:?}"
             );
         }
         assert_eq!(
@@ -1226,6 +1390,120 @@ mod tests {
             generator_only.accepted_options(Operation::Chat),
             Some(&["test/text"][..])
         );
+    }
+
+    struct OperationAware {
+        seen: Arc<Mutex<Vec<Operation>>>,
+    }
+
+    #[async_trait]
+    impl Generator for OperationAware {
+        fn accepts(&self) -> &'static [&'static str] {
+            &[Temperature::ID, Size::ID]
+        }
+
+        fn accepts_for(&self, operation: Operation) -> Option<&'static [&'static str]> {
+            match operation {
+                Operation::Chat => Some(&[Temperature::ID]),
+                Operation::Transcribe => Some(&[Size::ID]),
+                _ => None,
+            }
+        }
+
+        async fn generate(
+            &self,
+            _model: &ModelRef,
+            _request: ModelRequest,
+        ) -> Result<GenerateResponse> {
+            Err(Error::internal("use the operation-aware door"))
+        }
+
+        async fn generate_stream(
+            &self,
+            _model: &ModelRef,
+            _request: ModelRequest,
+        ) -> Result<Box<dyn Stream>> {
+            Err(Error::internal("use the operation-aware door"))
+        }
+
+        async fn generate_for(
+            &self,
+            operation: Operation,
+            _model: &ModelRef,
+            _request: ModelRequest,
+        ) -> Result<GenerateResponse> {
+            self.seen.lock().unwrap().push(operation);
+            Ok(answer())
+        }
+    }
+
+    #[tokio::test]
+    async fn operation_aware_generation_uses_per_operation_options_and_dispatch() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = Provider::new(Arc::new(OperationAware {
+            seen: Arc::clone(&seen),
+        }));
+
+        let mut options = Options::new();
+        options.insert(Temperature(0.2));
+        options.insert(Size(512));
+        let chat = provider.project_options(Operation::Chat, &options);
+        assert_eq!(chat.ids().collect::<Vec<_>>(), vec![Temperature::ID]);
+        let transcribe = provider.project_options(Operation::Transcribe, &options);
+        assert_eq!(transcribe.ids().collect::<Vec<_>>(), vec![Size::ID]);
+        assert!(
+            provider
+                .project_options(Operation::Video, &options)
+                .is_empty()
+        );
+
+        let mut chat_request = request();
+        chat_request.options.insert(Temperature(0.2));
+        provider
+            .generate_for(Operation::Chat, &model(), chat_request)
+            .await
+            .unwrap();
+        let mut transcribe_request = request();
+        transcribe_request.options.insert(Size(512));
+        provider
+            .generate_for(Operation::Transcribe, &model(), transcribe_request)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [Operation::Chat, Operation::Transcribe]
+        );
+
+        let mut contradictory = request();
+        contradictory.options.insert(Size(512));
+        let error = provider
+            .generate_for(Operation::Chat, &model(), contradictory)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("options.test/image"));
+
+        let error = provider
+            .generate_for(Operation::Video, &model(), request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(error.field.as_deref(), Some("operation"));
+    }
+
+    #[tokio::test]
+    async fn the_default_generator_operation_aware_door_serves_only_chat() {
+        let provider = Provider::new(Arc::new(Quiet));
+        provider
+            .generate_for(Operation::Chat, &model(), request())
+            .await
+            .unwrap();
+        let error = provider
+            .generate_for(Operation::Transcribe, &model(), request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(error.field.as_deref(), Some("operation"));
     }
 
     #[test]

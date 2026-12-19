@@ -159,8 +159,10 @@ model serves. An audio-input chat model and a transcription model can declare th
 `outputs` list declares no output shape and `embedding_dimensions` declares neither an output kind
 nor an operation.
 
-`inference::router` is a per-call selector and dispatcher rather than a loop or a store: before any
-classifier or policy it filters the registered targets into one eligible set. A target is eligible
+`inference::router` is a per-call selector and dispatcher rather than a loop or a store: it first
+validates a generation request's output shape — a non-generation part kind is `Invalid` at `output`,
+matching `Provider` — and before any classifier or policy it filters the registered targets into one
+eligible set. A target is eligible
 only when its provider is registered, its `Lifecycle` is active at dispatch time, its
 `Capabilities.inputs` accepts every input part kind (instructions, messages, nested tool-result
 content, embedding documents and decision input), a generation request's output kind — text when
@@ -174,9 +176,16 @@ exact-then-BM25 default over eligible targets; a generation call does not invent
 its policy must return a `RouteDecision` naming one. Every explicit decision is revalidated against
 the same constraints plus the target's declared and the provider's available operation and
 operation/output compatibility, with the lifecycle read from the dispatch clock again immediately
-before that final check so a target retiring while a classifier or policy runs is refused; a
-target's `max_output_tokens` ceiling is installed when the caller left it unset, and dispatch goes
-once through that provider's public method. It retries nothing; the
+before that final check so a target retiring while a classifier or policy runs is refused. An option
+belonging to the selected provider for a different operation is refused as `Invalid` rather than
+silently projected away; a target's `max_output_tokens` ceiling is installed only on a selected
+`Chat` request when the caller left it unset, because image, speech and transcription request shapes
+carry no such field. Dispatch goes once through the operation-aware `Provider::generate_for` /
+`Provider::generate_stream_for` for the selected operation. A `Generator` declares per-operation
+supported operations and accepted option ids, defaults conservatively to `Chat` only, and validates
+that its concrete route and options agree with the selected operation; the operation-less
+`Provider::generate` / `Provider::generate_stream` remain compatibility wrappers with their old
+behavior. It retries nothing; the
 caller owns fallbacks. `RouteTarget` and `RouteCandidate` carry the model facts a routing decision
 reads — `Capabilities`, `Limits` and `Lifecycle` — while `RouteDecision` names the provider, model and
 `Operation`, and `RouteContext` carries the `RoutingRequest` so a policy can choose a generation
@@ -190,7 +199,8 @@ credentials, and strict validation of the returned table. The Lua context expose
 summary — request kind, requested output, unique input `PartKind`s, option ids, `max_output_tokens`
 and measurement values — rather than message contents or option values. A Lua decision carries
 `operation` spelled by its wire name; `nil` falls back to the default only for a fixed `embed` or
-`decide` operation, and a generation decision without an operation fails closed. Its instruction
+`decide` operation, and a generation decision without an operation fails closed. Measurement values
+that fit in a Lua integer stay numbers; larger `u64` values are exact base-10 strings. Its instruction
 budget counts Lua bytecode only: native library calls run in C and are bounded by the memory ceiling
 and their inputs rather than by the hook, so a script is trusted configuration and the limits are
 kept conservative.
@@ -200,7 +210,9 @@ After a routed call the response must still agree with the target whose constrai
 (a provider alias must therefore be registered under the canonical reference the provider returns),
 a generation answer must be an assistant message whose every returned `PartKind` is declared in
 `Capabilities.outputs`, and reported usage must stay within the target's declared
-`Limits.max_input_tokens` and `Limits.max_output_tokens`. A response-side violation is `Unusable` at
+`Limits.max_input_tokens` and `Limits.max_output_tokens`. Output-side accounting adds reported
+reasoning tokens to `output_tokens` when accounting is `Additional` — and conservatively when it is
+`Unknown` — with overflow `Unusable`. A response-side violation is `Unusable` at
 the response coordinate. A routed stream delegates `next` and `close` to the provider stream and
 applies those checks in `result` after the assembled answer. Direct `Provider` calls do not gain the
 router's eligibility, model-catalog or response checks; they keep their own request and response
@@ -213,10 +225,13 @@ the eligible candidates only and refuses a name no eligible candidate accepts as
 `options.<id>` before dispatch, so a typo is never silently discarded and an ineligible target cannot
 make an unknown option appear accepted. After selecting the target it projects the request's options
 to the subset that provider accepts for that call kind, leaving the other candidates' entries on the
-caller's original request for an application-owned fallback. A provider with no matching options still runs with an empty set and
-applies its own defaults, while a driver that requires options to choose a route still refuses the
-call by its own contract. `Provider::accepted_options` exposes the names a provider declares for a
-call kind, while `Options::retain_accepted` and `Provider::project_options` perform the same
+caller's original request for an application-owned fallback. For generation, an option must be
+accepted for a compatible operation the eligible target declares, and an option the selected
+provider accepts only for another operation is refused rather than projected away. A provider with
+no matching options still runs with an empty set and applies its own defaults, while a driver that
+requires an option to choose a route still refuses the call by its own contract.
+`Provider::accepted_options` exposes the names a provider declares for one operation, while
+`Options::retain_accepted` and `Provider::project_options` perform the same
 projection for a caller that tries providers directly. Direct `Provider` calls stay strict: an
 option the driver does not declare is still `Invalid` at `options.<id>`.
 `ProviderOptions::requires_hosted_web_search` answers whether an option set asks for the provider's

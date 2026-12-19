@@ -12,7 +12,7 @@ use super::audio::SpeechOptions;
 use super::images::ImagesOptions;
 use super::transcription::TranscriptionOptions;
 use crate::error::{Error, Result};
-use crate::inference::{ModelRequest, ProviderOptions};
+use crate::inference::{ModelRequest, Operation, ProviderOptions, accept};
 use crate::message::PartKind;
 
 /// The generation operations this driver's generator serves.
@@ -22,6 +22,12 @@ pub(super) const ACCEPTS: &[&str] = &[
     SpeechOptions::ID,
     TranscriptionOptions::ID,
 ];
+
+/// Per-operation accepted option sets.
+pub(super) const CONVERSATION_ACCEPTS: &[&str] = &[GenerationOptions::ID];
+pub(super) const IMAGE_ACCEPTS: &[&str] = &[ImagesOptions::ID];
+pub(super) const SPEECH_ACCEPTS: &[&str] = &[SpeechOptions::ID];
+pub(super) const TRANSCRIPTION_ACCEPTS: &[&str] = &[TranscriptionOptions::ID];
 
 /// Which operation a call names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +71,56 @@ pub(super) fn route(request: &ModelRequest) -> Result<Route> {
     };
     produces(request.output, route)?;
     Ok(route)
+}
+
+/// Which operation one selected generation operation names, validating its options first.
+///
+/// Unlike [`route`], this never infers a route from model names and never falls back to the
+/// conversation resource when an operation's own options are missing or contradictory.
+pub(super) fn route_for(operation: Operation, request: &ModelRequest) -> Result<Route> {
+    crate::inference::provider::operation_output(operation, request)?;
+    match operation {
+        Operation::Chat => {
+            accept(&request.options, CONVERSATION_ACCEPTS)?;
+            Ok(Route::Conversation)
+        }
+        Operation::Image => {
+            accept(&request.options, IMAGE_ACCEPTS)?;
+            require_option::<ImagesOptions>(&request.options, operation)?;
+            Ok(Route::Images)
+        }
+        Operation::Speech => {
+            accept(&request.options, SPEECH_ACCEPTS)?;
+            require_option::<SpeechOptions>(&request.options, operation)?;
+            Ok(Route::Speech)
+        }
+        Operation::Transcribe => {
+            accept(&request.options, TRANSCRIPTION_ACCEPTS)?;
+            require_option::<TranscriptionOptions>(&request.options, operation)?;
+            Ok(Route::Transcription)
+        }
+        Operation::Video => {
+            Err(Error::unsupported("this driver does not answer with video").at("operation"))
+        }
+        Operation::Embed | Operation::Decide => Err(Error::unsupported(format!(
+            "operation {operation:?} is not a generation operation"
+        ))
+        .at("operation")),
+    }
+}
+
+fn require_option<T: ProviderOptions>(
+    options: &crate::inference::Options,
+    operation: Operation,
+) -> Result<()> {
+    if options.get::<T>().is_some() {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "the {operation:?} operation requires the {} option set",
+        T::ID
+    ))
+    .at(format!("options.{}", T::ID)))
 }
 
 /// Refuse a generation call that asks for several choices.
@@ -214,6 +270,68 @@ mod tests {
         let error = route(&request).unwrap_err();
         assert_eq!(error.kind, ErrorKindValue::Unsupported);
         assert!(error.message.contains("video"), "{error:?}");
+    }
+
+    #[test]
+    fn operation_routes_require_their_own_options_and_never_fall_back() {
+        assert_eq!(
+            route_for(Operation::Chat, &request()).unwrap(),
+            Route::Conversation
+        );
+        let mut conversation = request();
+        conversation.options.insert(GenerationOptions::default());
+        assert_eq!(
+            route_for(Operation::Chat, &conversation).unwrap(),
+            Route::Conversation
+        );
+        let mut contradictory = request();
+        contradictory.options.insert(ImagesOptions::default());
+        let error = route_for(Operation::Chat, &contradictory).unwrap_err();
+        assert_eq!(error.kind, ErrorKindValue::Invalid);
+        assert_eq!(error.field.as_deref(), Some("options.dashscope/images"));
+        assert_eq!(route(&contradictory).unwrap(), Route::Images);
+
+        let mut image = ModelRequest {
+            output: Some(PartKind::Image),
+            ..request()
+        };
+        let error = route_for(Operation::Image, &image).unwrap_err();
+        assert_eq!(error.kind, ErrorKindValue::Invalid);
+        assert_eq!(error.field.as_deref(), Some("options.dashscope/images"));
+        image.options.insert(ImagesOptions::default());
+        assert_eq!(route_for(Operation::Image, &image).unwrap(), Route::Images);
+
+        let mut speech = ModelRequest {
+            output: Some(PartKind::Audio),
+            ..request()
+        };
+        let error = route_for(Operation::Speech, &speech).unwrap_err();
+        assert_eq!(error.kind, ErrorKindValue::Invalid);
+        assert_eq!(error.field.as_deref(), Some("options.dashscope/speech"));
+        speech.options.insert(SpeechOptions::qwen_tts("Cherry"));
+        assert_eq!(
+            route_for(Operation::Speech, &speech).unwrap(),
+            Route::Speech
+        );
+
+        let error = route_for(Operation::Transcribe, &request()).unwrap_err();
+        assert_eq!(error.kind, ErrorKindValue::Invalid);
+        assert_eq!(
+            error.field.as_deref(),
+            Some("options.dashscope/transcription")
+        );
+        let mut transcription = request();
+        transcription
+            .options
+            .insert(TranscriptionOptions::default());
+        assert_eq!(
+            route_for(Operation::Transcribe, &transcription).unwrap(),
+            Route::Transcription
+        );
+
+        let error = route_for(Operation::Video, &request()).unwrap_err();
+        assert_eq!(error.kind, ErrorKindValue::Unsupported);
+        assert_eq!(error.field.as_deref(), Some("operation"));
     }
 
     #[test]

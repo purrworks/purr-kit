@@ -8,13 +8,7 @@ use crate::message::{Content, MediaSource, Part, PartKind};
 
 /// The output shape a generation operation produces, or `None` for a non-generation operation.
 pub(super) fn generation_output(operation: Operation) -> Option<PartKind> {
-    match operation {
-        Operation::Chat | Operation::Transcribe => Some(PartKind::Text),
-        Operation::Speech => Some(PartKind::Audio),
-        Operation::Image => Some(PartKind::Image),
-        Operation::Video => Some(PartKind::Video),
-        Operation::Embed | Operation::Decide => None,
-    }
+    operation.output_kind()
 }
 
 /// One part kind in the request input, with the coordinate it came from.

@@ -58,7 +58,7 @@
 | `skill`     | `Skill`、`SkillName`、`SkillMeta`、`SkillIndex`、`Sources`：小而可发现的说明。                                                                                                                                                                                                                                                                        |
 | `tracing`   | 遥测层，crate 内部使用：`event!` 与 `span!` 两个宏，以及决定什么能成为一条事件的三条规则。`tracing` 特性关闭时不发事件、返回单位 span，且不对字段求值。                                                                                                                                                                                               |
 
-路由会在分类器或策略运行之前硬过滤已注册目标；生成调用的 `RoutingPolicy` 负责选择 `Operation`，路由后的响应必须匹配选中的规范模型、已声明的输出种类和已声明的 token 上限。请求测量是调用方的断言——crate 既不统计 token 也不解析 URL——直接调用 `Provider` 不会获得 Router 的模型目录检查。
+路由会在分类器或策略运行之前硬过滤已注册目标；生成调用的 `RoutingPolicy` 负责选择 `Operation`，该 operation 会通过按 operation 工作的 `Provider`/`Generator` seam 传给按 operation 声明支持种类和接受 options 的驱动（不带 operation 的直接 `Provider` 方法保留为兼容包装）。路由后的响应必须匹配选中的规范模型、已声明的输出种类和已声明的 token 上限；目标的 `max_output_tokens` 上限只会填入 `Chat` 请求，不会注入图片、语音或转写请求形状。请求测量是调用方的断言——crate 既不统计 token 也不解析 URL。直接调用 `Provider` 不会获得 Router 的可用性过滤、模型目录或响应检查。
 
 依赖只有一个方向：
 

@@ -6,7 +6,7 @@
 )]
 
 use super::*;
-use crate::inference::ProviderOptions;
+use crate::inference::{Options, ProviderOptions};
 use crate::message::PartKind;
 
 fn driver(auth: Auth) -> Result<Driver> {
@@ -81,8 +81,326 @@ fn the_provider_reports_every_route_this_driver_declares() {
         &[DecisionsOptions::ID],
         "the decider declares the one route it serves, and the generator does not claim it"
     );
+    assert_eq!(
+        provider.accepted_options(Operation::Chat),
+        Some(&[ResponsesOptions::ID][..])
+    );
+    assert_eq!(
+        provider.accepted_options(Operation::Transcribe),
+        Some(&[AudioTranscriptionOptions::ID][..])
+    );
+    assert_eq!(
+        provider.accepted_options(Operation::Speech),
+        Some(&[AudioSpeechOptions::ID][..])
+    );
+    assert_eq!(
+        provider.accepted_options(Operation::Image),
+        Some(&[ImagesOptions::ID, ImageEditOptions::ID][..])
+    );
+    assert_eq!(provider.accepted_options(Operation::Video), None);
     let assembled = format!("{provider:?}");
     assert!(assembled.contains("decider: true"), "{assembled}");
+}
+
+#[test]
+fn operation_routes_require_their_own_options_and_never_fall_back() {
+    let chat = ModelRequest::default();
+    assert_eq!(
+        route_for(Operation::Chat, &chat).unwrap(),
+        Route::Text,
+        "chat requires no options"
+    );
+
+    let mut contradictory = chat.clone();
+    contradictory
+        .options
+        .insert(AudioTranscriptionOptions::default());
+    let error = route_for(Operation::Chat, &contradictory).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(
+        error.field.as_deref(),
+        Some("options.openai/audio-transcription")
+    );
+    assert_eq!(route(&contradictory).unwrap(), Route::Transcription);
+
+    let error = route_for(Operation::Transcribe, &chat).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(
+        error.field.as_deref(),
+        Some("options.openai/audio-transcription")
+    );
+    let mut transcription = chat.clone();
+    transcription
+        .options
+        .insert(AudioTranscriptionOptions::default());
+    assert_eq!(
+        route_for(Operation::Transcribe, &transcription).unwrap(),
+        Route::Transcription
+    );
+
+    let mut speech = ModelRequest {
+        output: Some(PartKind::Audio),
+        ..chat.clone()
+    };
+    speech.options.insert(AudioSpeechOptions::new(Voice::Alloy));
+    assert_eq!(
+        route_for(Operation::Speech, &speech).unwrap(),
+        Route::Speech
+    );
+    let error = route_for(
+        Operation::Speech,
+        &ModelRequest {
+            output: Some(PartKind::Audio),
+            ..chat.clone()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("options.openai/audio-speech"));
+
+    let mut image = ModelRequest {
+        output: Some(PartKind::Image),
+        ..ModelRequest::default()
+    };
+    image.options.insert(ImagesOptions::default());
+    assert_eq!(route_for(Operation::Image, &image).unwrap(), Route::Images);
+    image.options = Options::new();
+    image.options.insert(ImageEditOptions::default());
+    assert_eq!(route_for(Operation::Image, &image).unwrap(), Route::Edits);
+    let error = route_for(
+        Operation::Image,
+        &ModelRequest {
+            output: Some(PartKind::Image),
+            ..ModelRequest::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options"));
+
+    let error = route_for(Operation::Video, &chat).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(error.field.as_deref(), Some("operation"));
+}
+
+#[tokio::test]
+async fn policy_selected_chat_and_transcription_reach_their_endpoints_and_contradictions_fail_before_network()
+ {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::error::{Error, Result};
+    use crate::inference::{
+        Capabilities, Lifecycle, Limits, Operation, RouteContext, RouteDecision, RouteTarget,
+        Router, RoutingPolicy,
+    };
+    use crate::message::{Content, MediaSource, Message, Part, Role};
+
+    struct SelectOperation(Operation);
+
+    impl RoutingPolicy for SelectOperation {
+        fn choose(&self, context: &RouteContext<'_>) -> Result<Option<RouteDecision>> {
+            let candidate = context
+                .candidates
+                .first()
+                .ok_or_else(|| Error::invalid("no candidate").at("model_hint"))?;
+            Ok(Some(RouteDecision {
+                provider: candidate.provider.clone(),
+                model: candidate.model.clone(),
+                operation: self.0,
+            }))
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&paths);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let header_end = loop {
+                let Ok(read) = stream.read(&mut buffer).await else {
+                    break None;
+                };
+                if read == 0 {
+                    break None;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    break Some(position);
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&request[..header_end]);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_owned();
+            let body_len = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let total = header_end + 4 + body_len;
+            while request.len() < total {
+                let Ok(read) = stream.read(&mut buffer).await else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            seen.lock().unwrap().push(path.clone());
+            let body = if path.ends_with("/responses") {
+                r#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}],"model":"gpt-5","usage":{"input_tokens":1,"output_tokens":1}}"#
+            } else if path.ends_with("/audio/transcriptions") {
+                r#"{"text":"hello"}"#
+            } else {
+                r#"{"error":{"message":"unexpected route","type":"invalid_request_error"}}"#
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+    });
+
+    let config = Config {
+        endpoint: Endpoint::Compatible {
+            base_url: format!("http://{address}"),
+            api_version: None,
+        },
+        auth: Auth::Bearer("sk-1".to_owned()),
+        ..Config::default()
+    };
+    let provider = Driver::new(config).unwrap().provider();
+    let build_router = |operation: Operation| {
+        let mut router = Router::new();
+        router
+            .register_provider("openai", Arc::new(provider.clone()))
+            .unwrap();
+        router
+            .register_target(RouteTarget {
+                provider: "openai".to_owned(),
+                model: ModelRef::new("openai/gpt-5").unwrap(),
+                name: "gpt".to_owned(),
+                description: "policy-selected operation".to_owned(),
+                capabilities: Capabilities {
+                    inputs: vec![PartKind::Text, PartKind::Audio],
+                    outputs: vec![PartKind::Text],
+                    operations: vec![Operation::Chat, Operation::Transcribe],
+                    embedding_dimensions: None,
+                    hosted_web_search: false,
+                },
+                limits: Limits::default(),
+                lifecycle: Lifecycle::default(),
+            })
+            .unwrap();
+        router.with_policy(SelectOperation(operation))
+    };
+
+    let chat_request = ModelRequest {
+        messages: vec![Message::user("hello")].into(),
+        ..ModelRequest::default()
+    };
+    let answer = build_router(Operation::Chat)
+        .generate("gpt", chat_request)
+        .await
+        .unwrap();
+    assert_eq!(answer.model, ModelRef::new("openai/gpt-5").unwrap());
+
+    let audio = Part::Audio {
+        source: MediaSource::Inline {
+            media_type: "audio/wav".to_owned(),
+            bytes: vec![1, 2, 3],
+        },
+        format: None,
+        duration_millis: None,
+    };
+    let mut transcription = ModelRequest {
+        messages: vec![Message {
+            role: Role::User,
+            content: Content::new([audio]),
+            metadata: None,
+        }]
+        .into(),
+        ..ModelRequest::default()
+    };
+    transcription
+        .options
+        .insert(AudioTranscriptionOptions::default());
+    let transcript = build_router(Operation::Transcribe)
+        .generate("gpt", transcription)
+        .await
+        .unwrap();
+    assert_eq!(transcript.model, ModelRef::new("openai/gpt-5").unwrap());
+
+    let mut contradictory = ModelRequest {
+        messages: vec![Message::user("hello")].into(),
+        ..ModelRequest::default()
+    };
+    contradictory
+        .options
+        .insert(AudioTranscriptionOptions::default());
+    let error = build_router(Operation::Chat)
+        .generate("gpt", contradictory)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(
+        error.field.as_deref(),
+        Some("options.openai/audio-transcription")
+    );
+
+    let missing = ModelRequest {
+        messages: vec![Message {
+            role: Role::User,
+            content: Content::new([Part::Audio {
+                source: MediaSource::Inline {
+                    media_type: "audio/wav".to_owned(),
+                    bytes: vec![1, 2, 3],
+                },
+                format: None,
+                duration_millis: None,
+            }]),
+            metadata: None,
+        }]
+        .into(),
+        ..ModelRequest::default()
+    };
+    let error = build_router(Operation::Transcribe)
+        .generate("gpt", missing)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(
+        error.field.as_deref(),
+        Some("options.openai/audio-transcription")
+    );
+
+    assert_eq!(
+        paths.lock().unwrap().as_slice(),
+        ["/responses", "/audio/transcriptions"],
+        "policy-selected Chat and Transcribe each reach their own endpoint; contradictions never reach the socket"
+    );
+    server.abort();
 }
 
 #[test]

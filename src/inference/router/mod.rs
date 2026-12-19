@@ -11,17 +11,19 @@
 //! request; an embedding or decision call fixes its operation, while a generation call's policy
 //! chooses the operation in [`RouteDecision`].
 //!
-//! Every call first filters the registered targets into one set of eligible candidates. A target is
-//! eligible when its provider is registered, its lifecycle is active at dispatch time, its declared
-//! inputs accept every input part kind (instructions, messages, nested tool-result content, embedding
-//! documents and decision input), a generation request's output kind (text when none is named) is
-//! declared and has at least one compatible operation on a target and provider, every limit the
-//! target declares can be met by the request and its measurement, a fixed embedding or decision
-//! operation is declared by the target and served by its provider, and every option is understood by
-//! at least one eligible candidate. A candidate whose options, projected to its provider for the
-//! call kind, include a hosted web search requirement must declare it; another provider's
-//! hosted-search option is removed by that projection and does not filter the candidate. Ineligible
-//! targets never reach the classifier, the policy or the default selector.
+//! A generation request's output shape is validated first: a non-generation part kind is
+//! [`ErrorKind::Invalid`] at `output`, matching [`Provider`]. Every call then filters the registered
+//! targets into one set of eligible candidates. A target is eligible when its provider is
+//! registered, its lifecycle is active at dispatch time, its declared inputs accept every input part
+//! kind (instructions, messages, nested tool-result content, embedding documents and decision
+//! input), a generation request's output kind (text when none is named) is declared and has at least
+//! one compatible operation on a target and provider, every limit the target declares can be met by
+//! the request and its measurement, a fixed embedding or decision operation is declared by the
+//! target and served by its provider, and every option is understood by at least one eligible
+//! candidate. A candidate whose options, projected to its provider for the call kind, include a
+//! hosted web search requirement must declare it; another provider's hosted-search option is removed
+//! by that projection and does not filter the candidate. Ineligible targets never reach the
+//! classifier, the policy or the default selector.
 //!
 //! The path from hint to dispatch is:
 //!
@@ -29,8 +31,9 @@
 //!    [`RouteCandidate`]s scored by the shared [`Bm25`](crate::search::Bm25) index over the target's
 //!    name and description, best first, with equal scores in registration order and an unmatched
 //!    target keeping its place with score `0.0`;
-//! 2. option names are validated against the eligible candidates only, and refused as
-//!    [`ErrorKind::Invalid`] at `options.<id>` when no eligible candidate accepts one;
+//! 2. option names are validated against the eligible candidates only — for a fixed operation, for
+//!    that operation, and for generation, for a compatible operation the target declares — and
+//!    refused as [`ErrorKind::Invalid`] at `options.<id>` when no eligible candidate accepts one;
 //! 3. the optional [`Classifier`] sees the hint, the eligible ranked candidates and the request
 //!    being routed and returns plain data;
 //! 4. the optional [`RoutingPolicy`] sees the same eligible candidates and that classification, and
@@ -44,10 +47,14 @@
 //! 6. the explicit decision is checked again against the same eligibility constraints, the target's
 //!    declared and the provider's available operation, and operation/output compatibility; the
 //!    lifecycle check reads the dispatch clock again immediately before this revalidation, so a
-//!    target retiring while a classifier or policy runs is refused. A target's
-//!    `max_output_tokens` ceiling is filled in when the caller left it unset, the options are
-//!    projected to the selected provider, and the provider's own public call runs all of its checks
-//!    before reaching the driver.
+//!    target retiring while a classifier or policy runs is refused. An option belonging to the
+//!    selected provider for a different operation is refused as [`ErrorKind::Invalid`] rather than
+//!    silently dropped by projection. A target's `max_output_tokens` ceiling is installed only on a
+//!    selected `Chat` request when the caller left it unset — image, speech and transcription
+//!    request shapes carry no such field — and the options are projected to the selected provider's
+//!    accepted set for the selected operation. Dispatch calls the operation-aware
+//!    [`Provider::generate_for`] or [`Provider::generate_stream_for`], which runs all provider and
+//!    driver checks before reaching the network.
 //!
 //! A hint whose matching targets were all removed by constraints returns the most actionable
 //! constraint error; an unknown lexical hint remains [`ErrorKind::UnknownModel`] at `model_hint`.
@@ -61,9 +68,11 @@
 //! [`ModelRef`](crate::inference::ModelRef), so a caller whose provider aliases a model must register
 //! the canonical reference the
 //! provider returns rather than the alias. A generation response must carry an assistant message
-//! whose every [`PartKind`](crate::message::PartKind) is declared by the selected target's
+//! whose every [`PartKind`] is declared by the selected target's
 //! `Capabilities.outputs`, and reported usage must not exceed the target's declared
-//! `Limits.max_input_tokens` or `Limits.max_output_tokens`. A response-side violation is
+//! `Limits.max_input_tokens` or `Limits.max_output_tokens`. Output-side accounting counts reported
+//! reasoning tokens beside `output_tokens` when the accounting is `Additional` — and conservatively
+//! when it is `Unknown` — and treats overflow as `Unusable`. A response-side violation is
 //! [`ErrorKind::Unusable`] at the response coordinate. A routed generation stream delegates `next`
 //! and `close` to the provider stream unchanged and applies the same checks in `result` after the
 //! provider has assembled its answer. Direct [`Provider`] calls keep their own response boundary and
@@ -75,16 +84,17 @@
 //!
 //! One request's [`Options`] may carry entries for several candidate providers at once, each keyed by
 //! its own [`ProviderOptions::ID`](crate::ProviderOptions::ID). The router checks that every option
-//! name is accepted by at least one eligible candidate target for the call, and refuses a name no
-//! eligible target accepts as [`ErrorKind::Invalid`] at `options.<id>` before dispatch. The options
-//! handed to the selected provider are projected to the names it accepts for that call kind, while
-//! the caller's original request keeps the other candidates' entries for an application-owned
-//! fallback. A provider with no matching options runs with an empty set and applies its own
-//! defaults, and a driver that requires an option to choose a route still refuses the call by its own
-//! contract. Direct [`Provider`] calls keep their strict option check;
-//! [`Provider::project_options`] exposes the same projection to a caller that tries providers without
-//! the router. Option validation runs before the selected provider's own request checks, so a request
-//! carrying both an unknown option and another invalid field reports the option first.
+//! name is accepted by at least one eligible candidate target for the call, for a fixed operation or
+//! a compatible generation operation, and refuses a name no eligible target accepts as
+//! [`ErrorKind::Invalid`] at `options.<id>` before dispatch. The options handed to the selected
+//! provider are projected to the names it accepts for the selected operation, while the caller's
+//! original request keeps the other providers' entries for an application-owned fallback. A provider
+//! with no matching options runs with an empty set and applies its own defaults, and a driver that
+//! requires an option to choose a route still refuses the call by its own contract. Direct
+//! [`Provider`] calls keep their strict option check; [`Provider::project_options`] exposes the same
+//! projection to a caller that tries providers without the router. After the output-shape check,
+//! option validation runs before the selected provider's own conversation checks, so a request
+//! carrying both an unknown option and another invalid provider field reports the option first.
 //!
 //! Behind `router-lua`, `LuaPolicy` implements the policy seam with a sandboxed Lua 5.4 VM: pure
 //! libraries only, no `os`, `io`, `package`, `debug`, file loading, network, protected calls or
@@ -98,13 +108,7 @@ use crate::inference::{
     DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, GenerateResponse, ModelRequest,
     Operation, Options, Provider, Stream,
 };
-
-/// The call kind whose accepted options govern a generation dispatch.
-///
-/// A generation request has no fixed operation before its policy chooses one, and every generation
-/// shape reaches the provider's generator, so [`Operation::Chat`] stands for the generation half of
-/// [`Provider::accepted_options`] during option validation.
-const GENERATION_CALL: Operation = Operation::Chat;
+use crate::message::PartKind;
 
 mod classifier;
 mod eligibility;
@@ -271,7 +275,7 @@ impl Router {
         let selection = self
             .select(model_hint, None, RoutingRequest::Generate(&request))
             .await?;
-        if request.max_output_tokens.is_none() {
+        if request.max_output_tokens.is_none() && selection.operation == Operation::Chat {
             request.max_output_tokens = selection.max_output_tokens;
         }
         request.options = selection
@@ -279,7 +283,7 @@ impl Router {
             .project_options(selection.operation, &request.options);
         let response = selection
             .provider
-            .generate(selection.response.model(), request)
+            .generate_for(selection.operation, selection.response.model(), request)
             .await?;
         selection.response.generation(&response)?;
         Ok(response)
@@ -305,7 +309,7 @@ impl Router {
         let selection = self
             .select(model_hint, None, RoutingRequest::Generate(&request))
             .await?;
-        if request.max_output_tokens.is_none() {
+        if request.max_output_tokens.is_none() && selection.operation == Operation::Chat {
             request.max_output_tokens = selection.max_output_tokens;
         }
         request.options = selection
@@ -313,7 +317,7 @@ impl Router {
             .project_options(selection.operation, &request.options);
         let stream = selection
             .provider
-            .generate_stream(selection.response.model(), request)
+            .generate_stream_for(selection.operation, selection.response.model(), request)
             .await?;
         Ok(Box::new(response::RoutedStream::new(
             stream,
@@ -393,21 +397,43 @@ impl Router {
     /// fail rather than appear understood. Direct [`Provider`] calls keep their own strict check.
     fn validate_options(
         &self,
-        call_kind: Operation,
+        operation: Option<Operation>,
+        request: RoutingRequest<'_>,
         options: &Options,
         eligible: &[bool],
     ) -> Result<()> {
         if options.is_empty() {
             return Ok(());
         }
+        let requested_output = match request {
+            RoutingRequest::Generate(request) => Some(request.output.unwrap_or(PartKind::Text)),
+            RoutingRequest::Embed(_) | RoutingRequest::Decide(_) => None,
+        };
         for id in options.ids() {
             let accepted = self.routes.targets().enumerate().any(|(index, target)| {
-                eligible.get(index).copied().unwrap_or(false)
-                    && self
-                        .providers
-                        .get(&target.provider)
-                        .and_then(|provider| provider.accepted_options(call_kind))
-                        .is_some_and(|accepted| accepted.contains(&id))
+                if !eligible.get(index).copied().unwrap_or(false) {
+                    return false;
+                }
+                let Some(provider) = self.providers.get(&target.provider) else {
+                    return false;
+                };
+                match operation {
+                    Some(fixed) => provider
+                        .accepted_options(fixed)
+                        .is_some_and(|accepted| accepted.contains(&id)),
+                    None => {
+                        let Some(requested) = requested_output else {
+                            return false;
+                        };
+                        Operation::all().iter().any(|&candidate_operation| {
+                            candidate_operation.output_kind() == Some(requested)
+                                && target.capabilities.supports(candidate_operation)
+                                && provider
+                                    .accepted_options(candidate_operation)
+                                    .is_some_and(|accepted| accepted.contains(&id))
+                        })
+                    }
+                }
             });
             if !accepted {
                 return Err(Error::invalid(format!(
@@ -426,6 +452,9 @@ impl Router {
         operation: Option<Operation>,
         request: RoutingRequest<'_>,
     ) -> Result<Selection> {
+        if let RoutingRequest::Generate(generate) = request {
+            crate::inference::provider::generation_output(generate)?;
+        }
         if operation.is_none() && self.policy.is_none() {
             return Err(missing_generation_operation());
         }
@@ -459,8 +488,7 @@ impl Router {
                 .unavailable_error(model_hint, ranked.as_deref(), &errors));
         }
 
-        let call_kind = operation.unwrap_or(GENERATION_CALL);
-        self.validate_options(call_kind, call.options(), &eligible)?;
+        self.validate_options(operation, request, call.options(), &eligible)?;
 
         let candidates = ranked
             .as_ref()
@@ -539,6 +567,7 @@ impl Router {
                 .at("model")
             })?;
         call.check_decision(target, provider, decision.operation)?;
+        Self::validate_selected_options(provider, decision.operation, call.options())?;
         Ok(Selection {
             provider: Arc::clone(provider),
             operation: decision.operation,
@@ -549,6 +578,45 @@ impl Router {
                 target.capabilities.outputs.clone(),
             ),
         })
+    }
+
+    /// Refuse an option that belongs to the selected provider for another operation.
+    ///
+    /// Another provider's options remain fallback material and are stripped by projection; an option
+    /// this provider itself accepts for a different operation is a contradiction with the selected
+    /// operation and must fail rather than disappear silently.
+    fn validate_selected_options(
+        provider: &Provider,
+        operation: Operation,
+        options: &Options,
+    ) -> Result<()> {
+        if operation.output_kind().is_none() {
+            return Ok(());
+        }
+        let accepted = provider.accepted_options(operation).ok_or_else(|| {
+            Error::unsupported(format!(
+                "this provider does not serve generation operation {operation:?}"
+            ))
+            .at("operation")
+        })?;
+        for id in options.ids() {
+            if accepted.contains(&id) {
+                continue;
+            }
+            let belongs_to_other = Operation::all().iter().any(|&other| {
+                other != operation
+                    && provider
+                        .accepted_options(other)
+                        .is_some_and(|names| names.contains(&id))
+            });
+            if belongs_to_other {
+                return Err(Error::invalid(format!(
+                    "the selected operation {operation:?} does not accept option {id}; it belongs to another operation of this provider"
+                ))
+                .at(format!("options.{id}")));
+            }
+        }
+        Ok(())
     }
 }
 
