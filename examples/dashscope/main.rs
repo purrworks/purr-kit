@@ -395,6 +395,7 @@ async fn embedding_turn(provider: &Provider, model: &str) -> ExampleResult {
             set.insert(options);
             set
         },
+        measurement: Default::default(),
     };
     let answer = provider.embed(&ModelRef::new(model)?, request).await?;
     println!(

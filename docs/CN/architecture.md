@@ -105,7 +105,7 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
 error        一种错误形状，带一个指向请求具体位置的坐标
 message      Message · Content · Part · PartKind · ToolCall · ToolResult
              ToolArguments · ToolName · ToolDefinition
-inference    ModelRef · Capabilities · Limits · Operation
+inference    ModelRef · Capabilities · Limits · Lifecycle · Operation · RequestMeasurement
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
              Question · Candidate · Verdict · DecisionRequest · DecisionResponse
@@ -175,27 +175,62 @@ tool/mcp/    transport  服务器在哪，以及这个来源与它保持的那�
 相同的 `inputs` 与 `outputs`，只在 `Operation` 上不同；两者之间不做任何推断。空的 `outputs` 不声明任何
 输出形状，`embedding_dimensions` 也不声明输出种类或 operation。
 
-`inference::router` 是每次调用各自选一次目标并派发的选择器，不是循环，也不是存储：它用
-`search::Bm25` 给已注册目标排序，按需先分类、再向 `RoutingPolicy` 要一个选择，校验选中的供应商与
-目标（向量调用要求 `Operation::Embed`，判定调用要求 `Operation::Decide`），然后通过那个供应商的
-公开方法派发一次。它不重试；回退由调用方自己决定。`Operation` 留在能力元数据里，不是每次调用都要
-写下的参数。分类器与策略都是应用实现的 seam：分类器能看到请求（`RoutingRequest`）和排好序的候选，
-策略只看到分类结果；`router-lua` 后面，`LuaPolicy` 在一个受限的 Lua 5.4
-VM 里运行脚本，只加载纯标准库，没有 `os`、`io`、`package`、`debug`、文件加载、网络、受保护调用
+`inference::router` 是每次调用各自选一次目标并派发的选择器，不是循环，也不是存储：它先校验生成请求的
+输出形状——非生成内容种类在 `output` 上报 `Invalid`，与 `Provider` 一致——再在任何分类器或策略运行之前
+把已注册目标过滤成一组可用候选。目标只有在以下条件全部成立时才可用：供应商已注册；
+派发时刻其 `Lifecycle` 仍有效；`Capabilities.inputs` 接受请求里的每一种输入内容类型（instructions、
+消息、嵌套的工具结果内容、向量文档与判定输入）；生成请求要求的输出种类（`ModelRequest::output` 为
+`None` 时即文本）已在 `Capabilities.outputs` 中声明，且目标声明了至少一个兼容的 operation；目标声明的每个
+`Limits` 字段都能被请求及其 `RequestMeasurement` 满足；向量或判定调用固定的 `Operation::Embed` 或
+`Operation::Decide` 已被目标声明且由供应商提供；投影到该候选供应商后仍存在的网络搜索 option 也由
+`Capabilities::hosted_web_search` 满足。剩下的候选才用 `search::Bm25` 排序。向量与判定调用固定自己的 operation，策略返回 `None` 时在可用目标上沿用先精确匹配、
+后 BM25 的默认选择；生成调用不会虚构 operation，所以它的策略必须返回一个指明 operation 的
+`RouteDecision`。每个显式选择都会重新按同一组约束、目标声明的与供应商可提供的 operation、以及
+operation 与输出种类的兼容性校验，并在最终校验前立刻再次读取派发时钟上的 `Lifecycle`，因此在分类器或
+策略运行期间退役的目标仍会被拒绝。属于所选供应商但对应另一个 operation 的 option 会以 `Invalid` 拒绝，
+而不是被投影静默丢弃；只有选中的 `Chat` 请求且调用方未设置 `max_output_tokens` 时才会填入目标的输出上限，
+因为 image、speech 与 transcription 的请求形状没有这个字段。派发通过按所选 operation 工作的
+`Provider::generate_for` / `Provider::generate_stream_for` 执行一次。`Generator` 按 operation 声明自己
+支持的 operation 与接受的 option id，默认保守地只支持 `Chat`，并校验自己的具体路由与 options 和所选
+operation 一致；不带 operation 的 `Provider::generate` / `Provider::generate_stream` 保持原有兼容行为。
+它不重试；回退由调用方自己决定。`RouteTarget` 与 `RouteCandidate` 带着路由
+决定要读的模型事实——`Capabilities`、`Limits` 与 `Lifecycle`；`RouteDecision` 指名供应商、模型与
+`Operation`，`RouteContext` 则带着 `RoutingRequest`，让策略能从实际请求选出生成操作的种类。分类器与
+策略都是应用实现的 seam：分类器能看到请求（`RoutingRequest`）和排好序的可用候选，策略能看到请求、可用
+候选与分类结果；`router-lua` 后面，`LuaPolicy` 在一个受限的 Lua 5.4 VM 里运行脚本，只加载纯标准库，没有 `os`、`io`、`package`、`debug`、文件加载、网络、受保护调用
 （`pcall`、`xpcall`）或 C 层字符串模式匹配，没有 Rust 回调或凭据，并严格校验脚本返回的 table。
+Lua 上下文只暴露安全的请求摘要——请求种类、要求的输出、去重后的输入 `PartKind`、option id、
+`max_output_tokens` 与测量值——不暴露消息内容或 option 值。Lua 决策必须带有按 wire 名拼写的
+`operation`；`nil` 只在固定 `embed` 或 `decide` operation 时回退到默认选择，生成决策缺少 operation 则失败关闭。
+能放进 Lua 整数的测量值保持数字形式，更大的 `u64` 值使用精确十进制字符串。
 指令预算只统计 Lua 字节码：C 库调用在原生代码里运行，由内存上限和输入大小约束，而不是由 hook
 中断，所以脚本属于可信配置，限额应保持保守。
 
+路由调用返回之后，响应仍须与约束选中的目标一致：`GenerateResponse`、`EmbedResponse` 与
+`DecisionResponse` 必须写明精确选中的 `ModelRef`（因此供应商的别名必须按供应商实际返回的规范引用注册），
+生成响应必须是 assistant 消息，且其中每个返回的 `PartKind` 都已在 `Capabilities.outputs` 中声明；
+返回的 usage 不得超过目标声明的 `Limits.max_input_tokens` 与 `Limits.max_output_tokens`。输出侧记账在
+accounting 为 `Additional` 时把报告的 reasoning token 加到 `output_tokens` 上（`Unknown` 时也保守计入），
+溢出为 `Unusable`。响应侧的违规是响应坐标上的 `Unusable`。路由流把 `next` 与 `close` 原样委托给供应商流，并在 `result` 中、拿到拼装答案
+之后执行同样的检查。直接调用 `Provider` 不会获得 Router 的可用性过滤、模型目录或响应检查；它保持自己的请求与
+响应边界。
+
 Provider 的 options 以 `ProviderOptions` 的值随请求同行，按 `ProviderOptions::ID` 键入，所以一份请求
 可以同时带着多个候选供应商的 options（例如 `openai/responses` 与 `anthropic/messages` 并存）。
-Router 会用能够服务本次调用的候选校验每个 option 名字——生成调用是全部已注册目标，向量与判定调用是
-声明了 `Operation::Embed` 或 `Operation::Decide` 的目标——如果没有任何候选接受某个名字，就在派发前以
-`options.<id>` 上的 `Invalid` 拒绝，拼写错误不会被悄悄丢弃。选中目标后，Router 把请求的 options 投影为
-该供应商在对应调用种类下接受的子集，其余候选的条目留在调用方的原始请求里，供应用自己的回退复用。
+Router 只用可用候选校验每个 option 名字；如果没有任何可用候选接受某个名字，就在派发前以
+`options.<id>` 上的 `Invalid` 拒绝，拼写错误不会被悄悄丢弃，不可用的目标也不能让未知 option 显得被接受。
+选中目标后，Router 把请求的 options 投影为该供应商在对应调用种类下接受的子集，其余候选的条目留在调用方的
+原始请求里，供应用自己的回退复用。
+生成调用中，option 必须被某个可用目标声明且与该目标的兼容 operation 匹配；若所选供应商只针对另一个
+operation 接受该 option，则拒绝而不是投影掉。
 没有匹配 options 的供应商仍以空集合运行并采用自己的默认行为；依赖 options 选择路由的驱动仍按自己的
-契约拒绝请求。`Provider::accepted_options` 暴露某个调用种类下驱动声明的 option 名字，
+契约拒绝请求。`Provider::accepted_options` 暴露某个 operation 下驱动声明的 option 名字，
 `Options::retain_accepted` 与 `Provider::project_options` 则为直接尝试供应商的调用方执行同样的投影；
 直接调用 `Provider` 仍保持严格：驱动不声明的 option 依然在 `options.<id>` 上报 `Invalid`。
+`ProviderOptions::requires_hosted_web_search` 回答一组 option 是否要求供应商自带的网络搜索，
+`Options::requires_hosted_web_search` 采用任意一项为真的语义。Router 对每个候选按其供应商和调用种类投影后的
+option 集合求值，所以为某个供应商携带的网络搜索 option 不会过滤无关的 fallback；options 从不用于推断
+operation。
 
 `Auth`、`config`、`frames`、`model` 与 `transport` 都在供应商那一行之上：header 的名字属于凭据，不属于收下它的
 host，而配置形状、流循环、模型引用规则、URL 拼接和 HTTP 规则不随供应商改变。`config` 用供应商自己的
@@ -285,7 +320,7 @@ error ← message ← inference ← tool
 `ModelRequest::output` 可以要求的输出形状。`PartKind::ToolCall` 仍然出现在 `Capabilities::outputs`
 里，作为“支持工具调用”的声明型能力：它描述 assistant turn 可以携带的内容，不是请求可以索取的形状。
 
-`Operation` 命名模型服务的任务：一次对话回合、转写、语音合成、图片生成、向量或带类型的判定。它只在
+`Operation` 命名模型服务的任务：一次对话回合、转写、语音合成、图片生成、视频生成、向量或带类型的判定。它只在
 `Capabilities::operations` 里声明；operation 从不从 `inputs`、`outputs` 或 `embedding_dimensions`
 推断，一个音频输入的对话模型与一个转写模型可以声明相同的内容形状，只在 `Operation` 上不同。
 
@@ -298,6 +333,11 @@ error ← message ← inference ← tool
 `embed` 与 `decide`，以及它们背后的 trait，都在请求旁边接收一个 `&ModelRef`。同一份对话因此可以不改请求
 就发给第二个模型，驱动检查的是传进来的参数属于哪个供应商，而不是从请求结构里读字段。这里没有配置里的
 默认模型：每次调用自己指名模型。
+
+`RequestMeasurement` 随 `ModelRequest`、`EmbedRequest` 与 `DecisionRequest` 同行：驱动忽略它，Router
+只在目标声明了对应的 `Limits` 字段时才读取它。它的值是调用方的断言，而不是 crate 的测量：crate 既不统计
+token，也不解析或下载 URL 来测量字节数；`max_input_bytes` 是调用方解析 URL 后最大的单个二进制输入，
+而不是总和。`None` 表示未测量，不是零。
 
 `Details` 用消息那套 `PartKind` 来拆分一次调用的账目。它曾经有一个更窄的 `Modality` 枚举——同样
 五个变体，两者之间没有任何联系——往一边加一个类型，另一边会静默地少统计一项。

@@ -9,7 +9,7 @@ use super::{
     ImageEditOptions, ImagesOptions, ResponsesOptions, audio, images,
 };
 use crate::error::{Error, Result};
-use crate::inference::{ModelRequest, ProviderOptions};
+use crate::inference::{ModelRequest, Operation, ProviderOptions, accept};
 use crate::message::PartKind;
 
 /// Which of this driver's routes a call names.
@@ -70,6 +70,66 @@ pub(super) fn route(request: &ModelRequest) -> Result<Route> {
     }
 }
 
+/// Which route one selected generation operation names.
+///
+/// Unlike [`route`], this reads the operation the router selected, validates the options against
+/// that operation, and never falls back to another route when the options are missing or name a
+/// different operation.
+pub(super) fn route_for(operation: Operation, request: &ModelRequest) -> Result<Route> {
+    crate::inference::provider::operation_output(operation, request)?;
+    match operation {
+        Operation::Chat => {
+            accept(&request.options, CHAT_ACCEPTS)?;
+            Ok(Route::Text)
+        }
+        Operation::Transcribe => {
+            accept(&request.options, TRANSCRIPTION_ACCEPTS)?;
+            require_option::<AudioTranscriptionOptions>(&request.options, operation)?;
+            Ok(Route::Transcription)
+        }
+        Operation::Speech => {
+            accept(&request.options, SPEECH_ACCEPTS)?;
+            require_option::<AudioSpeechOptions>(&request.options, operation)?;
+            Ok(Route::Speech)
+        }
+        Operation::Image => {
+            accept(&request.options, IMAGE_ACCEPTS)?;
+            match images::named(request)? {
+                Some(images::Named::Generate) => Ok(Route::Images),
+                Some(images::Named::Edit) => Ok(Route::Edits),
+                None => Err(Error::invalid(format!(
+                    "image generation requires the {} or {} option set",
+                    ImagesOptions::ID,
+                    ImageEditOptions::ID
+                ))
+                .at("options")),
+            }
+        }
+        Operation::Video => {
+            Err(Error::unsupported("this driver does not answer with video").at("operation"))
+        }
+        Operation::Embed | Operation::Decide => Err(Error::unsupported(format!(
+            "operation {operation:?} is not a generation operation"
+        ))
+        .at("operation")),
+    }
+}
+
+/// Refuse an operation whose required option set is absent.
+fn require_option<T: ProviderOptions>(
+    options: &crate::inference::Options,
+    operation: Operation,
+) -> Result<()> {
+    if options.get::<T>().is_some() {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "the {operation:?} operation requires the {} option set",
+        T::ID
+    ))
+    .at(format!("options.{}", T::ID)))
+}
+
 /// Check what a call asked to produce against what the route it named produces.
 ///
 /// `None` agrees with everything: saying nothing about the shape is not saying `Text`, and the
@@ -92,6 +152,12 @@ pub(super) const ACCEPTS: &[&str] = &[
     AudioSpeechOptions::ID,
     AudioTranscriptionOptions::ID,
 ];
+
+/// The option sets accepted for each generation operation.
+pub(super) const CHAT_ACCEPTS: &[&str] = &[ResponsesOptions::ID];
+pub(super) const IMAGE_ACCEPTS: &[&str] = &[ImagesOptions::ID, ImageEditOptions::ID];
+pub(super) const SPEECH_ACCEPTS: &[&str] = &[AudioSpeechOptions::ID];
+pub(super) const TRANSCRIPTION_ACCEPTS: &[&str] = &[AudioTranscriptionOptions::ID];
 
 /// The options this driver's embedder serves.
 ///

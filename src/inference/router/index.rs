@@ -25,19 +25,24 @@ struct Registered {
     keys: HintKeys,
 }
 
-/// The refusal for a hint that matched targets, none of which serve the call's operation.
-fn operation_refusal(model_hint: &str, operation: Option<Operation>) -> Error {
-    match operation {
-        Some(operation) => Error::unsupported(format!(
-            "no route candidate for model hint {model_hint:?} serves operation {operation:?}"
-        ))
-        .at("capabilities"),
-        None => Error::new(
-            ErrorKind::UnknownModel,
-            format!("no registered route matches model hint {model_hint:?}"),
-        )
-        .at("model_hint"),
+/// Pick the refusal a caller can act on most directly: an `Invalid` measurement before a capability
+/// refusal, then the first in the given order.
+fn most_actionable(
+    indices: impl Iterator<Item = usize>,
+    errors: &[Option<Error>],
+) -> Option<Error> {
+    let mut fallback = None;
+    for index in indices {
+        if let Some(error) = errors.get(index).and_then(Option::as_ref) {
+            if error.kind == ErrorKind::Invalid {
+                return Some(error.clone());
+            }
+            if fallback.is_none() {
+                fallback = Some(error.clone());
+            }
+        }
     }
+    fallback
 }
 
 impl ModelTable {
@@ -110,66 +115,68 @@ impl ModelTable {
             .rank_with_scores(model_hint)
     }
 
-    /// Every target ranked by BM25 score, with ties and unmatched targets in registration order.
-    pub(super) fn candidates(&self, ranked: &[(usize, f64)]) -> Vec<RouteCandidate> {
+    /// Every target in registration order, for filtering and validation.
+    pub(super) fn targets(&self) -> impl Iterator<Item = &RouteTarget> + '_ {
+        self.targets.iter().map(|entry| &entry.target)
+    }
+
+    /// The target at one registered index.
+    pub(super) fn target_at(&self, index: usize) -> Option<&RouteTarget> {
+        self.targets.get(index).map(|entry| &entry.target)
+    }
+
+    /// Indices of targets whose alias, reference or model id exactly matches the hint.
+    pub(super) fn exact_matches(&self, model_hint: &str) -> Vec<usize> {
+        let hint = Hint::new(model_hint);
+        self.targets
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| entry.keys.matches(&hint).then_some(index))
+            .collect()
+    }
+
+    /// Every eligible target ranked by BM25 score, with ties and unmatched targets in registration
+    /// order. Ineligible targets are omitted.
+    pub(super) fn candidates(
+        &self,
+        ranked: &[(usize, f64)],
+        eligible: &[bool],
+    ) -> Vec<RouteCandidate> {
         let mut matched = vec![false; self.targets.len()];
         let mut candidates = Vec::with_capacity(self.targets.len());
         for &(index, score) in ranked {
             if let Some(entry) = self.targets.get(index) {
                 matched[index] = true;
-                candidates.push(RouteCandidate::from_target(&entry.target, score));
+                if eligible.get(index).copied().unwrap_or(false) {
+                    candidates.push(RouteCandidate::from_target(&entry.target, score));
+                }
             }
         }
         for (index, entry) in self.targets.iter().enumerate() {
-            if !matched[index] {
+            if !matched[index] && eligible.get(index).copied().unwrap_or(false) {
                 candidates.push(RouteCandidate::from_target(&entry.target, 0.0));
             }
         }
         candidates
     }
 
-    /// The registered targets that can serve one call kind, or every target when none is fixed.
-    pub(super) fn targets_for(
-        &self,
-        operation: Option<Operation>,
-    ) -> impl Iterator<Item = &RouteTarget> + '_ {
-        self.targets
-            .iter()
-            .map(|entry| &entry.target)
-            .filter(move |target| target.serves(operation))
-    }
-
-    /// The first target whose name, model reference or model id equals the hint and serves the
-    /// operation when one is fixed, otherwise the best-scoring ranked target that serves it.
-    ///
-    /// `ranked` is supplied by the caller when it already asked [`ModelTable::ranked`] for a policy;
-    /// the default path passes `None`, so an exact match allocates no candidates and never builds the
-    /// BM25 index at all.
-    ///
-    /// A matched hint whose targets all lack the operation is `Unsupported` at `capabilities`, not a
-    /// hint that matched nothing: the failure is the target's capability rather than an unknown name.
-    pub(super) fn default_decision(
+    /// The error when a hint has no eligible target: a matched constraint refusal when one exists,
+    /// otherwise `UnknownModel` at `model_hint`.
+    pub(super) fn unavailable_error(
         &self,
         model_hint: &str,
         ranked: Option<&[(usize, f64)]>,
-        operation: Option<Operation>,
-    ) -> Result<RouteDecision> {
-        let hint = Hint::new(model_hint);
-        let mut matched_exact = false;
-        for entry in &self.targets {
-            if !entry.keys.matches(&hint) {
-                continue;
+        errors: &[Option<Error>],
+    ) -> Error {
+        let exact = self.exact_matches(model_hint);
+        if !exact.is_empty() {
+            if let Some(error) = most_actionable(exact.into_iter(), errors) {
+                return error;
             }
-            matched_exact = true;
-            if entry.target.serves(operation) {
-                return Ok(RouteDecision {
-                    provider: entry.target.provider.clone(),
-                    model: entry.target.model.clone(),
-                });
-            }
-        }
-        if matched_exact {
-            return Err(operation_refusal(model_hint, operation));
+            return Error::unsupported(format!(
+                "no route target for model hint {model_hint:?} is available"
+            ))
+            .at("capabilities");
         }
 
         let computed;
@@ -180,27 +187,69 @@ impl ModelTable {
                 &computed
             }
         };
-        let mut matched = false;
-        for &(index, _) in ranked {
-            let Some(entry) = self.targets.get(index) else {
-                continue;
-            };
-            matched = true;
-            if entry.target.serves(operation) {
-                return Ok(RouteDecision {
-                    provider: entry.target.provider.clone(),
-                    model: entry.target.model.clone(),
-                });
-            }
+        if let Some(error) = most_actionable(ranked.iter().map(|(index, _)| *index), errors) {
+            return error;
         }
-        if matched {
-            return Err(operation_refusal(model_hint, operation));
-        }
-        Err(Error::new(
+        Error::new(
             ErrorKind::UnknownModel,
             format!("no registered route matches model hint {model_hint:?}"),
         )
-        .at("model_hint"))
+        .at("model_hint")
+    }
+
+    /// The first eligible target whose name, model reference or model id equals the hint, otherwise
+    /// the best-scoring eligible ranked target.
+    ///
+    /// `ranked` is supplied by the caller when it already asked [`ModelTable::ranked`] for a policy;
+    /// the default path passes `None`, so an exact match allocates no candidates and never builds the
+    /// BM25 index at all.
+    ///
+    /// A hint whose matching targets were all removed by constraints returns the most actionable
+    /// constraint error rather than an unknown model.
+    pub(super) fn default_decision(
+        &self,
+        model_hint: &str,
+        ranked: Option<&[(usize, f64)]>,
+        operation: Operation,
+        eligible: &[bool],
+        errors: &[Option<Error>],
+    ) -> Result<RouteDecision> {
+        let exact = self.exact_matches(model_hint);
+        if !exact.is_empty() {
+            for &index in &exact {
+                if eligible.get(index).copied().unwrap_or(false)
+                    && let Some(target) = self.target_at(index)
+                {
+                    return Ok(RouteDecision {
+                        provider: target.provider.clone(),
+                        model: target.model.clone(),
+                        operation,
+                    });
+                }
+            }
+            return Err(self.unavailable_error(model_hint, ranked, errors));
+        }
+
+        let computed;
+        let ranked = match ranked {
+            Some(ranked) => ranked,
+            None => {
+                computed = self.ranked(model_hint);
+                &computed
+            }
+        };
+        for &(index, _) in ranked {
+            if eligible.get(index).copied().unwrap_or(false)
+                && let Some(target) = self.target_at(index)
+            {
+                return Ok(RouteDecision {
+                    provider: target.provider.clone(),
+                    model: target.model.clone(),
+                    operation,
+                });
+            }
+        }
+        Err(self.unavailable_error(model_hint, Some(ranked), errors))
     }
 
     /// The registered target for one provider and model pair.

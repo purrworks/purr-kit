@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{FinishReason, ModelRef, Options, Warning};
+use super::{FinishReason, ModelRef, Options, RequestMeasurement, Warning};
 use super::{Outcome, Usage};
 use crate::message::{Content, Message, Part, PartKind, ToolDefinition};
 
@@ -41,6 +41,10 @@ pub struct ModelRequest {
     pub options: Options,
     /// Ceiling on generated tokens. Budget reservation is computed from it.
     pub max_output_tokens: Option<u32>,
+    /// The caller's measurement of this request.
+    ///
+    /// Ignored by drivers; the router uses it only when a target declares the corresponding limit.
+    pub measurement: RequestMeasurement,
 }
 
 /// One generation call's complete result.
@@ -54,7 +58,9 @@ pub struct GenerateResponse {
     ///
     /// Not the model that was requested: a fallback chain may answer with another one, and a caller
     /// that trusted the request would attribute the spend to a model that never ran. Typed rather
-    /// than named in a string, so a caller can compare it with what it asked for.
+    /// than named in a string, so a caller can compare it with what it asked for. A routed call
+    /// requires this to equal the selected target's model reference exactly; a provider alias must
+    /// be registered as the canonical model reference the provider returns.
     pub model: ModelRef,
     /// The assistant turn.
     pub message: Message,

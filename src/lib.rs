@@ -7,7 +7,7 @@
 //! | --- | --- |
 //! | [`error`] | One failure shape, with a coordinate in the request. |
 //! | [`message`] | Messages, their parts, and the tool definitions that ride beside them. |
-//! | [`inference`] | Model identity, capabilities, the call shapes, the driver traits, and what a call cost. |
+//! | [`inference`] | Model identity, capabilities, limits and lifecycle, the call shapes and their measurements, the driver traits, and what a call cost. |
 //! | [`inference::router`] | Per-call routing: registered targets ranked by BM25, an optional classifier and policy, and dispatch through the chosen provider. Behind `router-lua`, the Lua policy runs in a sandboxed Lua 5.4 VM. |
 //! | [`inference::driver`] | Vendors, over a network, with one credential shape, one configuration shape, one model-reference rule, one URL-joining rule and one transport rule shared above them. Four ship: `openai`, `anthropic`, `dashscope` and `minimax`, each behind its own feature. |
 //! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, a registry that can be refreshed from sources, an index over what it serves, a wrapper that replaces the description a model reads, and progress a tool reports through a sink without entering the conversation. |
@@ -51,8 +51,8 @@ pub use inference::{
     Billing, CacheTtl, Candidate, Capabilities, ClassificationContext, Classifier, Details, Field,
     FinishReason, InputTokenUsage, Lifecycle, Limits, ModelDescriptor, ModelId, ModelRef, Money,
     Operation, Options, Outcome, OutputTokenUsage, ProviderOptions, ReasoningAccounting, Receipt,
-    RouteCandidate, RouteContext, RouteDecision, RouteTarget, Router, RoutingClassification,
-    RoutingPolicy, RoutingRequest, Usage, Warning, WorkKind,
+    RequestMeasurement, RouteCandidate, RouteContext, RouteDecision, RouteTarget, Router,
+    RoutingClassification, RoutingPolicy, RoutingRequest, Usage, Warning, WorkKind,
 };
 #[cfg(feature = "router-lua")]
 pub use inference::{LuaLimits, LuaPolicy};

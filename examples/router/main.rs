@@ -10,10 +10,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use purr_kit::error::{Error, ErrorKind, Result};
 use purr_kit::inference::{
-    Capabilities, FinishReason, GenerateResponse, Generator, ModelRef, ModelRequest, Operation,
-    Options, Outcome, Provider, ProviderOptions, RouteTarget, Router, Stream,
+    Capabilities, FinishReason, GenerateResponse, Generator, Lifecycle, Limits, ModelRef,
+    ModelRequest, Operation, Options, Outcome, Provider, ProviderOptions, RouteContext,
+    RouteDecision, RouteTarget, Router, RoutingPolicy, Stream,
 };
-use purr_kit::message::Message;
+use purr_kit::message::{Message, PartKind};
 
 /// The option set one provider understands.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,8 +124,38 @@ fn target(provider: &str, model: &str, name: &str, description: &str) -> Result<
         model: ModelRef::new(model)?,
         name: name.to_owned(),
         description: description.to_owned(),
-        capabilities: Capabilities::default(),
+        capabilities: Capabilities {
+            inputs: vec![PartKind::Text],
+            outputs: vec![PartKind::Text],
+            operations: vec![Operation::Chat],
+            embedding_dimensions: None,
+            hosted_web_search: false,
+        },
+        limits: Limits::default(),
+        lifecycle: Lifecycle::default(),
     })
+}
+
+/// Picks the exact alias when it is eligible, otherwise the first eligible candidate.
+struct ChatPolicy;
+
+impl RoutingPolicy for ChatPolicy {
+    fn choose(&self, context: &RouteContext<'_>) -> Result<Option<RouteDecision>> {
+        let hint = context.model_hint.trim();
+        let chosen = context
+            .candidates
+            .iter()
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(hint))
+            .or_else(|| context.candidates.first())
+            .ok_or_else(|| {
+                Error::new(ErrorKind::UnknownModel, "no eligible candidate").at("model_hint")
+            })?;
+        Ok(Some(RouteDecision {
+            provider: chosen.provider.clone(),
+            model: chosen.model.clone(),
+            operation: Operation::Chat,
+        }))
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -135,6 +166,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut router = Router::new();
     router.register_provider("primary", Arc::clone(&primary))?;
     router.register_provider("backup", Arc::clone(&backup))?;
+    let mut router = router.with_policy(ChatPolicy);
     router.register_target(target(
         "primary",
         "example/primary-model",

@@ -6,10 +6,18 @@
 //! functions (`find`, `match`, `gmatch`, `gsub`) are removed because they run natively in C, where
 //! the instruction hook cannot preempt their backtracking. There is no `os`, `io`, `package`,
 //! `debug` or network surface, and no Rust callback, credential or store crosses into Lua: the
-//! script sees one table of plain data and returns `nil` or `{ provider = "...", model = "..." }`.
+//! script sees one table of plain data — including a safe request summary with kind, requested
+//! output, unique input `PartKind`s, option ids, `max_output_tokens` and measurements, never message
+//! contents or credential values. Unsigned measurements that fit in a Lua integer are integers;
+//! values above `i64::MAX` are exact base-10 strings so no value is rounded through `f64`. The script
+//! returns `nil` or
+//! `{ provider = "...", model = "...", operation = "..." }`.
 //!
-//! Script errors, invalid returns and selections naming an unregistered provider or target are
-//! errors, so a broken script fails the call closed rather than letting a weaker default answer it.
+//! `nil` asks for the router's default selection only when the call already fixes an operation
+//! (`embed` or `decide`); a generation result must name an operation or fail closed. Script errors,
+//! invalid returns, unknown operations and selections naming an unregistered or unsupported target
+//! are errors, so a broken script fails the call closed rather than letting a weaker default answer
+//! it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use mlua::chunk::ChunkMode;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState};
 
+use super::classifier::RoutingRequest;
 use super::policy::{RouteContext, RoutingPolicy};
 use super::route::{RouteCandidate, RouteDecision};
 use crate::error::{Error, ErrorKind, Result};
@@ -293,16 +302,22 @@ impl RoutingPolicy for LuaPolicy {
             .at("decision"));
         }
         match returned.into_iter().next() {
-            None | Some(Value::Nil) => Ok(None),
+            None | Some(Value::Nil) => {
+                if context.operation.is_some() {
+                    Ok(None)
+                } else {
+                    Err(super::missing_generation_operation())
+                }
+            }
             Some(Value::Table(table)) => {
                 let decision = decision_from_table(table)?;
-                validate_against_candidates(&decision, context.candidates, context.operation)?;
+                validate_against_candidates(&decision, context)?;
                 Ok(Some(decision))
             }
             Some(other) => Err(Error::new(
                 ErrorKind::Unusable,
                 format!(
-                    "a Lua routing script must return nil or a table with provider and model, got {}",
+                    "a Lua routing script must return nil or a table with provider, model and operation, got {}",
                     other.type_name()
                 ),
             )
@@ -350,9 +365,97 @@ fn context_table(lua: &Lua, context: &RouteContext<'_>) -> Result<Table> {
             .map_err(policy_failure)?;
     }
 
+    let request = request_table(lua, context.request)?;
+    table.set("request", request).map_err(policy_failure)?;
+
     if let Some(classification) = context.classification {
         let value = json_to_lua(lua, classification.value())?;
         table.set("classification", value).map_err(policy_failure)?;
+    }
+    Ok(table)
+}
+
+/// Build the safe request summary a Lua policy sees: shapes and counts, never contents or values.
+///
+/// `max_output_tokens` and measurement values are Lua integers when they fit in `i64`; a `u64`
+/// measurement above `i64::MAX` is an exact decimal string so no precision is lost.
+fn request_table(lua: &Lua, request: RoutingRequest<'_>) -> Result<Table> {
+    let table = lua.create_table().map_err(policy_failure)?;
+    let (kind, output, options, max_output_tokens, measurement) = match request {
+        RoutingRequest::Generate(request) => (
+            "generate",
+            Some(request.output.unwrap_or(PartKind::Text)),
+            &request.options,
+            request.max_output_tokens,
+            request.measurement,
+        ),
+        RoutingRequest::Embed(request) => {
+            ("embed", None, &request.options, None, request.measurement)
+        }
+        RoutingRequest::Decide(request) => {
+            ("decide", None, &request.options, None, request.measurement)
+        }
+    };
+    table.set("kind", kind).map_err(policy_failure)?;
+    if let Some(output) = output {
+        table
+            .set("output", output.wire_name())
+            .map_err(policy_failure)?;
+    }
+    table
+        .set(
+            "inputs",
+            wire_names(lua, &super::eligibility::unique_input_kinds(request))?,
+        )
+        .map_err(policy_failure)?;
+    let option_ids: Vec<&str> = options.ids().collect();
+    table
+        .set("options", string_array(lua, &option_ids)?)
+        .map_err(policy_failure)?;
+    if let Some(max_output_tokens) = max_output_tokens {
+        table
+            .set(
+                "max_output_tokens",
+                lua_u64(lua, u64::from(max_output_tokens))?,
+            )
+            .map_err(policy_failure)?;
+    }
+    let measurement_table = lua.create_table().map_err(policy_failure)?;
+    if let Some(input_tokens) = measurement.input_tokens {
+        measurement_table
+            .set("input_tokens", lua_u64(lua, input_tokens)?)
+            .map_err(policy_failure)?;
+    }
+    if let Some(max_input_bytes) = measurement.max_input_bytes {
+        measurement_table
+            .set("max_input_bytes", lua_u64(lua, max_input_bytes)?)
+            .map_err(policy_failure)?;
+    }
+    table
+        .set("measurement", measurement_table)
+        .map_err(policy_failure)?;
+    Ok(table)
+}
+
+/// Convert a `u64` into a Lua value without losing precision.
+///
+/// Values that fit in Lua's signed 64-bit integer remain numbers; larger values become their exact
+/// base-10 string so a script never sees a rounded value.
+fn lua_u64(lua: &Lua, value: u64) -> Result<Value> {
+    match i64::try_from(value) {
+        Ok(value) => Ok(Value::Integer(value)),
+        Err(_) => Ok(Value::String(
+            lua.create_string(value.to_string())
+                .map_err(policy_failure)?,
+        )),
+    }
+}
+
+/// One array of strings for Lua.
+fn string_array(lua: &Lua, values: &[&str]) -> Result<Table> {
+    let table = lua.create_table().map_err(policy_failure)?;
+    for (index, value) in values.iter().enumerate() {
+        table.raw_set(index + 1, *value).map_err(policy_failure)?;
     }
     Ok(table)
 }
@@ -437,6 +540,7 @@ impl WireName for Operation {
             Self::Transcribe => "transcribe",
             Self::Speech => "speech",
             Self::Image => "image",
+            Self::Video => "video",
             Self::Embed => "embed",
             Self::Decide => "decide",
         }
@@ -513,10 +617,11 @@ fn json_to_lua_at(lua: &Lua, value: &serde_json::Value, depth: usize) -> Result<
     }
 }
 
-/// Read a script's returned table strictly: exactly `provider` and `model`, both non-empty strings.
+/// Read a script's returned table strictly: exactly `provider`, `model` and `operation`.
 fn decision_from_table(table: Table) -> Result<RouteDecision> {
     let mut provider: Option<String> = None;
     let mut model: Option<String> = None;
+    let mut operation: Option<Operation> = None;
 
     for pair in table.pairs::<Value, Value>() {
         let (key, value) = pair.map_err(policy_failure)?;
@@ -540,6 +645,7 @@ fn decision_from_table(table: Table) -> Result<RouteDecision> {
         match key.as_ref() {
             "provider" => provider = Some(required_string(&value, "provider")?),
             "model" => model = Some(required_string(&value, "model")?),
+            "operation" => operation = Some(operation_from_value(&value)?),
             other => {
                 return Err(Error::new(
                     ErrorKind::Unusable,
@@ -577,7 +683,44 @@ fn decision_from_table(table: Table) -> Result<RouteDecision> {
         )
         .at("model")
     })?;
-    Ok(RouteDecision { provider, model })
+    let operation = operation.ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            "a Lua routing decision needs an operation",
+        )
+        .at("operation")
+    })?;
+    Ok(RouteDecision {
+        provider,
+        model,
+        operation,
+    })
+}
+
+/// Parse one operation spelled by its wire name.
+fn operation_from_value(value: &Value) -> Result<Operation> {
+    let text = required_string(value, "operation")?;
+    operation_from_wire_name(&text).ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            format!("a Lua routing decision named an unknown operation {text:?}"),
+        )
+        .at("operation")
+    })
+}
+
+/// The inverse of [`WireName::wire_name`] for the operation vocabulary.
+fn operation_from_wire_name(name: &str) -> Option<Operation> {
+    match name {
+        "chat" => Some(Operation::Chat),
+        "transcribe" => Some(Operation::Transcribe),
+        "speech" => Some(Operation::Speech),
+        "image" => Some(Operation::Image),
+        "video" => Some(Operation::Video),
+        "embed" => Some(Operation::Embed),
+        "decide" => Some(Operation::Decide),
+        _ => None,
+    }
 }
 
 fn required_string(value: &Value, field: &str) -> Result<String> {
@@ -602,11 +745,8 @@ fn required_string(value: &Value, field: &str) -> Result<String> {
 
 /// Validate the choice against the candidates the router offered, so the policy fails closed even when
 /// used directly and the router's own check agrees with it.
-fn validate_against_candidates(
-    decision: &RouteDecision,
-    candidates: &[RouteCandidate],
-    operation: Option<Operation>,
-) -> Result<()> {
+fn validate_against_candidates(decision: &RouteDecision, context: &RouteContext<'_>) -> Result<()> {
+    let candidates = context.candidates;
     if !candidates
         .iter()
         .any(|candidate| candidate.provider == decision.provider)
@@ -632,14 +772,48 @@ fn validate_against_candidates(
             )
             .at("model")
         })?;
-    if let Some(operation) = operation
-        && !candidate.capabilities.supports(operation)
-    {
+    if let Some(fixed) = context.operation {
+        if decision.operation != fixed {
+            return Err(Error::unsupported(format!(
+                "a {fixed:?} call cannot use operation {:?}",
+                decision.operation
+            ))
+            .at("operation"));
+        }
+        if !candidate.capabilities.supports(fixed) {
+            return Err(Error::unsupported(format!(
+                "route target {} on provider {:?} does not serve operation {fixed:?}",
+                decision.model, decision.provider
+            ))
+            .at("capabilities"));
+        }
+        return Ok(());
+    }
+
+    let requested_output = match context.request {
+        RoutingRequest::Generate(request) => request.output.unwrap_or(PartKind::Text),
+        RoutingRequest::Embed(_) | RoutingRequest::Decide(_) => PartKind::Text,
+    };
+    let Some(output) = super::eligibility::generation_output(decision.operation) else {
         return Err(Error::unsupported(format!(
-            "route target {} on provider {:?} does not serve operation {operation:?}",
-            decision.model, decision.provider
+            "operation {:?} is not a generation operation",
+            decision.operation
         ))
-        .at("capabilities"));
+        .at("operation"));
+    };
+    if output != requested_output {
+        return Err(Error::unsupported(format!(
+            "operation {:?} produces {output:?}, but this request asks for {requested_output:?}",
+            decision.operation
+        ))
+        .at("operation"));
+    }
+    if !candidate.capabilities.supports(decision.operation) {
+        return Err(Error::unsupported(format!(
+            "route target {} on provider {:?} does not serve operation {:?}",
+            decision.model, decision.provider, decision.operation
+        ))
+        .at("operation"));
     }
     Ok(())
 }
@@ -652,9 +826,19 @@ mod tests {
     )]
 
     use super::*;
-    use crate::inference::Operation;
     use crate::inference::router::RoutingClassification;
-    use crate::message::PartKind;
+    use crate::inference::{
+        DecisionRequest, EmbedRequest, Lifecycle, Limits, ModelRequest, Operation, ProviderOptions,
+        RequestMeasurement, RoutingRequest,
+    };
+    use crate::message::{Content, MediaSource, Message, Part, PartKind};
+
+    #[derive(Debug)]
+    struct TestOption;
+
+    impl ProviderOptions for TestOption {
+        const ID: &'static str = "test/option";
+    }
 
     fn candidates() -> Vec<RouteCandidate> {
         vec![
@@ -671,6 +855,8 @@ mod tests {
                     embedding_dimensions: Some(768),
                     hosted_web_search: false,
                 },
+                limits: Limits::default(),
+                lifecycle: Lifecycle::default(),
             },
             RouteCandidate {
                 provider: "strong".to_owned(),
@@ -679,12 +865,48 @@ mod tests {
                 description: "a careful model for hard problems".to_owned(),
                 score: 0.0,
                 capabilities: Capabilities {
+                    inputs: vec![PartKind::Text],
+                    outputs: vec![PartKind::Text],
                     operations: vec![Operation::Chat],
+                    embedding_dimensions: None,
                     hosted_web_search: true,
-                    ..Capabilities::default()
                 },
+                limits: Limits::default(),
+                lifecycle: Lifecycle::default(),
             },
         ]
+    }
+
+    fn media_candidate() -> RouteCandidate {
+        RouteCandidate {
+            provider: "media".to_owned(),
+            model: ModelRef::new("vendor/media").unwrap(),
+            name: "media".to_owned(),
+            description: "a model for every operation".to_owned(),
+            score: 1.0,
+            capabilities: Capabilities {
+                inputs: vec![PartKind::Text, PartKind::Image],
+                outputs: vec![
+                    PartKind::Text,
+                    PartKind::Image,
+                    PartKind::Audio,
+                    PartKind::Video,
+                ],
+                operations: vec![
+                    Operation::Chat,
+                    Operation::Transcribe,
+                    Operation::Speech,
+                    Operation::Image,
+                    Operation::Video,
+                    Operation::Embed,
+                    Operation::Decide,
+                ],
+                embedding_dimensions: Some(4),
+                hosted_web_search: false,
+            },
+            limits: Limits::default(),
+            lifecycle: Lifecycle::default(),
+        }
     }
 
     fn choose(script: &str) -> Result<Option<RouteDecision>> {
@@ -694,6 +916,7 @@ mod tests {
             model_hint: "hard problem",
             candidates: &candidates,
             operation: None,
+            request: RoutingRequest::Generate(&ModelRequest::default()),
             classification: None,
         })
     }
@@ -713,14 +936,23 @@ mod tests {
                 serde_json::Value::String(operation.wire_name().to_owned()),
                 "{operation:?} drifted from its wire spelling"
             );
+            assert_eq!(
+                operation_from_wire_name(operation.wire_name()),
+                Some(*operation),
+                "{operation:?} is missing from the Lua operation parser"
+            );
         }
     }
 
     #[test]
-    fn a_valid_table_selects_provider_and_model_and_nil_returns_none() {
+    fn a_valid_table_selects_provider_model_and_operation() {
         let decision = choose(
             r#"function route(ctx)
-                return { provider = "strong", model = "vendor/large" }
+                return {
+                    provider = "strong",
+                    model = "vendor/large",
+                    operation = "chat",
+                }
             end"#,
         )
         .unwrap()
@@ -730,14 +962,29 @@ mod tests {
             RouteDecision {
                 provider: "strong".to_owned(),
                 model: ModelRef::new("vendor/large").unwrap(),
+                operation: Operation::Chat,
             }
         );
+    }
 
-        assert_eq!(
-            choose("function route(ctx) return nil end").unwrap(),
-            None,
-            "nil asks the router for its default selection"
-        );
+    #[test]
+    fn nil_keeps_the_default_only_for_a_fixed_operation() {
+        let policy = LuaPolicy::new("function route(ctx) return nil end").unwrap();
+        let candidates = candidates();
+        let decision = policy
+            .choose(&RouteContext {
+                model_hint: "x",
+                candidates: &candidates,
+                operation: Some(Operation::Embed),
+                request: RoutingRequest::Generate(&ModelRequest::default()),
+                classification: None,
+            })
+            .unwrap();
+        assert_eq!(decision, None);
+
+        let error = choose("function route(ctx) return nil end").unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("operation"), "{error:?}");
     }
 
     #[test]
@@ -761,7 +1008,7 @@ mod tests {
                 assert(ctx.candidates[2].capabilities.hosted_web_search == true)
                 assert(ctx.classification == nil)
                 assert(ctx.operation == nil)
-                return nil
+                return { provider = "cheap", model = "vendor/small", operation = "chat" }
             end"#,
         )
         .unwrap();
@@ -771,10 +1018,12 @@ mod tests {
                 model_hint: "hard problem",
                 candidates: &candidates,
                 operation: None,
+                request: RoutingRequest::Generate(&ModelRequest::default()),
                 classification: None,
             })
+            .unwrap()
             .unwrap();
-        assert!(decision.is_none());
+        assert_eq!(decision.operation, Operation::Chat);
     }
 
     #[test]
@@ -785,9 +1034,17 @@ mod tests {
                 assert(ctx.classification.confidence == 0.9)
                 assert(ctx.classification.tags[1] == "rust")
                 if ctx.classification.intent == "code" then
-                    return { provider = "strong", model = "vendor/large" }
+                    return {
+                        provider = "strong",
+                        model = "vendor/large",
+                        operation = "chat",
+                    }
                 end
-                return { provider = "cheap", model = "vendor/small" }
+                return {
+                    provider = "cheap",
+                    model = "vendor/small",
+                    operation = "chat",
+                }
             end"#,
         )
         .unwrap();
@@ -802,6 +1059,7 @@ mod tests {
                 model_hint: "write rust",
                 candidates: &candidates,
                 operation: None,
+                request: RoutingRequest::Generate(&ModelRequest::default()),
                 classification: Some(&classification),
             })
             .unwrap()
@@ -831,7 +1089,11 @@ mod tests {
                 end
                 assert(#eligible == 2)
                 local picked = eligible[math.random(#eligible)]
-                return { provider = picked.provider, model = picked.model }
+                return {
+                    provider = picked.provider,
+                    model = picked.model,
+                    operation = "embed",
+                }
             end"#,
         )
         .unwrap();
@@ -843,9 +1105,14 @@ mod tests {
             description: "a balanced model".to_owned(),
             score: 1.5,
             capabilities: Capabilities {
+                inputs: vec![PartKind::Text],
+                outputs: vec![PartKind::Text],
                 operations: vec![Operation::Chat, Operation::Embed],
-                ..Capabilities::default()
+                embedding_dimensions: None,
+                hosted_web_search: false,
             },
+            limits: Limits::default(),
+            lifecycle: Lifecycle::default(),
         });
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..64 {
@@ -853,6 +1120,7 @@ mod tests {
                 .choose(&RouteContext {
                     model_hint: "anything",
                     operation: Some(Operation::Embed),
+                    request: RoutingRequest::Generate(&ModelRequest::default()),
                     candidates: &candidates,
                     classification: None,
                 })
@@ -872,7 +1140,11 @@ mod tests {
         let policy = LuaPolicy::new(
             r#"function route(ctx)
                 assert(ctx.operation == "transcribe")
-                return { provider = "cheap", model = "vendor/small" }
+                return {
+                    provider = "cheap",
+                    model = "vendor/small",
+                    operation = "transcribe",
+                }
             end"#,
         )
         .unwrap();
@@ -881,19 +1153,25 @@ mod tests {
             .choose(&RouteContext {
                 model_hint: "audio",
                 operation: Some(Operation::Transcribe),
+                request: RoutingRequest::Generate(&ModelRequest::default()),
                 candidates: &candidates,
                 classification: None,
             })
             .unwrap()
             .unwrap();
         assert_eq!(decision.model.as_str(), "vendor/small");
+        assert_eq!(decision.operation, Operation::Transcribe);
     }
 
     #[test]
     fn a_direct_choice_must_serve_the_context_operation() {
         let policy = LuaPolicy::new(
             r#"function route(ctx)
-                return { provider = "strong", model = "vendor/large" }
+                return {
+                    provider = "strong",
+                    model = "vendor/large",
+                    operation = "embed",
+                }
             end"#,
         )
         .unwrap();
@@ -902,12 +1180,321 @@ mod tests {
             .choose(&RouteContext {
                 model_hint: "hard problem",
                 operation: Some(Operation::Embed),
+                request: RoutingRequest::Generate(&ModelRequest::default()),
                 candidates: &candidates,
                 classification: None,
             })
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
         assert_eq!(error.field.as_deref(), Some("capabilities"), "{error:?}");
+    }
+
+    #[test]
+    fn a_lua_policy_selects_generation_operations_from_the_request_output() {
+        let policy = LuaPolicy::new(
+            r#"function route(ctx)
+                assert(ctx.request.kind == "generate")
+                if ctx.request.output == "image" then
+                    return { provider = "media", model = "vendor/media", operation = "image" }
+                end
+                if ctx.request.output == "audio" then
+                    return { provider = "media", model = "vendor/media", operation = "speech" }
+                end
+                if ctx.request.output == "video" then
+                    return { provider = "media", model = "vendor/media", operation = "video" }
+                end
+                return { provider = "media", model = "vendor/media", operation = "transcribe" }
+            end"#,
+        )
+        .unwrap();
+        let candidates = vec![media_candidate()];
+        for (output, expected) in [
+            (None, Operation::Transcribe),
+            (Some(PartKind::Text), Operation::Transcribe),
+            (Some(PartKind::Image), Operation::Image),
+            (Some(PartKind::Audio), Operation::Speech),
+            (Some(PartKind::Video), Operation::Video),
+        ] {
+            let request = ModelRequest {
+                output,
+                ..ModelRequest::default()
+            };
+            let decision = policy
+                .choose(&RouteContext {
+                    model_hint: "anything",
+                    candidates: &candidates,
+                    operation: None,
+                    request: RoutingRequest::Generate(&request),
+                    classification: None,
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(decision.operation, expected, "output {output:?}");
+        }
+    }
+
+    #[test]
+    fn a_lua_operation_must_match_the_request_candidate_and_fixed_operation() {
+        let candidates = vec![media_candidate()];
+        let choose_with =
+            |script: &str, operation: Option<Operation>, request: RoutingRequest<'_>| {
+                LuaPolicy::new(script).unwrap().choose(&RouteContext {
+                    model_hint: "anything",
+                    candidates: &candidates,
+                    operation,
+                    request,
+                    classification: None,
+                })
+            };
+
+        let image_request = ModelRequest {
+            output: Some(PartKind::Image),
+            ..ModelRequest::default()
+        };
+        let error = choose_with(
+            r#"function route(ctx)
+                return { provider = "media", model = "vendor/media", operation = "chat" }
+            end"#,
+            None,
+            RoutingRequest::Generate(&image_request),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("operation"), "{error:?}");
+
+        let error = choose_with(
+            r#"function route(ctx)
+                return { provider = "media", model = "vendor/media", operation = "embed" }
+            end"#,
+            None,
+            RoutingRequest::Generate(&ModelRequest::default()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("operation"), "{error:?}");
+
+        let error = choose_with(
+            r#"function route(ctx)
+                return { provider = "media", model = "vendor/media", operation = "chat" }
+            end"#,
+            Some(Operation::Embed),
+            RoutingRequest::Embed(&EmbedRequest::default()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("operation"), "{error:?}");
+
+        let limited = vec![RouteCandidate {
+            capabilities: Capabilities {
+                inputs: vec![PartKind::Text],
+                outputs: vec![PartKind::Text],
+                operations: vec![Operation::Chat],
+                embedding_dimensions: None,
+                hosted_web_search: false,
+            },
+            ..media_candidate()
+        }];
+        let error = LuaPolicy::new(
+            r#"function route(ctx)
+                return { provider = "media", model = "vendor/media", operation = "transcribe" }
+            end"#,
+        )
+        .unwrap()
+        .choose(&RouteContext {
+            model_hint: "anything",
+            candidates: &limited,
+            operation: None,
+            request: RoutingRequest::Generate(&ModelRequest::default()),
+            classification: None,
+        })
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("operation"), "{error:?}");
+    }
+
+    #[test]
+    fn the_lua_request_summary_is_safe_and_sufficient_to_choose_an_operation() {
+        let policy = LuaPolicy::new(
+            r#"function route(ctx)
+                assert(ctx.request.kind == "generate")
+                assert(ctx.request.output == "image")
+                assert(#ctx.request.inputs == 2)
+                assert(ctx.request.inputs[1] == "text")
+                assert(ctx.request.inputs[2] == "image")
+                assert(ctx.request.options[1] == "test/option")
+                assert(#ctx.request.options == 1)
+                assert(ctx.request.max_output_tokens == 64)
+                assert(math.type(ctx.request.measurement.input_tokens) == "integer")
+                assert(ctx.request.measurement.input_tokens == 120)
+                assert(math.type(ctx.request.measurement.max_input_bytes) == "integer")
+                assert(ctx.request.measurement.max_input_bytes == 4096)
+                assert(ctx.request.messages == nil)
+                assert(ctx.request.instructions == nil)
+                assert(ctx.request.tools == nil)
+                assert(ctx.request.content == nil)
+                return { provider = "media", model = "vendor/media", operation = "image" }
+            end"#,
+        )
+        .unwrap();
+        let mut request = ModelRequest::default();
+        let mut message = Message::user("secret prompt");
+        message.content = Content::new([
+            Part::Text {
+                text: "secret prompt".to_owned(),
+            },
+            Part::Image {
+                source: MediaSource::Url {
+                    media_type: "image/png".to_owned(),
+                    url: "https://example.com/secret.png".to_owned(),
+                },
+            },
+        ]);
+        request.messages = vec![message, Message::user("another secret")].into();
+        request.output = Some(PartKind::Image);
+        request.max_output_tokens = Some(64);
+        request.measurement.input_tokens = Some(120);
+        request.measurement.max_input_bytes = Some(4096);
+        request.options.insert(TestOption);
+        let candidates = vec![media_candidate()];
+
+        let decision = policy
+            .choose(&RouteContext {
+                model_hint: "anything",
+                candidates: &candidates,
+                operation: None,
+                request: RoutingRequest::Generate(&request),
+                classification: None,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision.operation, Operation::Image);
+    }
+
+    #[test]
+    fn the_lua_request_summary_names_embedding_and_decision_requests() {
+        let candidates = vec![media_candidate()];
+        let embed_policy = LuaPolicy::new(
+            r#"function route(ctx)
+                assert(ctx.request.kind == "embed")
+                assert(ctx.request.output == nil)
+                assert(#ctx.request.inputs == 1)
+                assert(ctx.request.inputs[1] == "text")
+                assert(#ctx.request.options == 0)
+                assert(ctx.request.max_output_tokens == nil)
+                assert(ctx.request.measurement.input_tokens == 7)
+                assert(ctx.request.measurement.max_input_bytes == nil)
+                return { provider = "media", model = "vendor/media", operation = "embed" }
+            end"#,
+        )
+        .unwrap();
+        let embed = EmbedRequest {
+            input: vec![Content::text("a document")],
+            measurement: RequestMeasurement {
+                input_tokens: Some(7),
+                ..RequestMeasurement::default()
+            },
+            ..EmbedRequest::default()
+        };
+        let decision = embed_policy
+            .choose(&RouteContext {
+                model_hint: "anything",
+                candidates: &candidates,
+                operation: Some(Operation::Embed),
+                request: RoutingRequest::Embed(&embed),
+                classification: None,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision.operation, Operation::Embed);
+
+        let decide_policy = LuaPolicy::new(
+            r#"function route(ctx)
+                assert(ctx.request.kind == "decide")
+                assert(ctx.request.output == nil)
+                assert(#ctx.request.inputs == 1)
+                assert(ctx.request.inputs[1] == "text")
+                assert(#ctx.request.options == 0)
+                assert(ctx.request.max_output_tokens == nil)
+                assert(ctx.request.measurement.input_tokens == nil)
+                assert(ctx.request.measurement.max_input_bytes == nil)
+                return { provider = "media", model = "vendor/media", operation = "decide" }
+            end"#,
+        )
+        .unwrap();
+        let decide = DecisionRequest {
+            input: Content::text("a question"),
+            ..DecisionRequest::default()
+        };
+        let decision = decide_policy
+            .choose(&RouteContext {
+                model_hint: "anything",
+                candidates: &candidates,
+                operation: Some(Operation::Decide),
+                request: RoutingRequest::Decide(&decide),
+                classification: None,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision.operation, Operation::Decide);
+    }
+
+    #[test]
+    fn the_request_summary_preserves_large_u64_measurements_exactly() {
+        let candidates = vec![media_candidate()];
+        let policy = LuaPolicy::new(
+            r#"function route(ctx)
+                assert(type(ctx.request.measurement.input_tokens) == "string")
+                assert(ctx.request.measurement.input_tokens == "18446744073709551615")
+                assert(type(ctx.request.measurement.max_input_bytes) == "string")
+                assert(ctx.request.measurement.max_input_bytes == "9223372036854775808")
+                return { provider = "media", model = "vendor/media", operation = "chat" }
+            end"#,
+        )
+        .unwrap();
+        let mut request = ModelRequest::default();
+        request.measurement.input_tokens = Some(u64::MAX);
+        request.measurement.max_input_bytes = Some(9_223_372_036_854_775_808);
+        policy
+            .choose(&RouteContext {
+                model_hint: "anything",
+                candidates: &candidates,
+                operation: None,
+                request: RoutingRequest::Generate(&request),
+                classification: None,
+            })
+            .unwrap()
+            .unwrap();
+
+        let boundary = LuaPolicy::new(
+            r#"function route(ctx)
+                assert(math.type(ctx.request.measurement.input_tokens) == "integer")
+                assert(ctx.request.measurement.input_tokens == 9223372036854775807)
+                assert(type(ctx.request.measurement.max_input_bytes) == "string")
+                assert(ctx.request.measurement.max_input_bytes == "9223372036854775808")
+                assert(math.type(ctx.request.max_output_tokens) == "integer")
+                assert(ctx.request.max_output_tokens == 4294967295)
+                return { provider = "media", model = "vendor/media", operation = "chat" }
+            end"#,
+        )
+        .unwrap();
+        let request = ModelRequest {
+            max_output_tokens: Some(u32::MAX),
+            measurement: RequestMeasurement {
+                input_tokens: Some(9_223_372_036_854_775_807),
+                max_input_bytes: Some(9_223_372_036_854_775_808),
+            },
+            ..ModelRequest::default()
+        };
+        boundary
+            .choose(&RouteContext {
+                model_hint: "anything",
+                candidates: &candidates,
+                operation: None,
+                request: RoutingRequest::Generate(&request),
+                classification: None,
+            })
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -923,7 +1510,11 @@ mod tests {
                 assert(ctx.classification.array[1] == "a")
                 assert(ctx.classification.array[2] == nil)
                 assert(ctx.classification.array[3] == "c")
-                return nil
+                return {
+                    provider = "cheap",
+                    model = "vendor/small",
+                    operation = "chat",
+                }
             end"#,
         )
         .unwrap();
@@ -937,16 +1528,19 @@ mod tests {
             "array": ["a", null, "c"],
         }));
         let candidates = candidates();
-        assert!(
+        assert_eq!(
             policy
                 .choose(&RouteContext {
                     model_hint: "x",
                     operation: None,
+                    request: RoutingRequest::Generate(&ModelRequest::default()),
                     candidates: &candidates,
                     classification: Some(&classification),
                 })
                 .unwrap()
-                .is_none()
+                .unwrap()
+                .provider,
+            "cheap"
         );
     }
 
@@ -963,6 +1557,7 @@ mod tests {
             .choose(&RouteContext {
                 model_hint: "x",
                 operation: None,
+                request: RoutingRequest::Generate(&ModelRequest::default()),
                 candidates: &candidates,
                 classification: Some(&classification),
             })
@@ -994,7 +1589,8 @@ mod tests {
             policy
                 .choose(&RouteContext {
                     model_hint: "x",
-                    operation: None,
+                    operation: Some(Operation::Embed),
+                    request: RoutingRequest::Generate(&ModelRequest::default()),
                     candidates: &candidates,
                     classification: Some(&classification),
                 })
@@ -1029,6 +1625,7 @@ mod tests {
             let outcome = policy.choose(&RouteContext {
                 model_hint: "x",
                 operation: None,
+                request: RoutingRequest::Generate(&ModelRequest::default()),
                 candidates: &candidates,
                 classification: None,
             });
@@ -1053,7 +1650,7 @@ mod tests {
                 if ctx.hint == "runaway" then
                     while true do end
                 end
-                return { provider = "cheap", model = "vendor/small" }
+                return { provider = "cheap", model = "vendor/small", operation = "chat" }
             end"#,
             LuaLimits::new(1024 * 1024, 2_000).unwrap(),
         )
@@ -1063,6 +1660,7 @@ mod tests {
             .choose(&RouteContext {
                 model_hint: "runaway",
                 operation: None,
+                request: RoutingRequest::Generate(&ModelRequest::default()),
                 candidates: &candidates,
                 classification: None,
             })
@@ -1074,6 +1672,7 @@ mod tests {
             .choose(&RouteContext {
                 model_hint: "ordinary",
                 operation: None,
+                request: RoutingRequest::Generate(&ModelRequest::default()),
                 candidates: &candidates,
                 classification: None,
             })
@@ -1123,7 +1722,7 @@ mod tests {
                 assert(type(utf8.len) == "function")
                 assert(type(pairs) == "function")
                 assert(type(ipairs) == "function")
-                return { provider = "cheap", model = "vendor/small" }
+                return { provider = "cheap", model = "vendor/small", operation = "chat" }
             end"#,
         )
         .unwrap();
@@ -1133,6 +1732,7 @@ mod tests {
                 model_hint: "x",
                 candidates: &candidates,
                 operation: None,
+                request: RoutingRequest::Generate(&ModelRequest::default()),
                 classification: None,
             })
             .unwrap()
@@ -1194,15 +1794,27 @@ mod tests {
                 "decision",
             ),
             (
-                "return { provider = 'missing', model = 'vendor/small' }",
+                "return { provider = 'cheap', model = 'vendor/small' }",
+                "operation",
+            ),
+            (
+                "return { provider = 'cheap', model = 'vendor/small', operation = 'fly' }",
+                "operation",
+            ),
+            (
+                "return { provider = 'cheap', model = 'vendor/small', operation = 1 }",
+                "operation",
+            ),
+            (
+                "return { provider = 'missing', model = 'vendor/small', operation = 'chat' }",
                 "provider",
             ),
             (
-                "return { provider = 'cheap', model = 'vendor/missing' }",
+                "return { provider = 'cheap', model = 'vendor/missing', operation = 'chat' }",
                 "model",
             ),
             (
-                "return { provider = 'strong', model = 'vendor/small' }",
+                "return { provider = 'strong', model = 'vendor/small', operation = 'chat' }",
                 "model",
             ),
         ];
@@ -1257,7 +1869,8 @@ mod tests {
             policy
                 .choose(&RouteContext {
                     model_hint: "x",
-                    operation: None,
+                    operation: Some(Operation::Embed),
+                    request: RoutingRequest::Generate(&ModelRequest::default()),
                     candidates: &candidates,
                     classification: None,
                 })
@@ -1290,6 +1903,7 @@ mod tests {
             .choose(&RouteContext {
                 model_hint: "x",
                 operation: None,
+                request: RoutingRequest::Generate(&ModelRequest::default()),
                 candidates: &candidates,
                 classification: None,
             })

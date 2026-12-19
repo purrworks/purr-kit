@@ -41,6 +41,15 @@ pub trait ProviderOptions: Send + Sync + 'static {
     /// It appears in error messages and in the list a driver declares it accepts, which is what turns
     /// "this driver ignored your settings" into "this driver does not know that name".
     const ID: &'static str;
+
+    /// Whether this option set asks the provider to run its own hosted web search.
+    ///
+    /// Defaults to `false`. The router evaluates this on the options projected to each candidate's
+    /// provider, so one provider's hosted-search option does not constrain another candidate; it
+    /// never infers an operation from options.
+    fn requires_hosted_web_search(&self) -> bool {
+        false
+    }
 }
 
 /// A value behind the erasure, with the one thing a caller needs from it: a downcast.
@@ -49,11 +58,16 @@ pub trait ProviderOptions: Send + Sync + 'static {
 /// reference-count bumps rather than a deep copy of every driver's settings.
 trait Erased: Send + Sync {
     fn as_any(&self) -> &dyn Any;
+    fn requires_hosted_web_search(&self) -> bool;
 }
 
 impl<T: ProviderOptions> Erased for T {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn requires_hosted_web_search(&self) -> bool {
+        ProviderOptions::requires_hosted_web_search(self)
     }
 }
 
@@ -92,6 +106,19 @@ impl Options {
     #[must_use]
     pub fn contains(&self, id: &str) -> bool {
         self.0.contains_key(id)
+    }
+
+    /// Whether any carried option asks the provider to run its own hosted web search.
+    ///
+    /// Any-set semantics: one entry returning `true` is enough. The router calls this on each
+    /// candidate's projected option set to know whether that candidate must declare
+    /// [`Capabilities::hosted_web_search`](crate::inference::Capabilities::hosted_web_search), never
+    /// to infer an operation.
+    #[must_use]
+    pub fn requires_hosted_web_search(&self) -> bool {
+        self.0
+            .values()
+            .any(|value| value.requires_hosted_web_search())
     }
 
     /// Every name in the set, in a stable order.
@@ -228,6 +255,17 @@ mod tests {
         const ID: &'static str = "test/image";
     }
 
+    #[derive(Debug)]
+    struct HostedSearch;
+
+    impl ProviderOptions for HostedSearch {
+        const ID: &'static str = "test/hosted-search";
+
+        fn requires_hosted_web_search(&self) -> bool {
+            true
+        }
+    }
+
     #[test]
     fn one_type_is_found_by_its_own_type() {
         let mut options = Options::new();
@@ -338,6 +376,24 @@ mod tests {
 
         let also_empty = Options::new().retain_accepted(&["test/text"]);
         assert!(also_empty.is_empty());
+    }
+
+    #[test]
+    fn hosted_web_search_is_an_any_set_property() {
+        assert!(!Options::new().requires_hosted_web_search());
+
+        let mut options = Options::new();
+        options.insert(Text { temperature: 0.2 });
+        assert!(!options.requires_hosted_web_search());
+
+        options.insert(HostedSearch);
+        assert!(options.requires_hosted_web_search());
+
+        let projected = options.retain_accepted(&["test/text"]);
+        assert!(
+            !projected.requires_hosted_web_search(),
+            "projection keeps only the entries whose names were accepted"
+        );
     }
 
     #[test]

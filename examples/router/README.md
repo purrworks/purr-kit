@@ -19,8 +19,12 @@ to the selected provider's accepted set. The primary sees only `example/primary`
 only `example/backup`.
 
 **Targets are the routing vocabulary.** Providers are registered under names (`primary`, `backup`),
-and targets add an alias, model reference, description and capabilities. A hint naming a target
-selects that target; BM25 can rank by name and description when no exact alias matches.
+and targets add an alias, model reference, description, capabilities, limits and lifecycle. A hint
+naming a target selects that target; BM25 can rank by name and description when no exact alias
+matches. The example's `ChatPolicy` chooses the operation a generation call requires, picking the
+exact alias when it is eligible and the first eligible candidate otherwise. A target's model
+reference must be the canonical reference its provider returns: the router refuses a response that
+names another model.
 
 **Fallback belongs to the application.** The primary script fails on its second call. The example
 keeps the original request intact and uses `Provider::project_options(Operation::Chat, ...)` to

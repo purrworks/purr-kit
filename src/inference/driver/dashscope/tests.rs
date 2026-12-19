@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::inference::{
-    EmbedRequest, Embedder, FinishReason, ModelRef, Options, ProviderOptions, StreamEvent,
+    EmbedRequest, Embedder, FinishReason, ModelRef, Operation, Options, ProviderOptions,
+    StreamEvent,
 };
 use crate::message::{Content, MediaSource, Message, Part, PartKind};
 
@@ -31,6 +32,28 @@ fn driver(base_url: &str) -> DashScope {
         ..Config::default()
     };
     DashScope::new(config).unwrap()
+}
+
+#[test]
+fn accepted_options_are_declared_per_generation_operation() {
+    let provider = driver("http://127.0.0.1:1").provider();
+    assert_eq!(
+        provider.accepted_options(Operation::Chat),
+        Some(&[GenerationOptions::ID][..])
+    );
+    assert_eq!(
+        provider.accepted_options(Operation::Image),
+        Some(&[ImagesOptions::ID][..])
+    );
+    assert_eq!(
+        provider.accepted_options(Operation::Speech),
+        Some(&[SpeechOptions::ID][..])
+    );
+    assert_eq!(
+        provider.accepted_options(Operation::Transcribe),
+        Some(&[TranscriptionOptions::ID][..])
+    );
+    assert_eq!(provider.accepted_options(Operation::Video), None);
 }
 
 fn request() -> ModelRequest {
@@ -829,6 +852,7 @@ async fn a_text_embedding_posts_texts_and_restores_dense_vectors_by_index() {
         input: vec![Content::text("one"), Content::text("two")],
         dimensions: Some(1),
         options: input,
+        measurement: Default::default(),
     };
     let answer = driver
         .provider()
@@ -991,6 +1015,7 @@ async fn a_native_sparse_only_embedding_needs_no_dense_width_check() {
         input: vec![Content::text("one")],
         dimensions: Some(64),
         options,
+        measurement: Default::default(),
     };
     let answer = driver
         .embed_native(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)

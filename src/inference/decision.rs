@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::Outcome;
-use super::{ModelRef, Options};
+use super::{ModelRef, Options, RequestMeasurement};
 use crate::error::{Error, Result};
 use crate::message::Content;
 
@@ -147,12 +147,19 @@ pub struct DecisionRequest {
     pub questions: Vec<Question>,
     /// A driver's own options, typed by the driver.
     pub options: Options,
+    /// The caller's measurement of this request.
+    ///
+    /// Ignored by drivers; the router uses it only when a target declares the corresponding limit.
+    pub measurement: RequestMeasurement,
 }
 
 /// The verdicts, in question order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionResponse {
     /// Which model answered.
+    ///
+    /// A routed call requires this to equal the selected target's model reference exactly; a
+    /// provider alias must be registered as the canonical model reference the provider returns.
     pub model: ModelRef,
     /// One verdict per question.
     pub verdicts: Vec<Verdict>,

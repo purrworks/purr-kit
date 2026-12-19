@@ -105,7 +105,8 @@ pub enum ReasoningAccounting {
     /// The provider accounts for reasoning **besides** the output total.
     Additional,
     /// A count was reported, but its inclusion is undocumented. Kept rather
-    /// than dropped: a number whose meaning is unknown is still evidence.
+    /// than dropped: a number whose meaning is unknown is still evidence. Response limit checks count
+    /// it conservatively as additional rather than assuming it is already inside `output_tokens`.
     Unknown,
 }
 

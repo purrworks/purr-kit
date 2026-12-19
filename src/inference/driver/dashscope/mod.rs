@@ -95,7 +95,7 @@ use crate::inference::driver::transport::{
     retry_after_millis,
 };
 use crate::inference::{
-    GenerateResponse, Generator, ModelRef, ModelRequest, Provider, Stream, accept,
+    GenerateResponse, Generator, ModelRef, ModelRequest, Operation, Provider, Stream, accept,
 };
 use crate::tracing::{Marked, event};
 
@@ -394,8 +394,59 @@ impl Generator for DashScope {
         route::ACCEPTS
     }
 
+    fn accepts_for(&self, operation: Operation) -> Option<&'static [&'static str]> {
+        match operation {
+            Operation::Chat => Some(route::CONVERSATION_ACCEPTS),
+            Operation::Image => Some(route::IMAGE_ACCEPTS),
+            Operation::Speech => Some(route::SPEECH_ACCEPTS),
+            Operation::Transcribe => Some(route::TRANSCRIPTION_ACCEPTS),
+            Operation::Video | Operation::Embed | Operation::Decide => None,
+        }
+    }
+
     async fn generate(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
         let route = route::route(&request)?;
+        self.dispatch_generate(route, model, request).await
+    }
+
+    async fn generate_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
+        let route = route::route_for(operation, &request)?;
+        self.dispatch_generate(route, model, request).await
+    }
+
+    async fn generate_stream(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        let route = route::route(&request)?;
+        self.dispatch_stream(route, model, request).await
+    }
+
+    async fn generate_stream_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        let route = route::route_for(operation, &request)?;
+        self.dispatch_stream(route, model, request).await
+    }
+}
+
+impl DashScope {
+    /// Log the selected route and answer one whole generation call.
+    async fn dispatch_generate(
+        &self,
+        route: route::Route,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
         event!(
             info,
             route = crate::tracing::debug(route),
@@ -413,12 +464,13 @@ impl Generator for DashScope {
         }
     }
 
-    async fn generate_stream(
+    /// Log the selected route and open one streamed generation call.
+    async fn dispatch_stream(
         &self,
+        route: route::Route,
         model: &ModelRef,
         request: ModelRequest,
     ) -> Result<Box<dyn Stream>> {
-        let route = route::route(&request)?;
         event!(
             info,
             route = crate::tracing::debug(route),

@@ -60,7 +60,8 @@ use crate::inference::driver::transport::{
     Client, body_text, body_text_within, header, insert, now, request_id, retry_after_millis,
 };
 use crate::inference::{
-    GenerateResponse, Generator, ModelRef, ModelRequest, Provider, ProviderOptions, Stream,
+    GenerateResponse, Generator, ModelRef, ModelRequest, Operation, Provider, ProviderOptions,
+    Stream, accept,
 };
 
 pub use crate::inference::driver::Auth;
@@ -241,7 +242,28 @@ impl Generator for Anthropic {
         ACCEPTS
     }
 
+    fn accepts_for(&self, operation: Operation) -> Option<&'static [&'static str]> {
+        (operation == Operation::Chat).then_some(ACCEPTS)
+    }
+
     async fn generate(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
+        self.answer(model, request).await
+    }
+
+    async fn generate_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
+        if operation != Operation::Chat {
+            return Err(Error::unsupported(
+                "this driver serves only the chat generation operation",
+            )
+            .at("operation"));
+        }
+        crate::inference::provider::operation_output(operation, &request)?;
+        accept(&request.options, ACCEPTS)?;
         self.answer(model, request).await
     }
 
@@ -250,6 +272,23 @@ impl Generator for Anthropic {
         model: &ModelRef,
         request: ModelRequest,
     ) -> Result<Box<dyn Stream>> {
+        self.stream(model, request).await
+    }
+
+    async fn generate_stream_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        if operation != Operation::Chat {
+            return Err(Error::unsupported(
+                "this driver serves only the chat generation operation",
+            )
+            .at("operation"));
+        }
+        crate::inference::provider::operation_output(operation, &request)?;
+        accept(&request.options, ACCEPTS)?;
         self.stream(model, request).await
     }
 }
@@ -280,6 +319,32 @@ mod tests {
             Extra::default(),
         );
         Anthropic::new(config).unwrap().provider()
+    }
+
+    #[tokio::test]
+    async fn only_chat_is_a_served_generation_operation() {
+        let provider = provider();
+        assert_eq!(
+            provider.accepted_options(Operation::Chat),
+            Some(&[MessagesOptions::ID][..])
+        );
+        for operation in [
+            Operation::Transcribe,
+            Operation::Speech,
+            Operation::Image,
+            Operation::Video,
+            Operation::Embed,
+            Operation::Decide,
+        ] {
+            assert_eq!(provider.accepted_options(operation), None, "{operation:?}");
+        }
+        let error = provider
+            .generator()
+            .generate_for(Operation::Transcribe, &model(), ModelRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(error.field.as_deref(), Some("operation"));
     }
 
     #[tokio::test]

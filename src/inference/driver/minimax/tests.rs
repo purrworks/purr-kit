@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::inference::{DecisionRequest, EmbedRequest, ModelRef, StreamEvent, WorkKind};
+use crate::inference::{DecisionRequest, EmbedRequest, ModelRef, Operation, StreamEvent, WorkKind};
 use crate::message::{Content, MediaSource, Message, Part, PartKind};
 
 fn model() -> ModelRef {
@@ -26,6 +26,68 @@ fn model() -> ModelRef {
 
 fn speech_model() -> ModelRef {
     ModelRef::new("minimax/speech-2.8-hd").unwrap()
+}
+
+#[test]
+fn operation_routes_and_declared_options_are_truthful() {
+    let provider = driver("http://127.0.0.1:1").provider();
+    assert_eq!(
+        provider.accepted_options(Operation::Image),
+        Some(&[ImagesOptions::ID][..])
+    );
+    assert_eq!(
+        provider.accepted_options(Operation::Speech),
+        Some(&[SpeechOptions::ID][..])
+    );
+    for operation in [
+        Operation::Chat,
+        Operation::Transcribe,
+        Operation::Video,
+        Operation::Embed,
+        Operation::Decide,
+    ] {
+        assert_eq!(provider.accepted_options(operation), None, "{operation:?}");
+    }
+
+    let image = ModelRequest {
+        output: Some(PartKind::Image),
+        ..ModelRequest::default()
+    };
+    let error = route_for(Operation::Image, &image).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options.minimax/images"));
+    let mut with_images = image;
+    with_images.options.insert(ImagesOptions::default());
+    assert_eq!(
+        route_for(Operation::Image, &with_images).unwrap(),
+        Route::Images
+    );
+
+    let speech = ModelRequest {
+        output: Some(PartKind::Audio),
+        ..ModelRequest::default()
+    };
+    let error = route_for(Operation::Speech, &speech).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options.minimax/speech"));
+    let mut with_speech = speech;
+    with_speech.options.insert(SpeechOptions::new("voice"));
+    assert_eq!(
+        route_for(Operation::Speech, &with_speech).unwrap(),
+        Route::Speech
+    );
+
+    for operation in [
+        Operation::Chat,
+        Operation::Transcribe,
+        Operation::Video,
+        Operation::Embed,
+        Operation::Decide,
+    ] {
+        let error = route_for(operation, &ModelRequest::default()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{operation:?}");
+        assert_eq!(error.field.as_deref(), Some("operation"), "{operation:?}");
+    }
 }
 
 fn driver(base_url: &str) -> MiniMax {

@@ -54,8 +54,9 @@ impl From<RoutingClassification> for serde_json::Value {
 /// The request being routed, as the classifier sees it.
 ///
 /// A classifier may call a small model or apply any async logic; giving it the request lets it
-/// classify by conversation content or options instead of only by the hint. The policy still sees
-/// only the resulting [`RoutingClassification`], not the request.
+/// classify by conversation content or options instead of only by the hint. The policy receives the
+/// same request through [`RouteContext::request`](super::RouteContext::request) beside the resulting
+/// [`RoutingClassification`].
 #[derive(Debug, Clone, Copy)]
 pub enum RoutingRequest<'a> {
     /// A generation call, whole or streamed.
@@ -68,14 +69,14 @@ pub enum RoutingRequest<'a> {
 
 /// What a classifier sees before the policy chooses.
 ///
-/// The ranked candidates are the same complete table the policy receives, so a classifier can base
+/// The ranked candidates are the same eligible table the policy receives, so a classifier can base
 /// its conclusion on what the hint matched and what it did not, and it can inspect the request being
 /// routed.
 #[derive(Debug)]
 pub struct ClassificationContext<'a> {
     /// The caller's model hint, as written.
     pub model_hint: &'a str,
-    /// Every registered target, ranked by BM25 score and then registration order.
+    /// Every eligible target, ranked by BM25 score and then registration order.
     pub candidates: &'a [RouteCandidate],
     /// The request this call is routing.
     pub request: RoutingRequest<'a>,

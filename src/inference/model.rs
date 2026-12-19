@@ -51,6 +51,8 @@ pub enum Operation {
     Speech,
     /// Images from a prompt or an input image.
     Image,
+    /// Video from a prompt or an input video.
+    Video,
     /// Documents into vectors.
     Embed,
     /// Answers to a batch of typed questions.
@@ -70,9 +72,21 @@ impl Operation {
             Self::Transcribe,
             Self::Speech,
             Self::Image,
+            Self::Video,
             Self::Embed,
             Self::Decide,
         ]
+    }
+
+    /// The output shape this generation operation produces, or `None` for embedding and decision.
+    pub(crate) const fn output_kind(self) -> Option<PartKind> {
+        match self {
+            Self::Chat | Self::Transcribe => Some(PartKind::Text),
+            Self::Speech => Some(PartKind::Audio),
+            Self::Image => Some(PartKind::Image),
+            Self::Video => Some(PartKind::Video),
+            Self::Embed | Self::Decide => None,
+        }
     }
 }
 
@@ -175,6 +189,11 @@ pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_input_tokens: Option<u32>,
     /// Cap on output tokens in one response.
+    ///
+    /// The router installs this ceiling on a routed conversation (`Operation::Chat`) request when the
+    /// caller left `ModelRequest.max_output_tokens` unset, and checks returned usage against it.
+    /// Operations whose request shapes carry no token ceiling (image, speech, transcription) do not
+    /// receive an injected value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     /// Cap on a single binary input (an audio payload, say) in bytes. Token
@@ -200,6 +219,23 @@ pub struct Lifecycle {
     /// Unix milliseconds after which new sessions must not select it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retires_at: Option<u64>,
+}
+
+/// The caller's pre-dispatch assertion about the size of a request.
+///
+/// A driver ignores it; the router reads it only when a target declares the corresponding
+/// [`Limits`] field. The crate neither counts tokens nor resolves or downloads URLs to measure
+/// bytes; these values are caller assertions. `None` means unmeasured, never zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestMeasurement {
+    /// The caller's token count for the selected model's tokenizer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    /// The largest single binary input, in bytes, after resolving URLs.
+    ///
+    /// Not the total of all binary inputs. `None` means unmeasured, never zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_bytes: Option<u64>,
 }
 
 /// Everything a deployment declares about one model.
@@ -393,6 +429,7 @@ mod tests {
             (Operation::Transcribe, "transcribe"),
             (Operation::Speech, "speech"),
             (Operation::Image, "image"),
+            (Operation::Video, "video"),
             (Operation::Embed, "embed"),
             (Operation::Decide, "decide"),
         ];
@@ -459,6 +496,48 @@ mod tests {
         assert!(
             !empty.contains("operations"),
             "empty operations must be omitted: {empty}"
+        );
+    }
+
+    #[test]
+    fn an_unmeasured_request_round_trips_without_becoming_zero() {
+        let measurement = RequestMeasurement::default();
+        assert_eq!(measurement.input_tokens, None);
+        assert_eq!(measurement.max_input_bytes, None);
+        let json = serde_json::to_string(&measurement).unwrap();
+        assert_eq!(json, "{}");
+        let decoded: RequestMeasurement = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, measurement);
+
+        let partial: RequestMeasurement = serde_json::from_str(r#"{"input_tokens":120}"#).unwrap();
+        assert_eq!(partial.input_tokens, Some(120));
+        assert_eq!(partial.max_input_bytes, None);
+
+        let measured = RequestMeasurement {
+            input_tokens: Some(120),
+            max_input_bytes: Some(4096),
+        };
+        let json = serde_json::to_string(&measured).unwrap();
+        assert_eq!(json, r#"{"input_tokens":120,"max_input_bytes":4096}"#);
+        let decoded: RequestMeasurement = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, measured);
+    }
+
+    #[test]
+    fn requests_start_unmeasured() {
+        use crate::inference::{DecisionRequest, EmbedRequest, ModelRequest};
+
+        assert_eq!(
+            ModelRequest::default().measurement,
+            RequestMeasurement::default()
+        );
+        assert_eq!(
+            EmbedRequest::default().measurement,
+            RequestMeasurement::default()
+        );
+        assert_eq!(
+            DecisionRequest::default().measurement,
+            RequestMeasurement::default()
         );
     }
 

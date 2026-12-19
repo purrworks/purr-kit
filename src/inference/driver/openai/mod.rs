@@ -86,11 +86,14 @@ use crate::inference::driver::transport::{
 };
 use crate::inference::{
     Decider, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, Embedder,
-    GenerateResponse, Generator, ModelRef, ModelRequest, Provider, Stream,
+    GenerateResponse, Generator, ModelRef, ModelRequest, Operation, Provider, Stream,
     driver::openai::config::Resource,
 };
 use crate::tracing::{Marked, event};
-use route::{ACCEPTS, DECISION_ACCEPTS, EMBED_ACCEPTS, Route, route};
+use route::{
+    ACCEPTS, CHAT_ACCEPTS, DECISION_ACCEPTS, EMBED_ACCEPTS, IMAGE_ACCEPTS, Route, SPEECH_ACCEPTS,
+    TRANSCRIPTION_ACCEPTS, route, route_for,
+};
 
 /// One endpoint, one credential, and the deadlines between them.
 #[derive(Debug, Clone)]
@@ -576,10 +579,62 @@ impl Generator for Driver {
         ACCEPTS
     }
 
+    fn accepts_for(&self, operation: Operation) -> Option<&'static [&'static str]> {
+        match operation {
+            Operation::Chat => Some(CHAT_ACCEPTS),
+            Operation::Transcribe => Some(TRANSCRIPTION_ACCEPTS),
+            Operation::Speech => Some(SPEECH_ACCEPTS),
+            Operation::Image => Some(IMAGE_ACCEPTS),
+            Operation::Video | Operation::Embed | Operation::Decide => None,
+        }
+    }
+
     async fn generate(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
         let route = route(&request)?;
-        // The one fact an operator cannot get any other way: which endpoint the caller's options
-        // selected, and for which model. What a call costs is decided here, before anything is sent.
+        self.dispatch_generate(route, model, request).await
+    }
+
+    async fn generate_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
+        let route = route_for(operation, &request)?;
+        self.dispatch_generate(route, model, request).await
+    }
+
+    async fn generate_stream(
+        &self,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        let route = route(&request)?;
+        self.dispatch_stream(route, model, request).await
+    }
+
+    async fn generate_stream_for(
+        &self,
+        operation: Operation,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<Box<dyn Stream>> {
+        let route = route_for(operation, &request)?;
+        self.dispatch_stream(route, model, request).await
+    }
+}
+
+impl Driver {
+    /// Log the selected route and answer one whole generation call.
+    async fn dispatch_generate(
+        &self,
+        route: Route,
+        model: &ModelRef,
+        request: ModelRequest,
+    ) -> Result<GenerateResponse> {
+        // The one fact an operator cannot get any other way: which endpoint the caller's options or
+        // validated operation selected, and for which model. What a call costs is decided here,
+        // before anything is sent.
         event!(
             info,
             route = crate::tracing::debug(route),
@@ -595,12 +650,13 @@ impl Generator for Driver {
         }
     }
 
-    async fn generate_stream(
+    /// Log the selected route and open one streamed generation call.
+    async fn dispatch_stream(
         &self,
+        route: Route,
         model: &ModelRef,
         request: ModelRequest,
     ) -> Result<Box<dyn Stream>> {
-        let route = route(&request)?;
         event!(
             info,
             route = crate::tracing::debug(route),
