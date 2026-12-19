@@ -7,7 +7,9 @@
 //! Registration builds a table of [`RouteTarget`]s, each naming a registered provider, a
 //! [`ModelRef`](crate::inference::ModelRef), a short name and a description, and declaring its
 //! [`Capabilities`](crate::inference::Capabilities), [`Limits`](crate::inference::Limits) and
-//! [`Lifecycle`](crate::inference::Lifecycle). A call supplies only a `model_hint` beside its
+//! [`Lifecycle`](crate::inference::Lifecycle). A registered provider may serve only embeddings or
+//! only decisions; a target whose call kind its provider does not serve is ineligible, including a
+//! generation target backed by a provider with no generator. A call supplies only a `model_hint` beside its
 //! request; an embedding or decision call fixes its operation, while a generation call's policy
 //! chooses the operation in [`RouteDecision`].
 //!

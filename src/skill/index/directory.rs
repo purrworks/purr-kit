@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::error::{Error, ErrorKind, Result};
@@ -31,6 +32,11 @@ const MAX_BYTES: usize = 1 << 20;
 /// questions afterwards touches no files, which is what makes it safe to render on every turn.
 ///
 /// It is a snapshot. A skill added afterwards is not in it; open the directory again.
+///
+/// The snapshot is synchronous for inspection and rendering: [`Directory::skills`] borrows the
+/// entries, and the async [`SkillIndex`] methods perform no I/O and resolve from this in-memory
+/// catalogue without creating a runtime, thread or background task, so a local catalogue can sit
+/// beside remote indexes in [`Sources`](crate::skill::Sources).
 #[derive(Debug)]
 pub struct Directory {
     skills: Vec<Skill>,
@@ -157,7 +163,7 @@ impl Directory {
         })
     }
 
-    /// The snapshot, for a caller that wants to hold it.
+    /// The snapshot, synchronously, for a caller that wants to hold it.
     #[must_use]
     pub fn skills(&self) -> &[Skill] {
         &self.skills
@@ -174,13 +180,14 @@ impl Directory {
     }
 }
 
+#[async_trait]
 impl SkillIndex for Directory {
     /// Ranked by relevance: a hit in the name outweighs the same hit in the description, and a term
     /// prefix matches at a discount.
     ///
     /// An empty query returns everything in name order, which is the order [`SkillIndex::list`] gives:
     /// one answer for "show me what there is", one for "find me something".
-    fn search(&self, query: Query<'_>) -> Result<Vec<Skill>> {
+    async fn search(&self, query: Query<'_>) -> Result<Vec<Skill>> {
         let text = query.text.trim();
         let ranked: Vec<&Skill> = if text.is_empty() {
             self.skills.iter().collect()
@@ -199,7 +206,7 @@ impl SkillIndex for Directory {
             .collect())
     }
 
-    fn list(&self) -> Result<Vec<Skill>> {
+    async fn list(&self) -> Result<Vec<Skill>> {
         Ok(self.skills.clone())
     }
 }
@@ -781,8 +788,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_search_is_ranked_and_a_blank_query_is_the_whole_catalogue() {
+    #[tokio::test]
+    async fn a_search_is_ranked_and_a_blank_query_is_the_whole_catalogue() {
         let root = Root::new();
         root.write(
             "review/SKILL.md",
@@ -798,6 +805,7 @@ mod tests {
         // The name hit wins over the description hit.
         let ranked: Vec<_> = directory
             .search(Query::new("review"))
+            .await
             .unwrap()
             .iter()
             .map(|skill| skill.name.as_str().to_owned())
@@ -805,11 +813,12 @@ mod tests {
         assert_eq!(ranked, ["review", "archive"]);
 
         // A prefix finds the longer name.
-        assert_eq!(directory.search(Query::new("arch")).unwrap().len(), 1);
+        assert_eq!(directory.search(Query::new("arch")).await.unwrap().len(), 1);
 
         // A blank query is the listing, in name order.
         let all: Vec<_> = directory
             .search(Query::new("  "))
+            .await
             .unwrap()
             .iter()
             .map(|skill| skill.name.as_str().to_owned())
@@ -819,6 +828,7 @@ mod tests {
         assert!(
             directory
                 .search(Query::new("kubernetes"))
+                .await
                 .unwrap()
                 .is_empty()
         );
@@ -1091,8 +1101,8 @@ mod tests {
         assert_eq!(error.field.as_deref(), Some("directory"));
     }
 
-    #[test]
-    fn paging_applies_to_the_order_the_root_declares() {
+    #[tokio::test]
+    async fn paging_applies_to_the_order_the_root_declares() {
         let root = Root::new();
         for name in ["alpha", "beta", "gamma"] {
             root.write(
@@ -1102,30 +1112,38 @@ mod tests {
         }
         let directory = Directory::open(&root.0).unwrap();
 
-        let page = directory.search(Query::all().offset(1).limit(1)).unwrap();
+        let page = directory
+            .search(Query::all().offset(1).limit(1))
+            .await
+            .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].name.as_str(), "beta");
 
         // The boundaries the fixture in `catalogue.rs` cannot check: paging is applied by this type, not
         // by the trait's default methods.
         assert!(
-            directory.search(Query::all().limit(0)).unwrap().is_empty(),
+            directory
+                .search(Query::all().limit(0))
+                .await
+                .unwrap()
+                .is_empty(),
             "zero asks for none of them"
         );
         assert!(
             directory
                 .search(Query::all().offset(99))
+                .await
                 .unwrap()
                 .is_empty(),
             "past the end is empty, not an error"
         );
         assert_eq!(
-            directory.search(Query::new("GAMMA")).unwrap().len(),
+            directory.search(Query::new("GAMMA")).await.unwrap().len(),
             1,
             "the query is case-insensitive"
         );
 
-        assert_eq!(directory.list().unwrap().len(), 3);
+        assert_eq!(directory.list().await.unwrap().len(), 3);
     }
 
     #[test]

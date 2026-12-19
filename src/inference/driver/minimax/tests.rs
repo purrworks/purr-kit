@@ -272,7 +272,7 @@ async fn the_generator_declares_images_and_speech_and_no_other_door() {
     let driver = driver("http://127.0.0.1:1");
     let provider = driver.provider();
     assert_eq!(
-        provider.generator().accepts(),
+        provider.generator().unwrap().accepts(),
         &["minimax/images", "minimax/speech"]
     );
     assert_eq!(

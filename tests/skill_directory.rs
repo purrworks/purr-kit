@@ -73,8 +73,8 @@ fn names(skills: &[Skill]) -> Vec<&str> {
     skills.iter().map(|skill| skill.name.as_str()).collect()
 }
 
-#[test]
-fn the_first_root_keeps_a_name_the_second_also_offers() {
+#[tokio::test]
+async fn the_first_root_keeps_a_name_the_second_also_offers() {
     let first = Root::new("first");
     let second = Root::new("second");
     first.write("review", "review", "Project rules.");
@@ -87,7 +87,7 @@ fn the_first_root_keeps_a_name_the_second_also_offers() {
         Box::new(Directory::open(second.path()).unwrap()),
     ]);
 
-    let catalogue = sources.list().unwrap();
+    let catalogue = sources.list().await.unwrap();
     assert_eq!(
         names(&catalogue),
         ["release", "review", "deploy"],
@@ -117,15 +117,21 @@ fn the_first_root_keeps_a_name_the_second_also_offers() {
     // Paging happens after the merge, and the probe a source is asked for is `offset + limit`: asked
     // for `limit` alone, the second root would answer `deploy` and stop, the merged catalogue would
     // be two entries long, and a page starting at two would be empty rather than `deploy`.
-    let page = sources.search(Query::all().offset(2).limit(1)).unwrap();
+    let page = sources
+        .search(Query::all().offset(2).limit(1))
+        .await
+        .unwrap();
     assert_eq!(
         names(&page),
         ["deploy"],
         "each root was asked for offset + limit, so the merged page still has its third entry"
     );
-    let first_page = sources.search(Query::all().limit(2)).unwrap();
+    let first_page = sources.search(Query::all().limit(2)).await.unwrap();
     assert_eq!(names(&first_page), ["release", "review"]);
-    let middle = sources.search(Query::all().offset(1).limit(2)).unwrap();
+    let middle = sources
+        .search(Query::all().offset(1).limit(2))
+        .await
+        .unwrap();
     assert_eq!(names(&middle), ["review", "deploy"]);
 
     // Two roots offering one name is a preference; two skills in *one* root claiming one name is a
@@ -139,14 +145,14 @@ fn the_first_root_keeps_a_name_the_second_also_offers() {
     assert_eq!(error.field.as_deref(), Some("name"));
 }
 
-#[test]
-fn a_skill_whose_name_disagrees_with_its_directory_loads_with_a_warning() {
+#[tokio::test]
+async fn a_skill_whose_name_disagrees_with_its_directory_loads_with_a_warning() {
     let root = Root::new("warning");
     let manifest = root.write("alpha", "beta", "Answer a question.");
     root.write("gamma", "gamma", "Summarise a change.");
 
     let directory = Directory::open(root.path()).unwrap();
-    let skills = directory.list().unwrap();
+    let skills = directory.list().await.unwrap();
     assert_eq!(
         names(&skills),
         ["beta", "gamma"],
@@ -179,13 +185,13 @@ fn a_skill_whose_name_disagrees_with_its_directory_loads_with_a_warning() {
     );
 }
 
-#[test]
-fn a_refresh_that_fails_keeps_the_catalogue_serving() {
+#[tokio::test]
+async fn a_refresh_that_fails_keeps_the_catalogue_serving() {
     let root = Root::new("failed-refresh");
     root.write("review", "review", "Check a diff.");
     let live = Live::open(root.path()).unwrap();
     assert_eq!(
-        live.list().unwrap().len(),
+        live.list().await.unwrap().len(),
         1,
         "the fixture must have loaded before it is broken"
     );
@@ -195,7 +201,7 @@ fn a_refresh_that_fails_keeps_the_catalogue_serving() {
     let missing = live.refresh().unwrap_err();
     assert_eq!(missing.kind, ErrorKind::NotFound);
     assert_eq!(missing.field.as_deref(), Some("directory"));
-    let served = live.snapshot().list().unwrap();
+    let served = live.snapshot().list().await.unwrap();
     assert_eq!(
         names(&served),
         ["review"],
@@ -210,14 +216,14 @@ fn a_refresh_that_fails_keeps_the_catalogue_serving() {
     assert_eq!(invalid.kind, ErrorKind::Invalid);
     assert_eq!(invalid.field.as_deref(), Some("frontmatter"));
     assert_eq!(
-        names(&live.snapshot().list().unwrap()),
+        names(&live.snapshot().list().await.unwrap()),
         ["review"],
         "the snapshot from before the failure still serves"
     );
 }
 
-#[test]
-fn a_refresh_reports_added_changed_removed_and_forgets_a_fixed_warning() {
+#[tokio::test]
+async fn a_refresh_reports_added_changed_removed_and_forgets_a_fixed_warning() {
     let root = Root::new("refresh");
     root.write("alpha", "alpha", "First skill.");
     root.write("beta", "beta", "Second skill.");
@@ -260,7 +266,7 @@ fn a_refresh_reports_added_changed_removed_and_forgets_a_fixed_warning() {
     );
     assert!(live.snapshot().warnings().is_empty());
 
-    let catalogue = live.list().unwrap();
+    let catalogue = live.list().await.unwrap();
     assert_eq!(names(&catalogue), ["beta", "delta", "gamma"]);
     let beta = find(&catalogue, &SkillName::new("beta").unwrap()).unwrap();
     assert_eq!(beta.description, "Second skill, rewritten.");

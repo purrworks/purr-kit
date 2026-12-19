@@ -1,8 +1,8 @@
 //! The three model traits, and the struct that carries them.
 //!
-//! One vendor is one [`Provider`]: a required generator and optional embedder and decider. An
-//! operation a vendor does not serve is `None`, not a stub that always answers "unsupported", because
-//! a stub makes every driver carry code for what it cannot do.
+//! One vendor is one [`Provider`]: optional generator, embedder and decider capabilities, with at
+//! least one named by a constructor. An operation a vendor does not serve is `None`, not a stub that
+//! always answers "unsupported", because a stub makes every driver carry code for what it cannot do.
 //!
 //! # Two doors
 //!
@@ -188,24 +188,51 @@ pub trait Decider: Send + Sync {
 }
 
 /// One vendor: the operations it serves.
+///
+/// At least one capability is named by a constructor: [`Provider::new`] takes a generator,
+/// [`Provider::from_embedder`] and [`Provider::from_decider`] build providers that serve only
+/// embeddings or decisions. A valid generation request on a provider with no generator fails as
+/// `Unsupported` at `operation` after the existing conversation and output-shape validation, which
+/// still fails as `Invalid` first; embedding and decision calls need no placeholder generator.
 #[derive(Clone)]
 pub struct Provider {
-    generator: Arc<dyn Generator>,
+    generator: Option<Arc<dyn Generator>>,
     embedder: Option<Arc<dyn Embedder>>,
     decider: Option<Arc<dyn Decider>>,
 }
 
 impl Provider {
-    /// The only constructor.
+    /// A provider whose generation operations are served by `generator`.
     ///
-    /// A struct literal cannot exist, so "a vendor with no generator" is not a value that fails
-    /// validation; it is a value that cannot be written.
+    /// Embeddings and decisions remain opt-in through [`Provider::with_embedder`] and
+    /// [`Provider::with_decider`]. Use [`Provider::from_embedder`] or [`Provider::from_decider`]
+    /// for a provider that serves only those operations.
     #[must_use]
     pub fn new(generator: Arc<dyn Generator>) -> Self {
         Self {
-            generator,
+            generator: Some(generator),
             embedder: None,
             decider: None,
+        }
+    }
+
+    /// A provider that serves embeddings and no generation operation.
+    #[must_use]
+    pub fn from_embedder(embedder: Arc<dyn Embedder>) -> Self {
+        Self {
+            generator: None,
+            embedder: Some(embedder),
+            decider: None,
+        }
+    }
+
+    /// A provider that serves decisions and no generation operation.
+    #[must_use]
+    pub fn from_decider(decider: Arc<dyn Decider>) -> Self {
+        Self {
+            generator: None,
+            embedder: None,
+            decider: Some(decider),
         }
     }
 
@@ -238,7 +265,10 @@ impl Provider {
             | Operation::Transcribe
             | Operation::Speech
             | Operation::Image
-            | Operation::Video => self.generator.accepts_for(operation),
+            | Operation::Video => self
+                .generator
+                .as_ref()
+                .and_then(|generator| generator.accepts_for(operation)),
         }
     }
 
@@ -260,14 +290,14 @@ impl Provider {
             .map_or_else(Options::new, |accepted| options.retain_accepted(accepted))
     }
 
-    /// The generator, unchecked.
+    /// The generator, unchecked, or `None` when this provider serves no generation operation.
     ///
     /// For a driver's own tests. An application calls [`Provider::generate`], which refuses a
     /// non-shape part kind in place of an output shape, refuses options the driver does not declare,
     /// and checks the accounting before returning it.
     #[must_use]
-    pub fn generator(&self) -> &dyn Generator {
-        self.generator.as_ref()
+    pub fn generator(&self) -> Option<&dyn Generator> {
+        self.generator.as_deref()
     }
 
     /// One call, answered whole, with the conversation, shape, options and accounting checked.
@@ -283,9 +313,11 @@ impl Provider {
     /// # Errors
     ///
     /// The conversation is not well formed (an unanswered tool call, a part under a role that cannot
-    /// say it), the request names a part kind other than [`PartKind::Text`], [`PartKind::Image`],
-    /// [`PartKind::Audio`] or [`PartKind::Video`], carries an option the driver does not declare, the
-    /// provider failed, or the answer contradicts its own totals.
+    /// say it) or the request names a part kind other than [`PartKind::Text`], [`PartKind::Image`],
+    /// [`PartKind::Audio`] or [`PartKind::Video`] ([`ErrorKind::Invalid`] at the offending field,
+    /// checked before the generator is consulted); this provider serves no generation operation
+    /// ([`ErrorKind::Unsupported`] at `operation`); the request carries an option the driver does
+    /// not declare; the provider failed; or the answer contradicts its own totals.
     pub async fn generate(
         &self,
         model: &ModelRef,
@@ -293,8 +325,9 @@ impl Provider {
     ) -> Result<GenerateResponse> {
         crate::message::validate_well_formed(&request.messages)?;
         generation_output(&request)?;
-        accept(&request.options, self.generator.accepts())?;
-        let response = self.generator.generate(model, request).await?;
+        let generator = self.generator.as_ref().ok_or_else(missing_generator)?;
+        accept(&request.options, generator.accepts())?;
+        let response = generator.generate(model, request).await?;
         response.validate()?;
         Ok(response)
     }
@@ -304,11 +337,13 @@ impl Provider {
     ///
     /// # Errors
     ///
-    /// The conversation is not well formed, the request names a part kind other than the four
-    /// generation shapes, carries an unknown option, or the provider refused to start. The returned
-    /// stream validates every usage
-    /// event and its assembled answer when [`Stream::result`] is called, so a contradictory interim
-    /// account or final answer is refused there.
+    /// The conversation is not well formed or the request names a part kind other than the four
+    /// generation shapes ([`ErrorKind::Invalid`] at the offending field, checked before the
+    /// generator is consulted); this provider serves no generation operation
+    /// ([`ErrorKind::Unsupported`] at `operation`); the request carries an unknown option; or the
+    /// provider refused to start. The returned stream validates every usage event and its assembled
+    /// answer when [`Stream::result`] is called, so a contradictory interim account or final answer
+    /// is refused there.
     pub async fn generate_stream(
         &self,
         model: &ModelRef,
@@ -316,8 +351,9 @@ impl Provider {
     ) -> Result<Box<dyn Stream>> {
         crate::message::validate_well_formed(&request.messages)?;
         generation_output(&request)?;
-        accept(&request.options, self.generator.accepts())?;
-        let stream = self.generator.generate_stream(model, request).await?;
+        let generator = self.generator.as_ref().ok_or_else(missing_generator)?;
+        accept(&request.options, generator.accepts())?;
+        let stream = generator.generate_stream(model, request).await?;
         Ok(Box::new(CheckedStream {
             inner: stream,
             failure: None,
@@ -334,9 +370,11 @@ impl Provider {
     ///
     /// # Errors
     ///
-    /// The conversation is not well formed, the request names a part kind other than a generation
-    /// shape, the operation is not a served generation operation or disagrees with `output`, an
-    /// option is not declared for that operation, the provider failed, or the answer contradicts
+    /// The conversation is not well formed or the request names a part kind other than a generation
+    /// shape ([`ErrorKind::Invalid`] at the offending field, checked before the generator is
+    /// consulted); this provider serves no generation operation ([`ErrorKind::Unsupported`] at
+    /// `operation`); the operation is not a served generation operation or disagrees with `output`;
+    /// an option is not declared for that operation; the provider failed; or the answer contradicts
     /// its own totals.
     pub async fn generate_for(
         &self,
@@ -344,11 +382,8 @@ impl Provider {
         model: &ModelRef,
         request: ModelRequest,
     ) -> Result<GenerateResponse> {
-        self.check_generation_request(operation, &request)?;
-        let response = self
-            .generator
-            .generate_for(operation, model, request)
-            .await?;
+        let generator = self.check_generation_request(operation, &request)?;
+        let response = generator.generate_for(operation, model, request).await?;
         response.validate()?;
         Ok(response)
     }
@@ -360,17 +395,16 @@ impl Provider {
     ///
     /// # Errors
     ///
-    /// The same request and operation refusals as [`Provider::generate_for`], or the provider
-    /// refused to start.
+    /// The same request, missing-generator and operation refusals as [`Provider::generate_for`], or
+    /// the provider refused to start.
     pub async fn generate_stream_for(
         &self,
         operation: Operation,
         model: &ModelRef,
         request: ModelRequest,
     ) -> Result<Box<dyn Stream>> {
-        self.check_generation_request(operation, &request)?;
-        let stream = self
-            .generator
+        let generator = self.check_generation_request(operation, &request)?;
+        let stream = generator
             .generate_stream_for(operation, model, request)
             .await?;
         Ok(Box::new(CheckedStream {
@@ -380,16 +414,22 @@ impl Provider {
     }
 
     /// The shared conversation, output, operation and option checks for operation-aware generation.
-    fn check_generation_request(&self, operation: Operation, request: &ModelRequest) -> Result<()> {
+    fn check_generation_request(
+        &self,
+        operation: Operation,
+        request: &ModelRequest,
+    ) -> Result<&Arc<dyn Generator>> {
         crate::message::validate_well_formed(&request.messages)?;
         operation_output(operation, request)?;
-        let accepted = self.generator.accepts_for(operation).ok_or_else(|| {
+        let generator = self.generator.as_ref().ok_or_else(missing_generator)?;
+        let accepted = generator.accepts_for(operation).ok_or_else(|| {
             Error::unsupported(format!(
                 "this provider does not serve generation operation {operation:?}"
             ))
             .at("operation")
         })?;
-        accept(&request.options, accepted)
+        accept(&request.options, accepted)?;
+        Ok(generator)
     }
 
     /// Embed, with the options, the vector count and the requested width checked.
@@ -469,10 +509,16 @@ impl std::fmt::Debug for Provider {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Provider")
+            .field("generator", &self.generator.is_some())
             .field("embedder", &self.embedder.is_some())
             .field("decider", &self.decider.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// The failure when a provider without a generator is asked to generate.
+fn missing_generator() -> Error {
+    Error::unsupported("this provider serves no generation operations").at("operation")
 }
 
 /// Refuse a generation request whose `output` names a part kind a request cannot ask for.
@@ -854,11 +900,84 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_cannot_be_built_without_a_generator() {
-        // Not a validation failure: a struct literal does not exist, so the value cannot be written.
+    fn a_generation_provider_starts_without_embedder_or_decider() {
         let provider = Provider::new(Arc::new(Quiet));
+        assert!(provider.generator.is_some());
         assert!(provider.embedder.is_none());
         assert!(provider.decider.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_provider_without_a_generator_refuses_every_generation_door() {
+        let provider = Provider::from_embedder(Arc::new(WideEmbedder));
+        assert!(provider.generator().is_none());
+        for &operation in Operation::all() {
+            if operation.output_kind().is_some() {
+                assert_eq!(provider.accepted_options(operation), None);
+            }
+        }
+        assert!(
+            provider
+                .project_options(Operation::Chat, &Options::new())
+                .is_empty()
+        );
+
+        let whole = provider.generate(&model(), request()).await.unwrap_err();
+        assert_eq!(whole.kind, ErrorKind::Unsupported);
+        assert_eq!(whole.field.as_deref(), Some("operation"));
+        let streamed = provider
+            .generate_stream(&model(), request())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(streamed.kind, ErrorKind::Unsupported);
+        assert_eq!(streamed.field.as_deref(), Some("operation"));
+        let whole_for = provider
+            .generate_for(Operation::Chat, &model(), request())
+            .await
+            .unwrap_err();
+        assert_eq!(whole_for.kind, ErrorKind::Unsupported);
+        assert_eq!(whole_for.field.as_deref(), Some("operation"));
+        let streamed_for = provider
+            .generate_stream_for(Operation::Chat, &model(), request())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(streamed_for.kind, ErrorKind::Unsupported);
+        assert_eq!(streamed_for.field.as_deref(), Some("operation"));
+    }
+
+    #[tokio::test]
+    async fn an_embedder_only_provider_needs_no_placeholder_generator() {
+        let provider = Provider::from_embedder(Arc::new(WideEmbedder));
+        let response = provider
+            .embed(
+                &model(),
+                EmbedRequest {
+                    input: vec![
+                        crate::message::Content::text("first"),
+                        crate::message::Content::text("second"),
+                    ],
+                    ..EmbedRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.vectors.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_decider_only_provider_needs_no_placeholder_generator() {
+        let provider = Provider::from_decider(Arc::new(Judge {
+            verdicts: vec![Verdict::Choice {
+                choice: "yes".to_owned(),
+                confidence: None,
+                candidates: Vec::new(),
+            }],
+        }));
+        let response = provider.decide(&model(), one_question()).await.unwrap();
+        assert_eq!(response.verdicts.len(), 1);
+        assert_eq!(provider.accepted_options(Operation::Chat), None);
     }
 
     /// A stream that replays fixed events, then yields a fixed answer.
@@ -1063,6 +1182,7 @@ mod tests {
         let provider = Provider::new(Arc::new(Contradictory));
         let response = provider
             .generator()
+            .unwrap()
             .generate(&model(), request())
             .await
             .unwrap();
@@ -1077,6 +1197,7 @@ mod tests {
         assert!(
             provider
                 .generator()
+                .unwrap()
                 .generate(&model(), request)
                 .await
                 .is_ok(),

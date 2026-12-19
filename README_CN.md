@@ -60,6 +60,8 @@
 
 路由会在分类器或策略运行之前硬过滤已注册目标；生成调用的 `RoutingPolicy` 负责选择 `Operation`，该 operation 会通过按 operation 工作的 `Provider`/`Generator` seam 传给按 operation 声明支持种类和接受 options 的驱动（不带 operation 的直接 `Provider` 方法保留为兼容包装）。路由后的响应必须匹配选中的规范模型、已声明的输出种类和已声明的 token 上限；目标的 `max_output_tokens` 上限只会填入 `Chat` 请求，不会注入图片、语音或转写请求形状。请求测量是调用方的断言——crate 既不统计 token 也不解析 URL。直接调用 `Provider` 不会获得 Router 的可用性过滤、模型目录或响应检查。
 
+`Provider` 组合可选的 generator、embedder 与 decider 能力：`Provider::new` 接一个 generator，`Provider::from_embedder` 与 `Provider::from_decider` 构造只提供对应操作的供应商，而没有 generator 时，合法生成请求会在现有请求形状校验之后于 `operation` 上报 `Unsupported`（畸形请求仍先报 `Invalid`）。`SkillIndex` 与 `ToolIndex` 是异步的，好让远程索引等待自己的 I/O；这些 trait 不创建 runtime、线程或后台任务，本地快照保持同步。
+
 依赖只有一个方向：
 
 ```text

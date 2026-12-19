@@ -31,7 +31,13 @@ and the entry that resolves a resource, not the access.
 A catalogue is a thing you ask questions of: `SkillIndex::search` takes a `Query` — the text, and how many
 to return at most, and how many to skip — and `list` is the same question with neither. The page size is
 part of the question rather than a truncation after it, because a store that ranks by similarity cannot
-stop early if it learns how many are wanted only after scoring everything.
+stop early if it learns how many are wanted only after scoring everything. Both methods are async so a
+genuinely remote store can await its own I/O: an implementation owns its timeouts and retries, and the
+trait creates no runtime, thread or background task. The local snapshot stays synchronous — `Query`,
+`Document` and `Bm25` do no I/O, and `Directory::skills` and `Live::snapshot` keep synchronous access —
+while `Directory` and `Live` answer their `SkillIndex` methods from the snapshot they already hold.
+`Sources` awaits its sources in order and keeps first-source precedence, paging and whole-query
+failure.
 
 What the text _is_ stays the storage's business: one store matches a substring, another splits on spaces
 and ranks by BM25, a third embeds it and compares vectors. That is why several keywords need no parameter

@@ -6,7 +6,10 @@
 //! and description, and nobody pays for the bodies until one is asked for.
 //!
 //! Asking a catalogue what it has and reading a body are different transactions. [`SkillIndex`] is the
-//! first: a query, fallible, and it answers with entries. The second is not here — a body is bytes, and
+//! first: a query, fallible, and it answers with entries. The trait is async so a remote store can
+//! await its own I/O; this crate creates no runtime, thread or background task for it, and local
+//! snapshots — `Query`, `Document`, `Bm25`, `Directory::skills` and `Live::snapshot` — remain
+//! synchronous. The second is not here — a body is bytes, and
 //! the only door to bytes is the file tree, inside the same boundary as everything else. A second door
 //! to the same files would be a boundary with a side entrance.
 

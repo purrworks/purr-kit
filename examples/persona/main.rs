@@ -400,7 +400,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let catalogue = Directory::open(fixtures.join("skills"))?;
     let persona = Persona {
         system: "You are a careful release assistant. You prefer a command that was confined to one that ran.".to_owned(),
-        skills: catalogue.list()?,
+        skills: catalogue.list().await?,
     };
     println!("persona system message:\n{}\n", persona.system_message());
     println!("skills in the catalogue (through SkillIndex):");
