@@ -113,7 +113,7 @@ Two rules keep the feature set from drifting:
 error        one error shape, with a coordinate in the request
 message      Message · Content · Part · PartKind · ToolCall · ToolResult
              ToolArguments · ToolName · ToolDefinition
-inference    ModelRef · Capabilities · Limits · Operation
+inference    ModelRef · Capabilities · Limits · Lifecycle · Operation · RequestMeasurement
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
              Question · Candidate · Verdict · DecisionRequest · DecisionResponse
@@ -159,34 +159,71 @@ model serves. An audio-input chat model and a transcription model can declare th
 `outputs` list declares no output shape and `embedding_dimensions` declares neither an output kind
 nor an operation.
 
-`inference::router` is a per-call selector and dispatcher rather than a loop or a store: it ranks
-the registered targets with `search::Bm25`, optionally classifies the call and asks a
-`RoutingPolicy` for a choice, validates the selected provider and target (including `Operation::Embed`
-for embeddings and `Operation::Decide` for decisions), and dispatches once through that provider's
-public method. It retries nothing; the caller owns fallbacks. `Operation` stays capability metadata
-rather than an argument of every call. The classifier and policy are application seams: the
-classifier sees the request (`RoutingRequest`) and ranked candidates, while the policy sees the
-resulting classification; behind `router-lua`, `LuaPolicy` runs a script in a sandboxed Lua 5.4 VM
+`inference::router` is a per-call selector and dispatcher rather than a loop or a store: before any
+classifier or policy it filters the registered targets into one eligible set. A target is eligible
+only when its provider is registered, its `Lifecycle` is active at dispatch time, its
+`Capabilities.inputs` accepts every input part kind (instructions, messages, nested tool-result
+content, embedding documents and decision input), a generation request's output kind — text when
+`ModelRequest::output` is `None` — is declared in `Capabilities.outputs` with at least one compatible
+declared operation, every `Limits` field it declares can be met by the request and its
+`RequestMeasurement`, a fixed `Operation::Embed` or `Operation::Decide` is declared and served by its
+provider, and a hosted web search option that survives projection to the candidate's provider is
+met by `Capabilities::hosted_web_search`. The remaining targets are ranked with
+`search::Bm25`. Embedding and decision calls fix their operation and `None` from a policy uses the
+exact-then-BM25 default over eligible targets; a generation call does not invent an operation, so
+its policy must return a `RouteDecision` naming one. Every explicit decision is revalidated against
+the same constraints plus the target's declared and the provider's available operation and
+operation/output compatibility, with the lifecycle read from the dispatch clock again immediately
+before that final check so a target retiring while a classifier or policy runs is refused; a
+target's `max_output_tokens` ceiling is installed when the caller left it unset, and dispatch goes
+once through that provider's public method. It retries nothing; the
+caller owns fallbacks. `RouteTarget` and `RouteCandidate` carry the model facts a routing decision
+reads — `Capabilities`, `Limits` and `Lifecycle` — while `RouteDecision` names the provider, model and
+`Operation`, and `RouteContext` carries the `RoutingRequest` so a policy can choose a generation
+operation from the actual request. The classifier and policy are application seams: the classifier
+sees the request (`RoutingRequest`) and the eligible ranked candidates, while the policy sees the
+request, the eligible candidates and the resulting classification; behind `router-lua`, `LuaPolicy`
+runs a script in a sandboxed Lua 5.4 VM
 with only the pure standard libraries, no `os`, `io`, `package`, `debug`, file loading, network,
 protected calls (`pcall`, `xpcall`) or native string pattern matching, no Rust callbacks or
-credentials, and strict validation of the returned table. Its instruction budget counts Lua bytecode
-only: native library calls run in C and are bounded by the memory ceiling and their inputs rather
-than by the hook, so a script is trusted configuration and the limits are kept conservative.
+credentials, and strict validation of the returned table. The Lua context exposes a safe request
+summary — request kind, requested output, unique input `PartKind`s, option ids, `max_output_tokens`
+and measurement values — rather than message contents or option values. A Lua decision carries
+`operation` spelled by its wire name; `nil` falls back to the default only for a fixed `embed` or
+`decide` operation, and a generation decision without an operation fails closed. Its instruction
+budget counts Lua bytecode only: native library calls run in C and are bounded by the memory ceiling
+and their inputs rather than by the hook, so a script is trusted configuration and the limits are
+kept conservative.
+
+After a routed call the response must still agree with the target whose constraints selected it:
+`GenerateResponse`, `EmbedResponse` and `DecisionResponse` must name the exact selected `ModelRef`
+(a provider alias must therefore be registered under the canonical reference the provider returns),
+a generation answer must be an assistant message whose every returned `PartKind` is declared in
+`Capabilities.outputs`, and reported usage must stay within the target's declared
+`Limits.max_input_tokens` and `Limits.max_output_tokens`. A response-side violation is `Unusable` at
+the response coordinate. A routed stream delegates `next` and `close` to the provider stream and
+applies those checks in `result` after the assembled answer. Direct `Provider` calls do not gain the
+router's eligibility, model-catalog or response checks; they keep their own request and response
+boundary.
 
 Provider options travel beside a request as typed `ProviderOptions` values keyed by
 `ProviderOptions::ID`, so one request can carry the options of several candidate providers at once
-(`openai/responses` beside `anthropic/messages`, say). The router checks every option name against the
-candidates that can serve the call — every registered target for generation, and targets that
-declare `Operation::Embed` or `Operation::Decide` for those calls — and refuses a name no candidate
-accepts as `Invalid` at `options.<id>` before dispatch, so a typo is never silently discarded. After
-selecting the target it projects the request's options to the subset that provider accepts for that
-call kind, leaving the other candidates' entries on the caller's original request for an
-application-owned fallback. A provider with no matching options still runs with an empty set and
+(`openai/responses` beside `anthropic/messages`, say). The router checks every option name against
+the eligible candidates only and refuses a name no eligible candidate accepts as `Invalid` at
+`options.<id>` before dispatch, so a typo is never silently discarded and an ineligible target cannot
+make an unknown option appear accepted. After selecting the target it projects the request's options
+to the subset that provider accepts for that call kind, leaving the other candidates' entries on the
+caller's original request for an application-owned fallback. A provider with no matching options still runs with an empty set and
 applies its own defaults, while a driver that requires options to choose a route still refuses the
 call by its own contract. `Provider::accepted_options` exposes the names a provider declares for a
 call kind, while `Options::retain_accepted` and `Provider::project_options` perform the same
 projection for a caller that tries providers directly. Direct `Provider` calls stay strict: an
 option the driver does not declare is still `Invalid` at `options.<id>`.
+`ProviderOptions::requires_hosted_web_search` answers whether an option set asks for the provider's
+hosted web search, and `Options::requires_hosted_web_search` holds under any-set semantics. The
+router evaluates it on the options projected to each candidate's provider for the call kind, so a
+hosted-search option carried for one provider does not filter an unrelated fallback; options never
+select an operation.
 
 Implementations sit in the capability they serve, and each one names only the routes it actually
 answers. `Auth`, `config`, `frames`, `model` and `transport` sit above the vendor
@@ -387,7 +424,7 @@ the declaration-only tool-calling capability: it describes content an assistant 
 shape a request can demand.
 
 `Operation` names the task a model serves: a conversation turn, transcription, speech, image
-generation, embeddings or a typed decision. It is declared only in `Capabilities::operations`; no
+generation, video generation, embeddings or a typed decision. It is declared only in `Capabilities::operations`; no
 operation is inferred from `inputs`, `outputs` or `embedding_dimensions`, and an audio-input chat
 model and a transcription model can declare the same content shapes and differ only by `Operation`.
 
@@ -402,6 +439,12 @@ The model a call names is an argument of the call, not a field of the request: `
 request. One conversation can then be sent to a second model without rewriting the request, and a
 driver checks the vendor of the argument it was handed rather than reading a field back out of the
 request. There is no configured default model: a call names its model.
+
+`RequestMeasurement` rides on `ModelRequest`, `EmbedRequest` and `DecisionRequest`: drivers ignore it,
+and a router reads it only when a target declares the corresponding `Limits` field. Its values are
+caller assertions, not crate measurements: the crate neither counts tokens nor resolves or downloads
+URLs to measure payload bytes, and `max_input_bytes` is the caller's largest single binary input
+after resolving URLs rather than a total. `None` is unmeasured, never zero.
 
 `Details` splits one call's account by content kind using the same `PartKind` the
 messages use. It once had a narrower `Modality` enum — the same five variants with no

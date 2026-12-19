@@ -164,9 +164,11 @@ impl Provider {
         match operation {
             Operation::Embed => self.embedder.as_ref().map(|embedder| embedder.accepts()),
             Operation::Decide => self.decider.as_ref().map(|decider| decider.accepts()),
-            Operation::Chat | Operation::Transcribe | Operation::Speech | Operation::Image => {
-                Some(self.generator.accepts())
-            }
+            Operation::Chat
+            | Operation::Transcribe
+            | Operation::Speech
+            | Operation::Image
+            | Operation::Video => Some(self.generator.accepts()),
         }
     }
 
@@ -841,6 +843,7 @@ mod tests {
                 levels: Vec::new(),
             }],
             options: Options::new(),
+            measurement: Default::default(),
         }
     }
 
@@ -1199,6 +1202,7 @@ mod tests {
             Operation::Transcribe,
             Operation::Speech,
             Operation::Image,
+            Operation::Video,
         ] {
             assert_eq!(
                 provider.accepted_options(operation),

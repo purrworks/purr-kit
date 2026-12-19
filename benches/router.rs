@@ -21,9 +21,10 @@ use async_trait::async_trait;
 use purr_kit::error::{Error, ErrorKind, Result};
 use purr_kit::inference::{
     Capabilities, FinishReason, GenerateResponse, Generator, ModelRef, ModelRequest, Operation,
-    Options, Outcome, Provider, ProviderOptions, RouteTarget, Router, Stream,
+    Options, Outcome, Provider, ProviderOptions, RouteContext, RouteDecision, RouteTarget, Router,
+    RoutingPolicy, Stream,
 };
-use purr_kit::message::Message;
+use purr_kit::message::{Message, PartKind};
 
 /// One candidate's option set, and a second set that a mixed request carries beside it.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +74,38 @@ impl Generator for Echo {
     }
 }
 
+/// Picks the exact alias when it is eligible, otherwise the first eligible candidate.
+struct ChatPolicy;
+
+impl RoutingPolicy for ChatPolicy {
+    fn choose(&self, context: &RouteContext<'_>) -> Result<Option<RouteDecision>> {
+        let hint = context.model_hint.trim();
+        let chosen = context
+            .candidates
+            .iter()
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(hint))
+            .or_else(|| context.candidates.first())
+            .ok_or_else(|| {
+                Error::new(ErrorKind::UnknownModel, "no eligible candidate").at("model_hint")
+            })?;
+        Ok(Some(RouteDecision {
+            provider: chosen.provider.clone(),
+            model: chosen.model.clone(),
+            operation: Operation::Chat,
+        }))
+    }
+}
+
+fn chat_capabilities() -> Capabilities {
+    Capabilities {
+        inputs: vec![PartKind::Text],
+        outputs: vec![PartKind::Text],
+        operations: vec![Operation::Chat],
+        embedding_dimensions: None,
+        hosted_web_search: false,
+    }
+}
+
 fn router(targets: usize) -> Router {
     let mut router = Router::new();
     router
@@ -97,7 +130,9 @@ fn router(targets: usize) -> Router {
             model: ModelRef::new("bench/backup-model").expect("a model reference"),
             name: "backup".to_owned(),
             description: "backup target handles fallback".to_owned(),
-            capabilities: Capabilities::default(),
+            capabilities: chat_capabilities(),
+            limits: Default::default(),
+            lifecycle: Default::default(),
         })
         .expect("a backup target");
     for index in 0..targets {
@@ -107,11 +142,13 @@ fn router(targets: usize) -> Router {
                 model: ModelRef::new(format!("bench/model-{index:04}")).expect("a model reference"),
                 name: format!("alias-{index:04}"),
                 description: format!("target {index:04} handles documents and tables"),
-                capabilities: Capabilities::default(),
+                capabilities: chat_capabilities(),
+                limits: Default::default(),
+                lifecycle: Default::default(),
             })
             .expect("a target");
     }
-    router
+    router.with_policy(ChatPolicy)
 }
 
 fn request(options: Options) -> ModelRequest {

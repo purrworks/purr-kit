@@ -84,6 +84,12 @@ pub struct ResponsesOptions {
 
 impl ProviderOptions for ResponsesOptions {
     const ID: &'static str = "openai/responses";
+
+    fn requires_hosted_web_search(&self) -> bool {
+        self.hosted_tools
+            .iter()
+            .any(|tool| matches!(tool, HostedTool::WebSearch { .. }))
+    }
 }
 
 /// How the model selects a tool.
@@ -349,6 +355,33 @@ mod tests {
             ToolChoice::Named(ToolName::new("read_file").unwrap())
         );
         assert_eq!(ToolChoice::Auto, ToolChoice::Auto);
+    }
+
+    #[test]
+    fn only_a_hosted_web_search_tool_requires_hosted_web_search() {
+        assert!(!ResponsesOptions::default().requires_hosted_web_search());
+
+        let file_search = ResponsesOptions {
+            hosted_tools: vec![HostedTool::FileSearch {
+                vector_store_ids: vec!["store-1".to_owned()],
+                max_num_results: Some(3),
+            }],
+            ..ResponsesOptions::default()
+        };
+        assert!(!file_search.requires_hosted_web_search());
+
+        let web_search = ResponsesOptions {
+            hosted_tools: vec![HostedTool::WebSearch {
+                allowed_domains: vec!["example.com".to_owned()],
+                context_size: Some(SearchContextSize::Medium),
+            }],
+            ..ResponsesOptions::default()
+        };
+        assert!(web_search.requires_hosted_web_search());
+
+        let mut options = Options::new();
+        options.insert(web_search);
+        assert!(options.requires_hosted_web_search());
     }
 
     #[test]

@@ -37,7 +37,9 @@ pub use details::{CacheTtl, Details};
 pub use embedding::{EmbedRequest, EmbedResponse};
 pub use generation::{GenerateResponse, ModelRequest, StreamEvent};
 pub use id::{ModelId, ModelRef};
-pub use model::{Capabilities, FinishReason, Lifecycle, Limits, ModelDescriptor, Operation};
+pub use model::{
+    Capabilities, FinishReason, Lifecycle, Limits, ModelDescriptor, Operation, RequestMeasurement,
+};
 pub use money::{Billing, Money};
 pub use options::{Field, Options, ProviderOptions, Warning, accept};
 pub use outcome::{Outcome, Receipt};

@@ -829,6 +829,7 @@ async fn a_text_embedding_posts_texts_and_restores_dense_vectors_by_index() {
         input: vec![Content::text("one"), Content::text("two")],
         dimensions: Some(1),
         options: input,
+        measurement: Default::default(),
     };
     let answer = driver
         .provider()
@@ -991,6 +992,7 @@ async fn a_native_sparse_only_embedding_needs_no_dense_width_check() {
         input: vec![Content::text("one")],
         dimensions: Some(64),
         options,
+        measurement: Default::default(),
     };
     let answer = driver
         .embed_native(&ModelRef::new("dashscope/qwen3-vl-plus").unwrap(), request)

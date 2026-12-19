@@ -18,21 +18,21 @@
 `skill/index/`、`tool/mcp/`——所以驱动绑的是供应商，路由策略绑的是一段脚本，沙箱宿主绑的是平台，
 互不渗漏。
 
-| Feature            | 绑定什么                                          | 增加什么                                                                                                                                                                        |
-| ------------------ | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skill-directory`  | 一个装着 `SKILL.md` 的目录                        | `skill::index::Directory`：从 frontmatter 解析、用 BM25 排序的目录册；以及 `Live`，同一份目录册在锁外重建、整体换掉                                                             |
-| `router-lua`       | 一段 Lua 脚本，跑在自带的 Lua 5.4 VM 上           | `inference::router::LuaPolicy`：用 Lua 写的 `RoutingPolicy`，只带纯标准库——没有 `os`、`io`、`package`、`debug`、受保护调用、字符串模式匹配、文件加载或网络                      |
-| `openai`           | 某个供应商的 HTTP 端点                            | `inference::driver::openai`：responses 面上的一个文本回合（整段或流式）、图像、语音与转写、向量、判定                                                                           |
-| `anthropic`        | 某个供应商的对话端点                              | `inference::driver::anthropic`：`POST /v1/messages`，整段或流式，带工具调用和回放所需的思考                                                                                     |
-| `dashscope`        | 某个供应商的原生 `/api/v1` 接口                   | `inference::driver::dashscope`：原生对话（文本或媒体，整段或流式，带工具、思考、搜索和逐内容项媒体参数）、同步图片、Qwen-TTS 与 Qwen-Audio-TTS、短音频转写，以及文本/多模态向量 |
-| `minimax`          | 某个供应商的媒体接口                              | `inference::driver::minimax`：H3 文生图与图片编辑（`ImagesOptions`），以及 T2A 语音合成（`SpeechOptions`），整段或流式；对话仍归 `anthropic`，视频返回 `Unsupported`            |
-| `sandbox-local`    | 这台机器上的一个进程                              | 一个宿主：启动真实进程，给它白名单环境变量，按游标读输出，也能杀掉它——但它不限制任何东西，而这它是说出来的，不是装出来的                                                        |
-| `sandbox-bwrap`    | Linux 命名空间、挂载与 `bwrap` 二进制             | 一个宿主：把读、写挂载、空根文件系统和一个网络命名空间交给 bubblewrap，并通过 Unix socket 上的宿主侧代理实现 `AllowList` 与 `Proxy`；读或写列表留空就是整个宿主，只读或可写     |
-| `sandbox-seatbelt` | 由 `sandbox-exec` 执行的 macOS Seatbelt 策略      | 一个宿主：把 `(deny default)` 加读写子路径交给 `sandbox-exec`，并让同一个代理走一个环回端口和每个边界自己抽的令牌                                                               |
-| `sandbox-remote`   | 一条连到替边界作答的端点的连接                    | 远端这一对的客户端那一半：`Backend`、`SessionManager` 与 `Session`，工作是连接另一头的请求                                                                                      |
-| `sandbox-serve`    | 一条被接受的字节流，在上面回答 HTTP/1.1           | 远端这一对的服务端那一半：`sandbox::serve::Endpoint`，一个 `Sandbox` 回答的那些路由，每条连接为一种 `Identity` 作答                                                             |
-| `mcp`              | 一个 MCP 服务器：子进程、一对流或 Streamable HTTP | `tool::Mcp`：一个服务器的工具作为 `Source`；结果逐块映射，或者拒绝                                                                                                              |
-| `tracing`          | `tracing` crate，订阅者留给应用                   | 这个 crate 对自己工作发出的事件：时长、线上过了什么、派发之前做的决定，以及安静地成功了的工作                                                                                   |
+| Feature            | 绑定什么                                          | 增加什么                                                                                                                                                                                                      |
+| ------------------ | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`  | 一个装着 `SKILL.md` 的目录                        | `skill::index::Directory`：从 frontmatter 解析、用 BM25 排序的目录册；以及 `Live`，同一份目录册在锁外重建、整体换掉                                                                                           |
+| `router-lua`       | 一段 Lua 脚本，跑在自带的 Lua 5.4 VM 上           | `inference::router::LuaPolicy`：用 Lua 写的 `RoutingPolicy`，只带纯标准库——没有 `os`、`io`、`package`、`debug`、受保护调用、字符串模式匹配、文件加载或网络——从安全的请求摘要返回 provider、model 与 operation |
+| `openai`           | 某个供应商的 HTTP 端点                            | `inference::driver::openai`：responses 面上的一个文本回合（整段或流式）、图像、语音与转写、向量、判定                                                                                                         |
+| `anthropic`        | 某个供应商的对话端点                              | `inference::driver::anthropic`：`POST /v1/messages`，整段或流式，带工具调用和回放所需的思考                                                                                                                   |
+| `dashscope`        | 某个供应商的原生 `/api/v1` 接口                   | `inference::driver::dashscope`：原生对话（文本或媒体，整段或流式，带工具、思考、搜索和逐内容项媒体参数）、同步图片、Qwen-TTS 与 Qwen-Audio-TTS、短音频转写，以及文本/多模态向量                               |
+| `minimax`          | 某个供应商的媒体接口                              | `inference::driver::minimax`：H3 文生图与图片编辑（`ImagesOptions`），以及 T2A 语音合成（`SpeechOptions`），整段或流式；对话仍归 `anthropic`，视频返回 `Unsupported`                                          |
+| `sandbox-local`    | 这台机器上的一个进程                              | 一个宿主：启动真实进程，给它白名单环境变量，按游标读输出，也能杀掉它——但它不限制任何东西，而这它是说出来的，不是装出来的                                                                                      |
+| `sandbox-bwrap`    | Linux 命名空间、挂载与 `bwrap` 二进制             | 一个宿主：把读、写挂载、空根文件系统和一个网络命名空间交给 bubblewrap，并通过 Unix socket 上的宿主侧代理实现 `AllowList` 与 `Proxy`；读或写列表留空就是整个宿主，只读或可写                                   |
+| `sandbox-seatbelt` | 由 `sandbox-exec` 执行的 macOS Seatbelt 策略      | 一个宿主：把 `(deny default)` 加读写子路径交给 `sandbox-exec`，并让同一个代理走一个环回端口和每个边界自己抽的令牌                                                                                             |
+| `sandbox-remote`   | 一条连到替边界作答的端点的连接                    | 远端这一对的客户端那一半：`Backend`、`SessionManager` 与 `Session`，工作是连接另一头的请求                                                                                                                    |
+| `sandbox-serve`    | 一条被接受的字节流，在上面回答 HTTP/1.1           | 远端这一对的服务端那一半：`sandbox::serve::Endpoint`，一个 `Sandbox` 回答的那些路由，每条连接为一种 `Identity` 作答                                                                                           |
+| `mcp`              | 一个 MCP 服务器：子进程、一对流或 Streamable HTTP | `tool::Mcp`：一个服务器的工具作为 `Source`；结果逐块映射，或者拒绝                                                                                                                                            |
+| `tracing`          | `tracing` crate，订阅者留给应用                   | 这个 crate 对自己工作发出的事件：时长、线上过了什么、派发之前做的决定，以及安静地成功了的工作                                                                                                                 |
 
 一个 feature 就是一个你亲手写下的名字：`default = []` 意味着核心只需要三个依赖，而没写下的实现
 根本不在你的依赖图里。
@@ -51,12 +51,14 @@
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `error`     | 一种错误形状，带一个指向请求具体位置的坐标。                                                                                                                                                                                                                                                                                                          |
 | `message`   | `Message`、`Content`、`Part`、`ToolCall`、`ToolResult`、`ToolName`、`ToolDefinition`。                                                                                                                                                                                                                                                                |
-| `inference` | 模型身份、能力与上限、调用形状、流式事件、随答案返回的账目，以及路由：给已注册目标排序、分类并选中一个、通过选中的供应商派发。                                                                                                                                                                                                                        |
+| `inference` | 模型身份、能力、上限与生命周期、调用形状、请求测量、流式事件、随答案返回的账目，以及路由：过滤并排序已注册目标、分类并选中一个、通过选中的供应商派发。                                                                                                                                                                                                |
 | `sandbox`   | 边界及其四个维度、后端能强制执行什么，以及它跑的那些会话。在 `sandbox-serve` 与 `sandbox-remote` 后面，是端点与客户端共说的那套协议，以及端点为每条连接作答所用的 `Identity`。                                                                                                                                                                        |
 | `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`、`CapabilitySlot`：真正执行的那一半。`Progress`、`ToolProgressSink`：工具运行时上报的 `Part`，不进入对话。`ToolIndex`、`Lexical`：目录大到放不进 prompt 时怎么找一个。`Source`、`Refresh`：这些工具从哪来。`Described`：描述由调用方自己写的工具。`Mcp`：一个作为来源的 MCP 服务器，藏在 `mcp` feature 后面。 |
 | `search`    | `Query`、`Document`、`Bm25`：一个问题、一个待排序的东西，以及名字与描述上的 Okapi BM25。                                                                                                                                                                                                                                                              |
 | `skill`     | `Skill`、`SkillName`、`SkillMeta`、`SkillIndex`、`Sources`：小而可发现的说明。                                                                                                                                                                                                                                                                        |
 | `tracing`   | 遥测层，crate 内部使用：`event!` 与 `span!` 两个宏，以及决定什么能成为一条事件的三条规则。`tracing` 特性关闭时不发事件、返回单位 span，且不对字段求值。                                                                                                                                                                                               |
+
+路由会在分类器或策略运行之前硬过滤已注册目标；生成调用的 `RoutingPolicy` 负责选择 `Operation`，路由后的响应必须匹配选中的规范模型、已声明的输出种类和已声明的 token 上限。请求测量是调用方的断言——crate 既不统计 token 也不解析 URL——直接调用 `Provider` 不会获得 Router 的模型目录检查。
 
 依赖只有一个方向：
 

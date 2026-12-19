@@ -3,6 +3,70 @@
 One section per release, newest first. What moved and why, not every commit: a change a
 caller has to act on is named with the shape it changed.
 
+## Unreleased
+
+**Upgrading from `0.1.0-rc.4`.** This section collects the breaking API and behavior changes since
+the last release; the crate version is unchanged until a release cuts it.
+
+### Changed
+
+- **Breaking:** `RouteTarget` and `RouteCandidate` gain `limits: Limits` and `lifecycle: Lifecycle`
+  beside `capabilities`; serde defaults keep older stored JSON readable. Generation targets must now
+  declare a compatible output shape and operation instead of relying on empty capabilities.
+- **Breaking:** `RouteDecision` gains `operation: Operation`, and `RouteContext` gains
+  `request: RoutingRequest` so policies can choose a generation operation from the actual request.
+  Generation requires a policy decision with an operation: no policy, a policy returning `None`, or
+  a decision whose operation is not a compatible generation operation fails as `Unsupported` at
+  `operation` before dispatch. Embedding and decision calls keep their fixed operations and default
+  selection.
+- **Breaking:** `Operation` gains `Video` and `Operation::all()` includes it; exhaustive matches and
+  stored operation lists must add the variant. Generation operations map to output shapes:
+  `Chat | Transcribe -> Text`, `Speech -> Audio`, `Image -> Image`, `Video -> Video`.
+- **Breaking:** `ModelRequest`, `EmbedRequest` and `DecisionRequest` gain
+  `measurement: RequestMeasurement` (`input_tokens: Option<u64>`, `max_input_bytes: Option<u64>`),
+  re-exported from `inference` and the crate root. Existing requests stay constructible through
+  `Default`. Measurements are caller assertions: drivers ignore them, the router uses them only for
+  targets that declare the matching `Limits`, and the crate performs no token counting or URL size
+  resolution.
+- **Breaking:** `ProviderOptions` gains a defaulted `requires_hosted_web_search(&self) -> bool`
+  method; `Options::requires_hosted_web_search()` returns true when any carried option asks for it,
+  and OpenAI `ResponsesOptions` returns true when its hosted tools contain `WebSearch`. The router
+  checks this on the options projected to each candidate's provider, so another provider's
+  hosted-search option does not filter an unrelated fallback.
+- **Breaking:** router selection hard-filters targets before the classifier, policy or default
+  selector by provider registration, active `Lifecycle` at dispatch time, declared
+  `Capabilities.inputs`, requested generation output kind, measurable `Limits`, provider operation
+  availability, options and the hosted-web-search capability required by each candidate's projected
+  option set. The classifier and policy see only
+  eligible candidates; option validation and projection count only eligible targets; a selected
+  target's `max_output_tokens` ceiling is installed when the caller left it unset; and explicit
+  policy decisions are revalidated. A matched hint whose targets are all filtered returns the
+  constraint error rather than `UnknownModel`.
+- **Breaking:** routed responses are checked against the selected target: `GenerateResponse`,
+  `EmbedResponse` and `DecisionResponse` must name the exact selected canonical `ModelRef`
+  (provider aliases must be registered under the canonical reference the provider returns),
+  generation responses must be assistant messages whose every `PartKind` is declared by
+  `Capabilities.outputs`, and reported usage above declared `Limits.max_input_tokens` or
+  `Limits.max_output_tokens` is `Unusable`. Routed streams apply the same checks in
+  `Stream::result` while delegating `next` and `close` unchanged. Direct `Provider` calls keep their
+  own boundary and do not gain these model-catalog checks.
+- **Breaking:** `router-lua` decisions now require `operation` (`chat`, `transcribe`, `speech`,
+  `image`, `video`, `embed`, `decide`) and validate it like a Rust `RouteDecision`; `nil` keeps the
+  default only for fixed embedding/decision calls and generation without an operation fails closed.
+  The Lua context adds a safe `request` summary (kind, requested output, unique input `PartKind`s,
+  option ids, `max_output_tokens`, measurement values) without message contents or option values.
+  VM limits and the removed globals/string patterns are unchanged.
+
+### Added
+
+- `RequestMeasurement` is re-exported from `inference` and the crate root; `RouteTarget::from_descriptor`
+  builds a checked target from a `ModelDescriptor` when `descriptor.id` matches the model reference
+  name. `RouteCandidate`, `RouteTarget` and the request measurement fields round-trip through serde.
+- `Options::requires_hosted_web_search`, the default `ProviderOptions::requires_hosted_web_search`
+  hook, and response-check enforcement for routed generation, embedding, decision and streamed
+  answers. The router example now carries a real `RoutingPolicy` that supplies `Operation::Chat` and
+  fully declared targets.
+
 ## 0.1.0-rc.4 - 2026-12-19
 
 **Upgrading from `0.1.0-rc.3`.** This release contains breaking API and wire changes; the migration

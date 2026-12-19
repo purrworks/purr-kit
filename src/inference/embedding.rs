@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::Outcome;
-use super::{ModelRef, Options};
+use super::{ModelRef, Options, RequestMeasurement};
 use crate::message::Content;
 
 /// One embedding call.
@@ -15,6 +15,10 @@ pub struct EmbedRequest {
     pub dimensions: Option<u32>,
     /// A driver's own options, typed by the driver.
     pub options: Options,
+    /// The caller's measurement of this request.
+    ///
+    /// Ignored by drivers; the router uses it only when a target declares the corresponding limit.
+    pub measurement: RequestMeasurement,
 }
 
 /// Vectors in input order.
@@ -23,7 +27,9 @@ pub struct EmbedResponse {
     /// Which model produced the vectors.
     ///
     /// An embedding model is not the chat model, and a vector whose producer cannot be named cannot
-    /// be compared with another one.
+    /// be compared with another one. A routed call requires this to equal the selected target's
+    /// model reference exactly; a provider alias must be registered as the canonical model reference
+    /// the provider returns.
     pub model: ModelRef,
     /// One vector per input document.
     pub vectors: Vec<Vec<f32>>,
