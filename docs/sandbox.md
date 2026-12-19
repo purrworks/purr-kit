@@ -30,10 +30,11 @@ otherwise repeat.
 
 A `Session` owns one process: its output cursor, its exit, and the handle that ends
 it. The `SessionManager` is the caller's own handle: the caller opens it, holds it,
-and closes it when the boundary is done. There is no tool-facing view of a manager
-yet — no narrowed handle that offers only "start" — because a narrowed handle is a
-capability, and purr-kit does not ship one until the handle it hands out is one that
-stays closed. So a tool cannot reach a process at all for now.
+and closes it when the boundary is done. purr-kit deliberately ships no generic process
+capability: an application defines the capability a tool may receive, narrows the manager to the
+operations it intends to expose and owns its lifetime. A tool therefore gets no process authority by
+default, while an application that needs one can grant exactly that authority through the existing
+`Capability` seam; `examples/persona` shows a tool holding its sandbox explicitly.
 
 A backend serves one confinement at a time and reports what it can enforce.
 `Sandbox::open` checks the confinement against that report before it opens

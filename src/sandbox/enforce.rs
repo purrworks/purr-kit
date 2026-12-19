@@ -111,15 +111,12 @@ impl Enforcement {
 /// Which session features a backend provides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SessionFeatures {
-    /// Pty sessions: resize, and stdout merged with stderr.
+    /// Pty allocation, with stdout merged with stderr. Resizing is not part of [`Session`].
     #[serde(default)]
     pub tty: bool,
-    /// Signal delivery.
+    /// Signal delivery through the session seam.
     #[serde(default)]
     pub signal: bool,
-    /// Push event streams.
-    #[serde(default)]
-    pub events: bool,
 }
 
 /// A backend's whole declaration.

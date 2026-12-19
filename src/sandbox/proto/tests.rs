@@ -57,7 +57,6 @@ fn a_capability_report_round_trips() {
         features: crate::sandbox::SessionFeatures {
             tty: false,
             signal: true,
-            events: false,
         },
     };
     assert_eq!(round(&report), report);

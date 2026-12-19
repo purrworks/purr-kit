@@ -51,7 +51,7 @@ dashscope = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:re
 # A fourth driver names the same crates for the same reason, and adds the vendor's media surface:
 # H3 image generation and editing, and T2A speech, whole or streamed.
 minimax = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
-mcp = ["dep:base64", "dep:rmcp", "dep:rustls", "dep:tokio", "rmcp/client", "rmcp/reqwest-tls-no-provider", "rmcp/transport-child-process", "rmcp/transport-streamable-http-client-reqwest"]
+mcp = ["dep:base64", "dep:reqwest", "dep:rmcp", "dep:rustls", "dep:tokio", "rmcp/client", "rmcp/reqwest-tls-no-provider", "rmcp/transport-child-process", "rmcp/transport-streamable-http-client-reqwest"]
 tracing = ["dep:tracing"]
 ```
 
@@ -578,6 +578,8 @@ the recovery information, and the model reads content rather than status codes.
 
 ## Stability
 
-Early. Module names and shapes may still move, and moving a type between modules
-is a re-export. The seams are the parts least likely to change: a model call, a
-tool call, a confinement.
+The `0.1.x` line keeps public APIs source-compatible and persisted shapes readable. Breaking changes
+wait for `0.2.0` and are named in the changelog; a security fix may still refuse input that should
+never have been accepted. The sandbox protocol has its own explicit version and refuses mismatched
+peers rather than reinterpreting their data. These are compatibility promises, not a claim that the
+crate is frozen: new capabilities and implementations can arrive compatibly in `0.1.x`.

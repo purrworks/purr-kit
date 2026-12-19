@@ -61,9 +61,11 @@ the replaced type is refused, with the type that holds the name in the message. 
 caller did on that line, and would leave the set holding a second value under one key,
 which is the state the name exists to rule out.
 
-A process capability is still missing, because the sandbox has no tool-facing handle
-yet, so a tool running a command is deferred rather than ruled out — and an application
-that decides otherwise writes that capability itself, which is now a thing it can do.
+Process authority is deliberately application-defined. The sandbox supplies the manager seam but no
+generic process capability: an application that lets a tool run commands wraps the operations it
+intends to expose, implements `Capability` for that handle and owns its lifetime. This is a fixed
+boundary rather than a deferred built-in tool; a tool receives no process access it did not declare
+and its caller did not grant.
 
 Running tools is the application's job, and `Registry` is what it runs them with: `call` for one
 call, `call_batch` for the calls a model returned together, and `call_with_progress` /
@@ -195,6 +197,12 @@ already keeps, and it is what lets an application assemble its registry before i
 tests hold that, by building all three outside one. It is also why the source's name is the caller's:
 a report names a source before anything has been reached, so a name read out of a handshake would be a
 name that does not exist yet.
+
+**A caller may own the HTTP client.** `Mcp::http_with_client(name, url, client)` uses the supplied
+`reqwest::Client`, so default headers can carry bearer or other authentication and the same client
+can own TLS roots, proxies and redirect policy. `Mcp::http` keeps the default client. Neither form
+connects during construction; the source still owns timeouts, reconnects and session-expiry rules,
+and its `Debug` form never prints the URL or client configuration.
 
 **A listing reconnects, and a call never retries.** A listing asks for the catalogue again, so it is
 the one operation that can afford a handshake; a connection that has been lost is dropped and replaced

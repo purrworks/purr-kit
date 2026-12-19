@@ -3,7 +3,9 @@
 //! The Model Context Protocol is a wire for asking a server what tools it has and for calling one of
 //! them. That is the shape [`Source`] already has — a name, and a listing — so a
 //! server is a source rather than a second registry: [`Mcp`] lists a server's tools as this crate's
-//! tools, and calling one is a `tools/call` on the connection that listed it.
+//! tools, and calling one is a `tools/call` on the connection that listed it. [`Mcp::http_with_client`]
+//! accepts a caller-owned `reqwest::Client` for authenticated headers, custom TLS roots, proxies and
+//! redirect policy without making this source a second HTTP configuration surface.
 //!
 //! A source is a tool's *provenance*, not its transport, and this is the one implementation the crate
 //! ships, behind the `mcp` feature. All three transports are that one feature, because a feature here
@@ -159,7 +161,34 @@ impl Mcp {
     /// fail without anything having been reached.
     #[must_use]
     pub fn http(name: impl Into<String>, url: impl Into<String>) -> Self {
-        Self::new(name, Target::Http(url.into()))
+        Self::new(
+            name,
+            Target::Http {
+                url: url.into(),
+                client: None,
+            },
+        )
+    }
+
+    /// A Streamable HTTP endpoint reached through a caller-owned HTTP client.
+    ///
+    /// Default headers on `client` can carry a bearer token or other authentication; its TLS roots,
+    /// proxy and redirect policy are likewise the caller's. The source still owns connect and request
+    /// timeouts, reconnects and session-expiry behavior. Construction connects nothing, and neither
+    /// the client nor its configuration appears in this source's `Debug` form.
+    #[must_use]
+    pub fn http_with_client(
+        name: impl Into<String>,
+        url: impl Into<String>,
+        client: reqwest::Client,
+    ) -> Self {
+        Self::new(
+            name,
+            Target::Http {
+                url: url.into(),
+                client: Some(client),
+            },
+        )
     }
 
     /// Bound one connect attempt, including its handshake.

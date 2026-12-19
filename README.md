@@ -32,7 +32,7 @@ routing policy binds a script, and a sandbox host binds a platform, and none lea
 | `sandbox-seatbelt` | a macOS Seatbelt profile applied by `sandbox-exec`                        | a host that hands `(deny default)` plus read and write subpaths to `sandbox-exec`, and reaches the same proxy over a loopback port and a token the boundary draws                                                                                                               |
 | `sandbox-remote`   | a connection to an endpoint that serves a boundary                        | the client half of the remote pair: a `Backend`, `SessionManager` and `Session` whose work is requests on the far side of the connection                                                                                                                                        |
 | `sandbox-serve`    | an accepted byte stream, over which it answers HTTP/1.1                   | the server half of the remote pair: `sandbox::serve::Endpoint`, the routes one `Sandbox` answers, each connection serving as one `Identity`                                                                                                                                     |
-| `mcp`              | an MCP server, over a child process, a pair of streams or Streamable HTTP | `tool::Mcp`: a server's tools as a `Source`, a result mapped block by block or refused                                                                                                                                                                                          |
+| `mcp`              | an MCP server, over a child process, a pair of streams or Streamable HTTP | `tool::Mcp`: a server's tools as a `Source`, a result mapped block by block or refused; `http_with_client` accepts a caller-owned `reqwest::Client` for authentication, TLS and proxy configuration                                                                             |
 | `tracing`          | the `tracing` crate, with the subscriber left to the application          | the events this crate emits about its own work: a duration, what crossed a wire, a decision made before dispatch, and work that succeeded invisibly                                                                                                                             |
 
 A feature is a name you write down: `default = []` means the core needs three dependencies, and an
@@ -47,6 +47,48 @@ A build on the wrong platform carries no host rather than one that refuses every
 `sandbox-remote` host connects to, so a build that only calls models does not carry one. `tracing`
 enables no implementation; it turns this crate's own events on, and a build without it emits none of
 them, evaluates none of their fields and reads no clock for them.
+
+## Quick start
+
+Add the crate, one implementation feature and the runtime your application uses:
+
+```toml
+[dependencies]
+purr-kit = { version = "0.1.0-rc.4", features = ["openai"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+This is one complete model call with `OPENAI_API_KEY` in the environment. Other drivers return the
+same `Provider` door, and the application owns the conversation and any later tool round trip.
+
+```rust
+use purr_kit::inference::driver::openai::{Auth, Config, Driver, Extra};
+use purr_kit::inference::{ModelRef, ModelRequest};
+use purr_kit::Message;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = Driver::new(Config::new(
+        Auth::Bearer(std::env::var("OPENAI_API_KEY")?),
+        Extra::default(),
+    ))?;
+    let response = driver
+        .provider()
+        .generate(
+            &ModelRef::new("openai/gpt-5")?,
+            ModelRequest {
+                messages: vec![Message::user("Say hello in one sentence.")].into(),
+                ..ModelRequest::default()
+            },
+        )
+        .await?;
+    println!("{}", response.message.content.as_text());
+    Ok(())
+}
+```
+
+See `examples/tools` for capability-scoped tools, `examples/router` for operation-aware routing and
+`examples/persona` for an application-owned agent loop. Skills and sandbox examples are listed below.
 
 ## The modules
 
@@ -142,7 +184,9 @@ between releases are in [CHANGELOG.md](https://github.com/purrworks/purr-kit/blo
 
 ## Status
 
-`0.1.0-rc.4`, the fourth release candidate. Module names and shapes may still move
-before `0.1.0`; moving a type between modules is a re-export.
+`0.1.0-rc.4`, the fourth release candidate. Within `0.1.x`, public APIs and persisted wire shapes
+stay compatible; breaking changes wait for `0.2.0` and are recorded in the changelog. The sandbox
+protocol also carries an explicit version, so incompatible peers are refused rather than silently
+reinterpreted.
 
 Built by [purrworks](https://github.com/purrworks).

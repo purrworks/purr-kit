@@ -4,8 +4,9 @@
 //! `SessionSpec` carries no `Confine` and a call cannot ask for a wider one than the manager was
 //! opened to keep. The consequence is the shape of this module: a mechanism is a **factory**, and the
 //! thing it produces is a [`SessionManager`], which is the caller's handle — the caller opens it,
-//! holds it, and closes it. No tool-facing view of a manager exists yet: narrowing one for a tool is
-//! part of the capability design, which is still open.
+//! holds it, and closes it. The crate deliberately ships no generic process capability for a tool:
+//! the application defines the capability, narrows the operations it exposes and owns the manager's
+//! lifetime, so a tool receives only the process authority its caller explicitly grants.
 
 use std::sync::Arc;
 
