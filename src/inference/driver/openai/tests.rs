@@ -60,7 +60,7 @@ fn the_provider_reports_every_route_this_driver_declares() {
     let built = driver(Auth::Bearer("sk-1".to_owned())).unwrap();
     let provider = built.provider();
     assert_eq!(
-        provider.generator().accepts(),
+        provider.generator().unwrap().accepts(),
         &[
             ResponsesOptions::ID,
             ImagesOptions::ID,

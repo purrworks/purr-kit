@@ -109,6 +109,7 @@ fn report(label: &str, elapsed: Duration) {
 }
 
 fn main() {
+    let runtime = tokio::runtime::Runtime::new().expect("a benchmark runtime");
     // Bodies cost bytes, and bytes are what a read pays for. Comparing one size at two body lengths
     // says whether reading only the frontmatter would buy anything.
     for body in [400, 100_000] {
@@ -169,7 +170,11 @@ fn main() {
         ] {
             report(
                 &format!("search {label}, {size} skills"),
-                time(50, || directory.search(Query::new(query)).expect("search")),
+                time(50, || {
+                    runtime
+                        .block_on(directory.search(Query::new(query)))
+                        .expect("search")
+                }),
             );
         }
         // The same query twice: the unlimited row pays for cloning every match, this one only for
@@ -177,16 +182,16 @@ fn main() {
         report(
             &format!("search an eighth, limit(5), {size} skills"),
             time(50, || {
-                directory
-                    .search(Query::new("alpha").limit(5))
+                runtime
+                    .block_on(directory.search(Query::new("alpha").limit(5)))
                     .expect("search")
             }),
         );
         report(
             &format!("search with limit(5), {size} skills"),
             time(50, || {
-                directory
-                    .search(Query::new("documents").limit(5))
+                runtime
+                    .block_on(directory.search(Query::new("documents").limit(5)))
                     .expect("search")
             }),
         );

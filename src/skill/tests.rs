@@ -3,6 +3,12 @@
     reason = "a test asserts, so a panic is how it reports the failure"
 )]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+
 use super::*;
 use crate::error::Result;
 use crate::search::Query;
@@ -139,8 +145,9 @@ fn a_resource_stays_inside_the_directory() {
 /// A catalogue that cannot fail, which is what every in-memory one is.
 struct Fixture;
 
+#[async_trait]
 impl SkillIndex for Fixture {
-    fn search(&self, query: Query<'_>) -> Result<Vec<Skill>> {
+    async fn search(&self, query: Query<'_>) -> Result<Vec<Skill>> {
         // Written out on purpose: the crate does not define what "matching" means, so a test that
         // claims to exercise the interface writes the rule it means.
         let text = query.text.to_lowercase();
@@ -174,13 +181,16 @@ impl Fixture {
     }
 }
 
-#[test]
-fn a_catalogue_answers_a_query_and_lists_everything() {
-    let catalogue = Fixture.list().unwrap();
+#[tokio::test]
+async fn a_catalogue_answers_a_query_and_lists_everything() {
+    let catalogue = Fixture.list().await.unwrap();
     assert_eq!(catalogue.len(), 2);
-    assert_eq!(Fixture.search(Query::new("release")).unwrap().len(), 1);
     assert_eq!(
-        Fixture.search(Query::new("house rules")).unwrap()[0]
+        Fixture.search(Query::new("release")).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        Fixture.search(Query::new("house rules")).await.unwrap()[0]
             .name
             .as_str(),
         "review"
@@ -188,38 +198,77 @@ fn a_catalogue_answers_a_query_and_lists_everything() {
     assert!(
         Fixture
             .search(Query::new("nothing matches this"))
+            .await
             .unwrap()
             .is_empty()
     );
     assert!(find(&catalogue, &SkillName::new("release").unwrap()).is_some());
 }
 
-#[test]
-fn an_index_that_cannot_read_says_so_instead_of_returning_nothing() {
+#[tokio::test]
+async fn an_index_that_cannot_read_says_so_instead_of_returning_nothing() {
     // The reason `load` is fallible. A source that swallowed the error would hand back an empty
     // catalogue, and an agent with no skills looks exactly like an agent whose skills failed to mount
     // — while one of those is fine and the other is broken.
     struct Unmounted;
 
+    #[async_trait]
     impl SkillIndex for Unmounted {
-        fn search(&self, _query: Query<'_>) -> Result<Vec<Skill>> {
+        async fn search(&self, _query: Query<'_>) -> Result<Vec<Skill>> {
             Err(crate::error::Error::invalid("the skills root is not mounted").at("root"))
         }
     }
 
-    let error = Unmounted.list().unwrap_err();
+    let error = Unmounted.list().await.unwrap_err();
     assert_eq!(error.field.as_deref(), Some("root"));
 
     // And the empty catalogue stays representable, because it is a different fact.
     struct Empty;
 
+    #[async_trait]
     impl SkillIndex for Empty {
-        fn search(&self, _query: Query<'_>) -> Result<Vec<Skill>> {
+        async fn search(&self, _query: Query<'_>) -> Result<Vec<Skill>> {
             Ok(Vec::new())
         }
     }
 
-    assert!(Empty.list().unwrap().is_empty());
+    assert!(Empty.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_remote_index_awaits_a_delayed_answer_without_blocking_the_executor() {
+    struct Remote;
+
+    #[async_trait]
+    impl SkillIndex for Remote {
+        async fn search(&self, query: Query<'_>) -> Result<Vec<Skill>> {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(match query.text {
+                "" | "review" => vec![skill("review", "/srv/skills/review")],
+                _ => Vec::new(),
+            })
+        }
+    }
+
+    let progressed = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let progressed = Arc::clone(&progressed);
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            progressed.store(true, Ordering::SeqCst);
+        })
+    };
+
+    let hits = Remote.search(Query::new("review")).await.unwrap();
+    assert!(
+        progressed.load(Ordering::SeqCst),
+        "another task ran while the remote index awaited its answer"
+    );
+    watcher.await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name.as_str(), "review");
+
+    assert_eq!(Remote.list().await.unwrap().len(), 1);
 }
 
 #[test]

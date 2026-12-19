@@ -170,6 +170,12 @@ tool/mcp/    transport  服务器在哪，以及这个来源与它保持的那�
 `tool::Progress` 与 `tool::ToolProgressSink` 承载工具运行期间上报的进度：载荷是同步交给 sink 的已有
 `Part`，从不进入消息、`ToolResult` 或模型请求。
 
+`SkillIndex` 与 `ToolIndex` 是异步 seam，好让真正远程的索引等待自己的 I/O；核心不为它们引入
+runtime、线程、后台任务或生产依赖 `tokio`，每个实现自己负责超时与重试。异步 seam 不会让本地快照
+变成异步：`Query`、`Document`、`Bm25`、`Directory::skills` 与 `Live::snapshot` 保持同步，
+`Directory`、`Live` 与 `Lexical` 在已就绪的 future 里同步完成本地工作。`Sources` 按顺序 await
+每个来源，保留先到先得、offset/limit 分页与整次查询失败的语义。
+
 `Capabilities` 把内容形状与任务分开：`inputs` 与 `outputs` 是 `PartKind` 列表，描述调用携带与产出的
 内容，`operations`（`Operation`）才是模型服务的调用种类。一个音频输入的对话模型与一个转写模型可以声明
 相同的 `inputs` 与 `outputs`，只在 `Operation` 上不同；两者之间不做任何推断。空的 `outputs` 不声明任何
@@ -329,6 +335,12 @@ error ← message ← inference ← tool
 个驱动里，理由和它放在 `sandbox` 而不是每个后端里一样：一个忘了问的驱动，和一个问了并通过的驱动，
 从外面看不出区别。
 
+`Provider` 持有可选的 generator、embedder 与 decider 能力，且至少有一个由构造函数指名：
+`Provider::new` 接一个 generator，`Provider::from_embedder` 与 `Provider::from_decider` 构造没有
+生成操作的供应商（`Provider::generator()` 返回 `Option<&dyn Generator>`）。没有 generator 的供应商
+在每一扇生成门上——带不带 operation、整段或流式——都在 `operation` 上报 `Unsupported`；`embed` 与
+`decide` 不需要占位 generator，Router 的目标也可以只指向 embedder 或 decider。
+
 一次调用指定的模型是调用的参数，而不是请求结构里的字段：`Provider::generate`、`generate_stream`、
 `embed` 与 `decide`，以及它们背后的 trait，都在请求旁边接收一个 `&ModelRef`。同一份对话因此可以不改请求
 就发给第二个模型，驱动检查的是传进来的参数属于哪个供应商，而不是从请求结构里读字段。这里没有配置里的
@@ -356,11 +368,11 @@ token，也不解析或下载 URL 来测量字节数；`max_input_bytes` 是调�
 
 一直存在的，就这三个：
 
-| crate         | 为什么                                                                                                                                              |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `serde`       | 凡是要传输的形状都得能编码。                                                                                                                        |
-| `serde_json`  | `ToolArguments` 要保留模型发来的字节。                                                                                                              |
-| `async-trait` | 在固定的工具链上，trait 里的 `async fn` 不是对象安全的，而 `Provider` 必须持有 `dyn Generator`；替代方案是在每个驱动里手写 `Pin<Box<dyn Future>>`。 |
+| crate         | 为什么                                                                                                                                                                                         |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serde`       | 凡是要传输的形状都得能编码。                                                                                                                                                                   |
+| `serde_json`  | `ToolArguments` 要保留模型发来的字节。                                                                                                                                                         |
+| `async-trait` | 在固定的工具链上，trait 里的 `async fn` 不是对象安全的，而 `Provider`、`SkillIndex` 与 `ToolIndex` 持有 boxed 或动态的 trait 值；替代方案是在每个驱动和索引实现里手写 `Pin<Box<dyn Future>>`。 |
 
 实现自己的依赖单独一行，藏在 feature 后面；`dep:` 让没启用的实现根本不在依赖图里。
 

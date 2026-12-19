@@ -115,11 +115,14 @@ is published immediately and is not read by a refresh, so a local tool whose def
 dynamically is not reported as `changed`.
 
 A catalogue that outgrows a prompt has to be searchable, and `ToolIndex` is the seam: `search` takes a
-`Query` and the definitions, and answers with names. What matching means is the implementation's
+`Query` and the definitions, and answers with names. `search` is async so a remote index can await its
+own I/O; an implementation owns its timeouts and retries, and the trait creates no runtime, thread or
+background task. What matching means is the implementation's
 decision — a lexical ranker, an embedding store, a hand-written allow-list — for the reason a skill
 catalogue's is: two stores answering one question under one trait must not each claim to be the answer.
 The crate ships one, `Lexical`: Okapi BM25 over the name and the description, rebuilt from the slice it
-is handed on every call. It holds nothing, so it adds no staleness of its own — an answer is a pure
+is handed on every call. Its `search` performs no I/O and ranks synchronously from the slice it was
+handed, wrapped in a ready future; `Query`, `Document` and `Bm25` stay synchronous. It holds nothing, so it adds no staleness of its own — an answer is a pure
 function of the definitions it was given — and equally it cannot tell whether that slice is still the
 one being served; a cache would keep answering with tools that are no longer there, which is the
 failure the snapshot above exists to prevent, and an application that wants one owns its invalidation

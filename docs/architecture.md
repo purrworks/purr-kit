@@ -152,6 +152,14 @@ search       Query · Document · Bm25     a question, a thing to rank, and the 
 payload is an existing `Part` delivered synchronously to a sink, and it never enters a message, a
 `ToolResult` or a model request.
 
+`SkillIndex` and `ToolIndex` are async seams so a genuinely remote index can await its own I/O; the
+core adds no runtime, thread, background task or production `tokio` dependency for them, and each
+implementation owns its timeouts and retries. The asynchronous seam does not make local snapshots
+asynchronous: `Query`, `Document`, `Bm25`, `Directory::skills` and `Live::snapshot` remain
+synchronous, and `Directory`, `Live` and `Lexical` do their local work synchronously in a ready
+future. `Sources` awaits its sources in order, preserving first-source precedence, offset/limit paging
+and whole-query failure.
+
 `Capabilities` keeps content shapes and tasks apart: `inputs` and `outputs` are `PartKind` lists
 naming what a call carries and produces, while `operations` (`Operation`) names the call kinds a
 model serves. An audio-input chat model and a transcription model can declare the same `inputs` and
@@ -449,6 +457,13 @@ means text). The check lives in `Provider` and not in each driver for the reason
 rather than in each backend: a driver that forgot to ask is indistinguishable from one that asked and
 passed.
 
+`Provider` carries optional generator, embedder and decider capabilities, and at least one is named
+by a constructor: `Provider::new` takes a generator, while `Provider::from_embedder` and
+`Provider::from_decider` build a provider with no generation operation (`Provider::generator()`
+returns `Option<&dyn Generator>`). Every generation door on a provider without one — operation-less
+or operation-aware, whole or streamed — fails as `Unsupported` at `operation`, while `embed` and
+`decide` need no placeholder generator and a router target can point at a pure embedder or decider.
+
 The model a call names is an argument of the call, not a field of the request: `Provider::generate`,
 `generate_stream`, `embed` and `decide` — and the traits behind them — take a `&ModelRef` beside the
 request. One conversation can then be sent to a second model without rewriting the request, and a
@@ -481,11 +496,11 @@ tool call, `PartEnd` means its arguments were assembled and validated internally
 
 Always present, and three is the whole list:
 
-| Crate         | Why                                                                                                                                                                     |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `serde`       | Every shape that travels has to be encodable.                                                                                                                           |
-| `serde_json`  | `ToolArguments` keeps the bytes a model sent.                                                                                                                           |
-| `async-trait` | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider` holds a `dyn Generator`; the alternative is `Pin<Box<dyn Future>>` in every driver. |
+| Crate         | Why                                                                                                                                                                                                                                       |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serde`       | Every shape that travels has to be encodable.                                                                                                                                                                                             |
+| `serde_json`  | `ToolArguments` keeps the bytes a model sent.                                                                                                                                                                                             |
+| `async-trait` | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider`, `SkillIndex` and `ToolIndex` hold boxed or dynamic trait values; the alternative is `Pin<Box<dyn Future>>` in every driver and index implementation. |
 
 An implementation that needs a crate adds its own row here, behind a feature, and `dep:` keeps an
 implementation that is not enabled out of the dependency graph entirely.

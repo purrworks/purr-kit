@@ -783,7 +783,10 @@ fn a_debug_form_never_prints_the_key() {
 #[test]
 fn the_provider_declares_the_one_route_this_driver_serves() {
     let provider = driver().provider();
-    assert_eq!(provider.generator().accepts(), &[MessagesOptions::ID]);
+    assert_eq!(
+        provider.generator().unwrap().accepts(),
+        &[MessagesOptions::ID]
+    );
     assert_eq!(MessagesOptions::ID, "anthropic/messages");
 }
 

@@ -161,7 +161,7 @@ fn the_generator_declares_the_generation_operations_and_the_embedder_its_own() {
     let driver = driver("http://127.0.0.1:1/api/v1");
     let provider = driver.provider();
     assert_eq!(
-        provider.generator().accepts(),
+        provider.generator().unwrap().accepts(),
         &[
             "dashscope/generation",
             "dashscope/images",

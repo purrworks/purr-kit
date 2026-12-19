@@ -39,6 +39,26 @@ the last release; the crate version is unchanged until a release cuts it.
   several operations through one combined `accepts` list and option-inferred `generate` body must
   override all three operation-aware methods before routing it: the defaults preserve Chat source
   compatibility but do not make that old multi-route dispatch operation-safe.
+- **Breaking:** `Provider` no longer requires a `Generator`. `Provider::new(generator)` stays the
+  generation constructor, `Provider::from_embedder` and `Provider::from_decider` build providers with
+  no generation operation, and `Provider::generator()` now returns `Option<&dyn Generator>`. A
+  provider without a generator refuses every generation door (`generate`, `generate_stream`,
+  `generate_for`, `generate_stream_for`) as `Unsupported` at `operation`, while `embed` and `decide`
+  work without a placeholder generator and a `Router` target may be a pure embedder or decider.
+  Built-in drivers' `provider()` doors are unchanged. Migration: in driver tests replace
+  `provider.generator().method()` with `provider.generator().unwrap().method()` (or assert
+  `provider.generator().is_none()`), and build an embedding-only or decision-only provider with
+  `Provider::from_embedder(embedder)` or `Provider::from_decider(decider)` instead of writing a
+  placeholder `Generator`.
+- **Breaking:** `SkillIndex::search`, `SkillIndex::list` and `ToolIndex::search` are async through
+  the existing `async-trait` dependency, and `Sources`, `Directory`, `Live` and `Lexical` implement
+  the async signatures. Migration: add `.await` to index calls (for example
+  `index.search(query).await?` and `index.list().await?` from `index.search(query)?` and
+  `index.list()?`), and mark custom implementations with `#[async_trait]` and `async fn search` /
+  `async fn list` signatures returning the same `Result`. `Query`, `Document`, `Bm25`,
+  `Directory::skills` and `Live::snapshot` remain synchronous; remote implementations own their I/O,
+  timeouts and retries, the traits create no runtime, thread or background task, and no production
+  `tokio` dependency is added.
 - **Breaking:** `ProviderOptions` gains a defaulted `requires_hosted_web_search(&self) -> bool`
   method; `Options::requires_hosted_web_search()` returns true when any carried option asks for it,
   and OpenAI `ResponsesOptions` returns true when its hosted tools contain `WebSearch`. The router

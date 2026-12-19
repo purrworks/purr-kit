@@ -17,7 +17,9 @@
 //!
 //! A catalogue too large to render is searched through [`ToolIndex`], which is derived from what the
 //! registry serves rather than held by it: the caller hands [`Registry::definitions`] over, so no cache
-//! here can outlive a refresh nobody told it about.
+//! here can outlive a refresh nobody told it about. The trait is async so a remote store can await its
+//! own I/O; it creates no runtime, thread or background task, and [`Lexical`] ranks a handed-over slice
+//! synchronously.
 //!
 //! One part of a definition is the caller's rather than the tool's: the description a model reads.
 //! [`Described`] wraps a tool and replaces that text, which is how a prompt budget and a retrieval rank
