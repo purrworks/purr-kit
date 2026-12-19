@@ -76,7 +76,7 @@ pub enum RoutingRequest<'a> {
 pub struct ClassificationContext<'a> {
     /// The caller's model hint, as written.
     pub model_hint: &'a str,
-    /// Every registered target, ranked by BM25 score and then registration order.
+    /// Every eligible target, ranked by BM25 score and then registration order.
     pub candidates: &'a [RouteCandidate],
     /// The request this call is routing.
     pub request: RoutingRequest<'a>,

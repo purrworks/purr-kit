@@ -47,9 +47,10 @@
 //! 6. the explicit decision is checked again against the same eligibility constraints, the target's
 //!    declared and the provider's available operation, and operation/output compatibility; the
 //!    lifecycle check reads the dispatch clock again immediately before this revalidation, so a
-//!    target retiring while a classifier or policy runs is refused. An option belonging to the
-//!    selected provider for a different operation is refused as [`ErrorKind::Invalid`] rather than
-//!    silently dropped by projection. A target's `max_output_tokens` ceiling is installed only on a
+//!    target retiring while a classifier or policy runs is refused. For a generation decision, an
+//!    option belonging to the selected provider for a different operation is refused as
+//!    [`ErrorKind::Invalid`] rather than silently dropped by projection. A target's
+//!    `max_output_tokens` ceiling is installed only on a
 //!    selected `Chat` request when the caller left it unset — image, speech and transcription
 //!    request shapes carry no such field — and the options are projected to the selected provider's
 //!    accepted set for the selected operation. Dispatch calls the operation-aware
@@ -255,10 +256,11 @@ impl Router {
     ///
     /// Eligible targets are filtered first, a policy must return a decision naming the operation, and
     /// the selected target is revalidated before it is handed to the chosen provider's
-    /// [`Provider::generate`], whose conversation, shape, option and accounting checks still run.
+    /// [`Provider::generate_for`], whose conversation, shape, option and accounting checks still run.
     /// Every option name is first checked against the eligible targets and the request's options are
-    /// projected to what the selected provider accepts before it sees them; a target's output-token
-    /// ceiling is installed when the caller left `max_output_tokens` unset.
+    /// projected to what the selected provider accepts before it sees them; for a selected `Chat`
+    /// operation, a target's output-token ceiling is installed when the caller left
+    /// `max_output_tokens` unset.
     ///
     /// # Errors
     ///
@@ -294,8 +296,9 @@ impl Router {
     /// The target is selected once before the stream is opened; a stream that runs for many events
     /// never re-runs classification or policy. Every option name is checked against the eligible
     /// targets and the request's options are projected to the selected provider's accepted set before
-    /// the provider is called. The provider's [`Provider::generate_stream`] checks still run and its
-    /// stream validates the assembled answer at the end.
+    /// the provider is called. The provider's [`Provider::generate_stream_for`] checks still run and
+    /// its stream validates the assembled answer at the end. A target's output-token ceiling is
+    /// installed only for a selected `Chat` operation when the caller left it unset.
     ///
     /// # Errors
     ///
@@ -580,11 +583,11 @@ impl Router {
         })
     }
 
-    /// Refuse an option that belongs to the selected provider for another operation.
+    /// Refuse a generation option that belongs to the selected provider for another operation.
     ///
-    /// Another provider's options remain fallback material and are stripped by projection; an option
-    /// this provider itself accepts for a different operation is a contradiction with the selected
-    /// operation and must fail rather than disappear silently.
+    /// Another provider's options remain fallback material and are stripped by projection; for a
+    /// generation call, an option this provider itself accepts for a different operation is a
+    /// contradiction with the selected operation and must fail rather than disappear silently.
     fn validate_selected_options(
         provider: &Provider,
         operation: Operation,

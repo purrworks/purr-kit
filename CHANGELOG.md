@@ -35,7 +35,10 @@ the last release; the crate version is unchanged until a release cuts it.
   generator option list across every generation operation. Existing direct
   `Provider::generate` / `generate_stream` and existing custom `Generator` implementations remain
   compatible wrappers; built-in drivers declare their real operations and validate that
-  operation, route and options agree before any network call.
+  operation, route and options agree before any network call. A legacy custom generator that routes
+  several operations through one combined `accepts` list and option-inferred `generate` body must
+  override all three operation-aware methods before routing it: the defaults preserve Chat source
+  compatibility but do not make that old multi-route dispatch operation-safe.
 - **Breaking:** `ProviderOptions` gains a defaulted `requires_hosted_web_search(&self) -> bool`
   method; `Options::requires_hosted_web_search()` returns true when any carried option asks for it,
   and OpenAI `ResponsesOptions` returns true when its hosted tools contain `WebSearch`. The router
@@ -46,8 +49,9 @@ the last release; the crate version is unchanged until a release cuts it.
   `Capabilities.inputs`, requested generation output kind, measurable `Limits`, provider operation
   availability, options and the hosted-web-search capability required by each candidate's projected
   option set. The classifier and policy see only eligible candidates; option validation and
-  projection count only eligible targets; an option the selected provider accepts only for another
-  operation is refused as `Invalid` rather than projected away; a selected target's
+  projection count only eligible targets; for a generation decision, an option the selected provider
+  accepts only for another operation is refused as `Invalid` rather than projected away; a selected
+  target's
   `max_output_tokens` ceiling is installed only on `Chat` requests (never injected into image,
   speech or transcription request shapes); and explicit policy decisions are revalidated. Generation
   output shapes are checked before candidate filtering, so `File`, `Data`, `ToolCall`, `ToolResult`

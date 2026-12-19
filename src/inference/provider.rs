@@ -71,7 +71,10 @@ pub trait Generator: Send + Sync {
     /// The default serves only [`Operation::Chat`] with [`Generator::accepts`]; a driver that
     /// serves another generation operation overrides this declaration and its operation-aware
     /// methods below. No default claims every generation operation, and no default infers an
-    /// operation from options.
+    /// operation from options. A legacy multi-route generator whose combined `accepts` list and
+    /// `generate` body route by options must override all three operation-aware methods before
+    /// routing it: source compatibility alone does not make its old option-inferred dispatch agree
+    /// with a policy-selected `Chat` operation.
     fn accepts_for(&self, operation: Operation) -> Option<&'static [&'static str]> {
         (operation == Operation::Chat).then(|| self.accepts())
     }
@@ -79,8 +82,10 @@ pub trait Generator: Send + Sync {
     /// One call for one selected generation operation, answered whole.
     ///
     /// The default routes [`Operation::Chat`] to [`Generator::generate`] and refuses every other
-    /// operation as unsupported. Existing drivers keep their operation-less `generate` method as
-    /// the compatibility surface that method serves.
+    /// operation as unsupported. Existing single-operation drivers keep their operation-less
+    /// `generate` method as the compatibility surface that method serves. A legacy multi-route
+    /// driver must override this method rather than letting a selected `Chat` operation reach an
+    /// implementation that still chooses its route from options.
     ///
     /// # Errors
     ///
