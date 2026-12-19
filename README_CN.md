@@ -51,7 +51,7 @@
 
 ```toml
 [dependencies]
-purr-kit = { version = "0.1.0-rc.4", features = ["openai"] }
+purr-kit = { version = "0.1.0", features = ["openai"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -174,7 +174,7 @@ feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也�
 
 ## 状态
 
-`0.1.0-rc.4`，第四个候选版本。`0.1.0` 之前的候选版本可能破坏兼容。从 `0.1.0` 起，`0.1.x`
+`0.1.0`，首个公开版本。`0.1.0` 之前的候选版本可能破坏兼容。从 `0.1.0` 起，`0.1.x`
 内公开 API 与持久化线路形状保持兼容；破坏性变化留到 `0.2.0`，并记录在 changelog。沙箱协议另有
 显式版本，不兼容的两端会被拒绝，而不会被悄悄按另一种含义解释。
 
