@@ -42,8 +42,10 @@
 同一行上刚做过的事，还会让集合在一个键下持有第二个值，而那正是名字要排除的状态。
 
 进程权限刻意由应用定义。沙箱提供管理器 seam，但不提供通用进程 capability：允许工具跑命令的
-应用会包住打算暴露的操作，为这个句柄实现 `Capability`，并负责它的生命周期。这是固定的边界，
-不是推迟交付的内置工具；工具拿不到自己没有声明、调用方也没有授予的进程访问权。
+应用会包住打算暴露的操作，为这个句柄实现 `Capability`，并负责它的生命周期。只有工具声明、
+调用方也提供时，`Binding` 与 `CapSet` 才会交出进程 capability。这不限制应用构造工具时直接放进去的
+状态：`examples/persona` 就刻意构造了一个自己持有 `Sandbox` 的工具，这份权限来自应用构造，而不是
+Registry 授予。
 
 执行工具是应用的事，而 `Registry` 就是应用拿来执行它的东西：单个调用用 `call`，模型一次返回的
 多个调用用 `call_batch`；调用方还想收到工具运行时上报的 part 时，用 `call_with_progress` /
@@ -147,8 +149,9 @@ Model Context Protocol 是一套线协议：问一个服务器它有哪些工具
 
 **调用方可以拥有 HTTP client。** `Mcp::http_with_client(name, url, client)` 使用调用方给出的
 `reqwest::Client`：默认 header 可以携带 Bearer 或其他认证，TLS roots、proxy 与重定向策略也可以
-统一由这个 client 管理。`Mcp::http` 仍用默认 client。两种构造都不会主动连接；来源仍负责超时、
-重连与 session 过期规则，它的 `Debug` 也不会打印 URL 或 client 配置。
+统一由这个 client 管理。调用方构造的 client 若使用 `rustls-no-provider`，必须在第一次 TLS 握手前
+安装 rustls `CryptoProvider`；provider 的选择由应用负责。`Mcp::http` 仍用默认 client。两种构造都
+不会主动连接；来源仍负责超时、重连与 session 过期规则，它的 `Debug` 也不会打印 URL 或 client 配置。
 
 **列举会重连，调用从不重试。** 列举的作用就是再问一次目录，所以它是唯一一个等得起一次握手的操作；
 丢掉的连接在那里被丢掉并被替换，别处都不做这件事。调用不做：工具可能已经改动过状态，所以要不要再跑

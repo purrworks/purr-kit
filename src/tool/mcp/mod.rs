@@ -173,7 +173,9 @@ impl Mcp {
     /// A Streamable HTTP endpoint reached through a caller-owned HTTP client.
     ///
     /// Default headers on `client` can carry a bearer token or other authentication; its TLS roots,
-    /// proxy and redirect policy are likewise the caller's. The source still owns connect and request
+    /// proxy and redirect policy are likewise the caller's. A client built for `rustls-no-provider`
+    /// must have a rustls `CryptoProvider` installed before its first TLS handshake; the application
+    /// owns that provider choice for a caller-built client. The source still owns connect and request
     /// timeouts, reconnects and session-expiry behavior. Construction connects nothing, and neither
     /// the client nor its configuration appears in this source's `Debug` form.
     #[must_use]

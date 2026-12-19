@@ -247,6 +247,10 @@ fn every_quick_start_names_the_manifest_version() {
             document.contains(&dependency),
             "{path}'s quick start does not name crate version {version}"
         );
+        assert!(
+            document.contains(&format!("`{version}`")),
+            "{path}'s status does not name crate version {version}"
+        );
     }
 }
 
@@ -305,6 +309,11 @@ fn every_documented_example_command_names_a_target_the_manifest_has() {
                     "{path} runs `--example {name}` with {flag}, but the target does not require it"
                 );
             }
+            let missing: BTreeSet<String> = declared.difference(&required).cloned().collect();
+            assert!(
+                missing.is_empty(),
+                "{path} runs `--example {name}` without required features {missing:?}"
+            );
         }
     }
     assert!(checked > 6, "checked only {checked} example commands");

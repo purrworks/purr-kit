@@ -184,9 +184,9 @@ between releases are in [CHANGELOG.md](https://github.com/purrworks/purr-kit/blo
 
 ## Status
 
-`0.1.0-rc.4`, the fourth release candidate. Within `0.1.x`, public APIs and persisted wire shapes
-stay compatible; breaking changes wait for `0.2.0` and are recorded in the changelog. The sandbox
-protocol also carries an explicit version, so incompatible peers are refused rather than silently
-reinterpreted.
+`0.1.0-rc.4`, the fourth release candidate. Candidates before `0.1.0` may break compatibility.
+Starting with `0.1.0`, the `0.1.x` line keeps public APIs and persisted wire shapes compatible;
+breaking changes wait for `0.2.0` and are recorded in the changelog. The sandbox protocol also
+carries an explicit version, so incompatible peers are refused rather than silently reinterpreted.
 
 Built by [purrworks](https://github.com/purrworks).

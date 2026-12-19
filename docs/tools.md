@@ -63,9 +63,11 @@ which is the state the name exists to rule out.
 
 Process authority is deliberately application-defined. The sandbox supplies the manager seam but no
 generic process capability: an application that lets a tool run commands wraps the operations it
-intends to expose, implements `Capability` for that handle and owns its lifetime. This is a fixed
-boundary rather than a deferred built-in tool; a tool receives no process access it did not declare
-and its caller did not grant.
+intends to expose, implements `Capability` for that handle and owns its lifetime. `Binding` and
+`CapSet` hand out no process capability unless the tool declares it and the caller provides it. This
+does not constrain state an application builds into a tool itself: `examples/persona` deliberately
+constructs a tool that owns its `Sandbox`, so that authority comes from application construction
+rather than from a Registry grant.
 
 Running tools is the application's job, and `Registry` is what it runs them with: `call` for one
 call, `call_batch` for the calls a model returned together, and `call_with_progress` /
@@ -200,9 +202,11 @@ name that does not exist yet.
 
 **A caller may own the HTTP client.** `Mcp::http_with_client(name, url, client)` uses the supplied
 `reqwest::Client`, so default headers can carry bearer or other authentication and the same client
-can own TLS roots, proxies and redirect policy. `Mcp::http` keeps the default client. Neither form
-connects during construction; the source still owns timeouts, reconnects and session-expiry rules,
-and its `Debug` form never prints the URL or client configuration.
+can own TLS roots, proxies and redirect policy. A caller-built client using `rustls-no-provider` must
+have its rustls `CryptoProvider` installed before the first TLS handshake; the application owns that
+choice. `Mcp::http` keeps the default client. Neither form connects during construction; the source
+still owns timeouts, reconnects and session-expiry rules, and its `Debug` form never prints the URL
+or client configuration.
 
 **A listing reconnects, and a call never retries.** A listing asks for the catalogue again, so it is
 the one operation that can afford a handshake; a connection that has been lost is dropped and replaced

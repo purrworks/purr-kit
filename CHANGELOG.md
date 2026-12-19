@@ -61,10 +61,12 @@ changes.
   boundary, and version-1 peers are refused. Session ownership and reuse checks stay server-side.
 - `WorkspaceId` accepts one RFC-1123 host label. `MediaSource::Inline.bytes` is padded base64 on the
   wire; persisted numeric byte arrays must be re-encoded.
-- `Usage::fold` returns `Result` and refuses incompatible or overflowing prices. Work meters remain
-  unknown unless both sides report them; token and cache overflow is rejected.
+- `Usage::fold` returns `Result` for incompatible or overflowing prices. `Usage::validate` rejects
+  overflowing token/cache totals, while meter accumulation saturates. Work meters remain unknown
+  unless both sides report them.
 - `Resources::max_output_bytes = None` means the 1 MiB default, not unbounded. Session listings hide
-  wrapped launch arguments, and every host repeats `can_enforce` in its own `open`.
+  wrapped launch arguments. In-process hosts repeat `can_enforce` in their own `open`, and a remote
+  endpoint applies the check before opening its side.
 - Router filters exact matches by operation and validates/projects provider options. Lua removes
   protected calls and native string patterns; exhausted instruction budgets stay exhausted.
 

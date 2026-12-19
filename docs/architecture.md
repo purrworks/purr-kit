@@ -578,8 +578,9 @@ the recovery information, and the model reads content rather than status codes.
 
 ## Stability
 
-The `0.1.x` line keeps public APIs source-compatible and persisted shapes readable. Breaking changes
-wait for `0.2.0` and are named in the changelog; a security fix may still refuse input that should
+Starting with `0.1.0`, the `0.1.x` line keeps public APIs source-compatible and persisted shapes
+readable; candidates before `0.1.0` may break. Breaking changes wait for `0.2.0` and are named in the
+changelog; a security fix may still refuse input that should
 never have been accepted. The sandbox protocol has its own explicit version and refuses mismatched
 peers rather than reinterpreting their data. These are compatibility promises, not a claim that the
 crate is frozen: new capabilities and implementations can arrive compatibly in `0.1.x`.
