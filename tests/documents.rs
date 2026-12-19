@@ -27,6 +27,21 @@ fn read(path: &str) -> String {
     std::fs::read_to_string(root().join(path)).unwrap()
 }
 
+/// The package version the quick-start dependency must name.
+fn manifest_version() -> String {
+    for line in read("Cargo.toml").lines() {
+        if let Some(version) = line
+            .trim()
+            .strip_prefix("version = \"")
+            .and_then(|version| version.strip_suffix('"'))
+        {
+            assert!(!version.is_empty(), "Cargo.toml has an empty version");
+            return version.to_owned();
+        }
+    }
+    panic!("Cargo.toml names no package version")
+}
+
 /// The manifest's `[features]`, as feature → the flags it enables.
 fn manifest_features() -> BTreeMap<String, BTreeSet<String>> {
     let source = read("Cargo.toml");
@@ -218,6 +233,27 @@ fn example_targets() -> BTreeMap<String, BTreeSet<String>> {
     targets
 }
 
+#[test]
+fn every_quick_start_names_the_manifest_version() {
+    let version = manifest_version();
+    let dependency = format!("purr-kit = {{ version = \"{version}\"");
+    for path in ["README.md", "README_CN.md"] {
+        let document = read(path);
+        assert!(
+            document.contains("## Quick start") || document.contains("## 快速开始"),
+            "{path} has no quick start"
+        );
+        assert!(
+            document.contains(&dependency),
+            "{path}'s quick start does not name crate version {version}"
+        );
+        assert!(
+            document.contains(&format!("`{version}`")),
+            "{path}'s status does not name crate version {version}"
+        );
+    }
+}
+
 /// Every `cargo run --example <name> [--features …]` a README prints.
 fn documented_commands(path: &str) -> Vec<(String, BTreeSet<String>)> {
     let source = read(path);
@@ -273,6 +309,11 @@ fn every_documented_example_command_names_a_target_the_manifest_has() {
                     "{path} runs `--example {name}` with {flag}, but the target does not require it"
                 );
             }
+            let missing: BTreeSet<String> = declared.difference(&required).cloned().collect();
+            assert!(
+                missing.is_empty(),
+                "{path} runs `--example {name}` without required features {missing:?}"
+            );
         }
     }
     assert!(checked > 6, "checked only {checked} example commands");

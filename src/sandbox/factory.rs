@@ -4,8 +4,10 @@
 //! `SessionSpec` carries no `Confine` and a call cannot ask for a wider one than the manager was
 //! opened to keep. The consequence is the shape of this module: a mechanism is a **factory**, and the
 //! thing it produces is a [`SessionManager`], which is the caller's handle — the caller opens it,
-//! holds it, and closes it. No tool-facing view of a manager exists yet: narrowing one for a tool is
-//! part of the capability design, which is still open.
+//! holds it, and closes it. The crate deliberately ships no generic process capability for a tool:
+//! the application defines the capability, narrows the operations it exposes and owns the manager's
+//! lifetime. A capability-based tool receives no process capability by default; a tool constructed
+//! with its own sandbox holds authority the application gave it directly.
 
 use std::sync::Arc;
 
@@ -25,9 +27,9 @@ pub trait Backend: Send + Sync {
 
     /// Open a session manager confined to `confine`.
     ///
-    /// A shipped host checks [`Enforcement::can_enforce`](crate::sandbox::Enforcement::can_enforce)
-    /// here as well as in [`Sandbox::open`], so calling this method directly cannot open a boundary
-    /// the mechanism cannot keep.
+    /// The in-process hosts check [`Enforcement::can_enforce`](crate::sandbox::Enforcement::can_enforce)
+    /// here as well as in [`Sandbox::open`], so calling them directly cannot open a boundary they
+    /// cannot keep. A remote host's endpoint applies the same check before opening the far side.
     ///
     /// # Errors
     ///
@@ -56,9 +58,9 @@ impl<B: Backend> Sandbox<B> {
 
     /// Open a live boundary, after checking that this backend can keep it.
     ///
-    /// The check runs here before anything is created, and the shipped hosts repeat it inside their
-    /// own [`Backend::open`], because a direct call must not be able to open a boundary that quietly
-    /// enforces less than it says.
+    /// The check runs here before anything is created. In-process hosts repeat it inside their own
+    /// [`Backend::open`], while a remote endpoint checks before opening its side, because a direct
+    /// call must not be able to open a boundary that quietly enforces less than it says.
     ///
     /// # Errors
     ///

@@ -58,8 +58,11 @@ pub(super) enum Target {
     Command(Mutex<Box<Command>>),
     /// Two streams, which the first connection attempt consumes.
     Streams(Streams),
-    /// A Streamable HTTP endpoint.
-    Http(String),
+    /// A Streamable HTTP endpoint, with an optional caller-owned client.
+    Http {
+        url: String,
+        client: Option<reqwest::Client>,
+    },
 }
 
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
@@ -202,7 +205,7 @@ impl Target {
         match self {
             Self::Command(_) => "child",
             Self::Streams(_) => "streams",
-            Self::Http(_) => "http",
+            Self::Http { .. } => "http",
         }
     }
 
@@ -270,12 +273,20 @@ impl Target {
                     .map_err(|error| error::connect(name, &error))?;
                 Ok(finish(service, None).await)
             }
-            Self::Http(url) => {
-                install_provider();
+            Self::Http { url, client } => {
                 let config = StreamableHttpClientTransportConfig::with_uri(url.clone())
                     .reinit_on_expired_session(false);
+                let transport = match client {
+                    Some(client) => {
+                        StreamableHttpClientTransport::with_client(client.clone(), config)
+                    }
+                    None => {
+                        install_provider();
+                        StreamableHttpClientTransport::from_config(config)
+                    }
+                };
                 let service = Handler::new()
-                    .serve(StreamableHttpClientTransport::from_config(config))
+                    .serve(transport)
                     .await
                     .map_err(|error| error::connect(name, &error))?;
                 Ok(finish(service, None).await)

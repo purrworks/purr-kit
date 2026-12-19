@@ -317,6 +317,8 @@ fn pair(
 enum GateMode {
     /// Let the request reach the MCP server.
     Pass,
+    /// Let only one static bearer token reach the MCP server.
+    RequireBearer(&'static str),
     /// Refuse every POST with HTTP 401, with or without a challenge header.
     Unauthorized { challenge: bool },
     /// Refuse every POST with HTTP 403, with or without a challenge header.
@@ -361,6 +363,18 @@ async fn gate_middleware(
     }
     let refusal = match gate.current() {
         GateMode::Pass => return next.run(request).await,
+        GateMode::RequireBearer(expected) => {
+            let expected = format!("Bearer {expected}");
+            if request
+                .headers()
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value == expected)
+            {
+                return next.run(request).await;
+            }
+            Some((StatusCode::UNAUTHORIZED, false, ""))
+        }
         GateMode::Unauthorized { challenge } => {
             Some((StatusCode::UNAUTHORIZED, challenge, "Bearer realm=\"test\""))
         }
@@ -2027,6 +2041,38 @@ async fn an_http_auth_refusal_is_denied_with_or_without_a_challenge() {
         assert!(error.message.contains("served"), "{error:?}");
         endpoint.stop().await;
     }
+}
+
+#[tokio::test]
+async fn a_caller_owned_http_client_carries_authentication_without_leaking_it() {
+    const SECRET: &str = "sk-test-CUSTOM-CLIENT-SECRET";
+    let endpoint = serve_gated(0, Server::new(), Gate::new(GateMode::RequireBearer(SECRET))).await;
+
+    let refused = Mcp::http("default-client", endpoint.url.clone());
+    assert_eq!(listing_error(&refused).await.kind, ErrorKind::Denied);
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {SECRET}")).unwrap(),
+    );
+    let client = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    let source = Mcp::http_with_client("authenticated", endpoint.url.clone(), client);
+    assert!(!format!("{source:?}").contains(SECRET));
+
+    let tools = source.list().await.unwrap();
+    let echo = tools
+        .iter()
+        .find(|tool| tool.definition().name.as_str() == "echo")
+        .unwrap();
+    assert_eq!(
+        call_with(echo, r#"{"text":"client"}"#).await.unwrap(),
+        Content::text("client")
+    );
+    endpoint.stop().await;
 }
 
 #[tokio::test]

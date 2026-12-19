@@ -57,10 +57,34 @@ fn a_capability_report_round_trips() {
         features: crate::sandbox::SessionFeatures {
             tty: false,
             signal: true,
-            events: false,
         },
     };
     assert_eq!(round(&report), report);
+}
+
+#[test]
+fn a_capability_report_tolerates_legacy_events_and_absent_features() {
+    let legacy: CapabilityReport = serde_json::from_value(serde_json::json!({
+        "protocol": PROTOCOL_VERSION,
+        "host": "legacy",
+        "enforcement": {},
+        "features": { "tty": true, "signal": true, "events": true }
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy.features,
+        crate::sandbox::SessionFeatures {
+            tty: true,
+            signal: true,
+        }
+    );
+
+    let minimal: CapabilityReport = serde_json::from_value(serde_json::json!({
+        "protocol": PROTOCOL_VERSION,
+        "host": "minimal"
+    }))
+    .unwrap();
+    assert_eq!(minimal.features, crate::sandbox::SessionFeatures::default());
 }
 
 #[test]

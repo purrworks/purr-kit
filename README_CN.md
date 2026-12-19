@@ -31,7 +31,7 @@
 | `sandbox-seatbelt` | 由 `sandbox-exec` 执行的 macOS Seatbelt 策略      | 一个宿主：把 `(deny default)` 加读写子路径交给 `sandbox-exec`，并让同一个代理走一个环回端口和每个边界自己抽的令牌                                                                                             |
 | `sandbox-remote`   | 一条连到替边界作答的端点的连接                    | 远端这一对的客户端那一半：`Backend`、`SessionManager` 与 `Session`，工作是连接另一头的请求                                                                                                                    |
 | `sandbox-serve`    | 一条被接受的字节流，在上面回答 HTTP/1.1           | 远端这一对的服务端那一半：`sandbox::serve::Endpoint`，一个 `Sandbox` 回答的那些路由，每条连接为一种 `Identity` 作答                                                                                           |
-| `mcp`              | 一个 MCP 服务器：子进程、一对流或 Streamable HTTP | `tool::Mcp`：一个服务器的工具作为 `Source`；结果逐块映射，或者拒绝                                                                                                                                            |
+| `mcp`              | 一个 MCP 服务器：子进程、一对流或 Streamable HTTP | `tool::Mcp`：一个服务器的工具作为 `Source`；结果逐块映射，或者拒绝；`http_with_client` 接受调用方自己的 `reqwest::Client`，用于认证、TLS 与 proxy 配置                                                        |
 | `tracing`          | `tracing` crate，订阅者留给应用                   | 这个 crate 对自己工作发出的事件：时长、线上过了什么、派发之前做的决定，以及安静地成功了的工作                                                                                                                 |
 
 一个 feature 就是一个你亲手写下的名字：`default = []` 意味着核心只需要三个依赖，而没写下的实现
@@ -44,6 +44,48 @@
 `sandbox-serve` 是端点那一半，不是宿主：它编译的是 `sandbox-remote` 连过去的那台 HTTP/1.1
 服务器，所以只调模型的构建不会背上一个服务器。`tracing` 不启用任何实现；它打开这个 crate
 对自己工作发出的事件，没有它时不发事件、不对字段求值，也不为它们读时钟。
+
+## 快速开始
+
+加入 crate、一个实现 feature，以及应用自己选择的运行时：
+
+```toml
+[dependencies]
+purr-kit = { version = "0.1.0-rc.4", features = ["openai"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+下面是一次完整的模型调用，密钥从 `OPENAI_API_KEY` 读取。其他 driver 也返回同一个 `Provider`
+入口；对话以及之后的工具往返仍由应用自己拥有。
+
+```rust
+use purr_kit::inference::driver::openai::{Auth, Config, Driver, Extra};
+use purr_kit::inference::{ModelRef, ModelRequest};
+use purr_kit::Message;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = Driver::new(Config::new(
+        Auth::Bearer(std::env::var("OPENAI_API_KEY")?),
+        Extra::default(),
+    ))?;
+    let response = driver
+        .provider()
+        .generate(
+            &ModelRef::new("openai/gpt-5")?,
+            ModelRequest {
+                messages: vec![Message::user("Say hello in one sentence.")].into(),
+                ..ModelRequest::default()
+            },
+        )
+        .await?;
+    println!("{}", response.message.content.as_text());
+    Ok(())
+}
+```
+
+能力受限的工具见 `examples/tools`，operation-aware 路由见 `examples/router`，应用自己拥有的
+Agent loop 见 `examples/persona`。技能与沙箱示例列在下方。
 
 ## 模块
 
@@ -132,7 +174,8 @@ feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也�
 
 ## 状态
 
-`0.1.0-rc.4`，第四个候选版本。在 `0.1.0` 之前，模块名与形状仍可能变动；在单个 crate 里移动类型
-只是重新导出。
+`0.1.0-rc.4`，第四个候选版本。`0.1.0` 之前的候选版本可能破坏兼容。从 `0.1.0` 起，`0.1.x`
+内公开 API 与持久化线路形状保持兼容；破坏性变化留到 `0.2.0`，并记录在 changelog。沙箱协议另有
+显式版本，不兼容的两端会被拒绝，而不会被悄悄按另一种含义解释。
 
 由 [purrworks](https://github.com/purrworks) 构建。

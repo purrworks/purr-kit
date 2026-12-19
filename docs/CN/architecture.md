@@ -47,7 +47,7 @@ dashscope = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:re
 # 第四个驱动出于同样的理由指名同一批 crate，加的是这家供应商的媒体面：
 # H3 图像生成与编辑，以及 T2A 语音，整段或流式。
 minimax = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
-mcp = ["dep:base64", "dep:rmcp", "dep:rustls", "dep:tokio", "rmcp/client", "rmcp/reqwest-tls-no-provider", "rmcp/transport-child-process", "rmcp/transport-streamable-http-client-reqwest"]
+mcp = ["dep:base64", "dep:reqwest", "dep:rmcp", "dep:rustls", "dep:tokio", "rmcp/client", "rmcp/reqwest-tls-no-provider", "rmcp/transport-child-process", "rmcp/transport-streamable-http-client-reqwest"]
 tracing = ["dep:tracing"]
 ```
 
@@ -443,5 +443,7 @@ macOS 上编译，它把边界交给 `sandbox-exec` 和一份由边界生成的�
 
 ## 稳定性
 
-早期。模块名与形状仍可能变动，在单个 crate 里移动类型只是重新导出。最不容易变的是
-seam：一次模型调用、一次工具调用、一个边界。
+从 `0.1.0` 起，`0.1.x` 内公开 API 保持源码兼容，持久化形状保持可读；此前的候选版本可能破坏
+兼容。破坏性变化留到 `0.2.0` 并在 changelog 中明确写出。安全修复仍可以拒绝本来就不该接受的输入。沙箱协议有独立的显式版本，会拒绝版本
+不匹配的两端，而不是重新解释它们的数据。这些是兼容承诺，不代表 crate 冻结：新能力与新实现仍可以
+以兼容方式进入 `0.1.x`。

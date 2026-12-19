@@ -30,20 +30,23 @@ otherwise repeat.
 
 A `Session` owns one process: its output cursor, its exit, and the handle that ends
 it. The `SessionManager` is the caller's own handle: the caller opens it, holds it,
-and closes it when the boundary is done. There is no tool-facing view of a manager
-yet — no narrowed handle that offers only "start" — because a narrowed handle is a
-capability, and purr-kit does not ship one until the handle it hands out is one that
-stays closed. So a tool cannot reach a process at all for now.
+and closes it when the boundary is done. purr-kit deliberately ships no generic process
+capability: an application defines the capability a tool may receive, narrows the manager to the
+operations it intends to expose and owns its lifetime. `Binding` grants no process capability by
+default; an application can expose exactly the authority it intends through the existing
+`Capability` seam. An application-constructed tool can also own a `Sandbox` directly, as
+`examples/persona` demonstrates, and then the application rather than the Registry is responsible
+for that authority.
 
 A backend serves one confinement at a time and reports what it can enforce.
 `Sandbox::open` checks the confinement against that report before it opens
 anything, so a boundary the mechanism cannot keep is refused up front rather than
 downgraded behind the caller's back: a policy that is quietly ignored looks exactly
-like one that is enforced. Each shipped host repeats the same `can_enforce` check
-inside its own `Backend::open` before it probes a binary or creates a manager, so a
-caller holding a concrete host and calling `open` directly cannot bypass the gate
-either; a mechanism that forgot to ask would be indistinguishable from one that
-asked and passed.
+like one that is enforced. Each in-process host repeats the same `can_enforce` check
+inside its own `Backend::open` before it probes a binary or creates a manager. A
+remote host relies on its endpoint's `Sandbox::open` to apply the same check before
+opening the far side, so a conforming endpoint cannot be bypassed into a weaker
+boundary either.
 
 Four hosts ship, and what each declares is the point of it. The table below has three rows because
 the fourth, `remote`, declares nothing of its own: its column is whatever the endpoint it connected
