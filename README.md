@@ -54,7 +54,7 @@ Add the crate, one implementation feature and the runtime your application uses:
 
 ```toml
 [dependencies]
-purr-kit = { version = "0.1.0-rc.4", features = ["openai"] }
+purr-kit = { version = "0.1.0", features = ["openai"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -184,7 +184,7 @@ between releases are in [CHANGELOG.md](https://github.com/purrworks/purr-kit/blo
 
 ## Status
 
-`0.1.0-rc.4`, the fourth release candidate. Candidates before `0.1.0` may break compatibility.
+`0.1.0`, the first public release. Candidates before `0.1.0` may break compatibility.
 Starting with `0.1.0`, the `0.1.x` line keeps public APIs and persisted wire shapes compatible;
 breaking changes wait for `0.2.0` and are recorded in the changelog. The sandbox protocol also
 carries an explicit version, so incompatible peers are refused rather than silently reinterpreted.

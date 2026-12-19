@@ -3,9 +3,10 @@
 One section per release, newest first. Entries record caller-visible changes and migration, not every
 commit or implementation detail.
 
-## Unreleased
+## 0.1.0 - 2026-12-19
 
-**Upgrading from `0.1.0-rc.4`.** These breaking changes prepare the first `0.1.0` release.
+**Upgrading from `0.1.0-rc.4`.** The first public `0.1.0` release contains breaking API and
+behavior changes; the migration steps are collected below.
 
 ### Changed
 
