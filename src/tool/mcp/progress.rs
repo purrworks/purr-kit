@@ -82,8 +82,8 @@ impl ProgressHub {
         }
     }
 
-    /// Subscribe to one token's notifications, returning any notifications that arrived before the
-    /// subscription was registered in order ahead of the live channel.
+    /// Subscribe to one token's notifications, returning pending notifications in their buffered
+    /// order ahead of live-channel values.
     pub(super) fn subscribe(&self, token: ProgressToken) -> ProgressSubscription {
         let (sender, receiver) = mpsc::channel(BUFFER_LIMIT);
         let mut hub = self.lock();
