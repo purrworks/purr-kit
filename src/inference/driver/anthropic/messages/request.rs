@@ -15,7 +15,10 @@ use super::options::{
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::anthropic::config::Config;
 use crate::inference::{CacheTtl, Field, ModelRef, ModelRequest, ProviderOptions, Warning};
-use crate::message::{MediaSource, Message, Part, PartKind, Role, ToolCall, ToolDefinition};
+use crate::message::{
+    Citation, CitationLocation, MediaSource, Message, Part, PartKind, Role, ToolCall,
+    ToolDefinition,
+};
 
 /// What `max_tokens` becomes when the caller set no ceiling.
 ///
@@ -119,18 +122,33 @@ pub(crate) fn build(
     if let Some(instructions) = &request.instructions {
         // The field takes prose. Anything richer belongs in the conversation, and a dropped image
         // would be a silent change to what the model was told.
-        if let Some(part) = instructions
-            .0
-            .iter()
-            .find(|part| !matches!(part, Part::Text { .. }))
-        {
-            return Err(Error::unsupported(format!(
-                "the system field on this wire is prose, not a {:?} part",
-                part.kind()
-            ))
-            .at("instructions"));
+        let mut text = String::new();
+        for (index, part) in instructions.0.iter().enumerate() {
+            let Part::Text {
+                text: fragment,
+                citations,
+                ..
+            } = part
+            else {
+                return Err(Error::unsupported(format!(
+                    "the system field on this wire is prose, not a {:?} part",
+                    part.kind()
+                ))
+                .at("instructions"));
+            };
+            if !citations.is_empty() {
+                warnings.push(Warning {
+                    field: Field::Messages,
+                    code: "citations_not_replayable".to_owned(),
+                    message: format!(
+                        "instructions[{index}] carries {} citation(s) that this wire's system field \
+                         has no citations field to replay, so only its text was sent",
+                        citations.len()
+                    ),
+                });
+            }
+            text.push_str(fragment);
         }
-        let text = instructions.as_text();
         if !text.is_empty() {
             body.insert("system".to_owned(), json!(text));
         }
@@ -492,10 +510,12 @@ fn block(
     warnings: &mut Vec<Warning>,
 ) -> Result<Option<Value>> {
     let block = match part {
-        Part::Text { text } => text_block(text),
+        Part::Text {
+            text, citations, ..
+        } => text_block(text, citations, at, vendor, warnings),
         // The wire has no field for a JSON value, and a serialised one is what a model reads: the
         // shape goes with the text rather than being flattened away.
-        Part::Data { value, .. } => text_block(&value.to_string()),
+        Part::Data { value, .. } => text_block(&value.to_string(), &[], at, vendor, warnings),
         Part::Image { source } if role == Role::User => image_block(source),
         Part::File { source, name } if role == Role::User => {
             document_block(source, name.as_deref(), at)?
@@ -563,9 +583,117 @@ fn block(
     Ok(Some(block))
 }
 
-/// One text block.
-fn text_block(text: &str) -> Value {
-    json!({"type": "text", "text": text})
+/// One text block, with the citations this wire can replay.
+///
+/// A citation whose source names another vendor, or that lacks a field this wire requires, is
+/// skipped and counted rather than fabricated; one warning per part carries the count. The answer-side
+/// `span` and transcription `transcript` have no field here and are silently omitted.
+fn text_block(
+    text: &str,
+    citations: &[Citation],
+    at: &str,
+    vendor: &str,
+    warnings: &mut Vec<Warning>,
+) -> Value {
+    let mut block = Map::new();
+    block.insert("type".to_owned(), json!("text"));
+    block.insert("text".to_owned(), json!(text));
+    let mut replayed = Vec::with_capacity(citations.len());
+    let mut skipped = 0usize;
+    for citation in citations {
+        match replay_citation(citation, vendor) {
+            Some(value) => replayed.push(value),
+            None => skipped += 1,
+        }
+    }
+    if !replayed.is_empty() {
+        block.insert("citations".to_owned(), Value::Array(replayed));
+    }
+    if skipped > 0 {
+        warnings.push(Warning {
+            field: Field::Messages,
+            code: "citations_not_replayable".to_owned(),
+            message: format!(
+                "{at} skipped {skipped} of {} citation(s) that this wire cannot replay",
+                citations.len()
+            ),
+        });
+    }
+    Value::Object(block)
+}
+
+/// One citation in the shape this wire reads back, or `None` when it cannot be replayed.
+fn replay_citation(citation: &Citation, vendor: &str) -> Option<Value> {
+    if let Some(source) = citation.source.as_deref()
+        && source != vendor
+    {
+        return None;
+    }
+    match &citation.location {
+        // The whole object was kept precisely so a same-vendor replay could send it back unchanged.
+        CitationLocation::Unknown { raw, .. } => Some(raw.clone()),
+        CitationLocation::DocumentChars {
+            document_index,
+            document_title,
+            file_id,
+            start_char_index,
+            end_char_index,
+        } => {
+            let cited_text = citation.cited_text.as_deref()?;
+            let mut block = Map::new();
+            block.insert("type".to_owned(), json!("char_location"));
+            block.insert("cited_text".to_owned(), json!(cited_text));
+            block.insert("document_index".to_owned(), json!(document_index));
+            if let Some(title) = document_title {
+                block.insert("document_title".to_owned(), json!(title));
+            }
+            if let Some(file_id) = file_id {
+                block.insert("file_id".to_owned(), json!(file_id));
+            }
+            block.insert("start_char_index".to_owned(), json!(start_char_index));
+            block.insert("end_char_index".to_owned(), json!(end_char_index));
+            Some(Value::Object(block))
+        }
+        CitationLocation::DocumentPages {
+            document_index,
+            document_title,
+            file_id,
+            start_page_number,
+            end_page_number,
+        } => {
+            let cited_text = citation.cited_text.as_deref()?;
+            let mut block = Map::new();
+            block.insert("type".to_owned(), json!("page_location"));
+            block.insert("cited_text".to_owned(), json!(cited_text));
+            block.insert("document_index".to_owned(), json!(document_index));
+            if let Some(title) = document_title {
+                block.insert("document_title".to_owned(), json!(title));
+            }
+            if let Some(file_id) = file_id {
+                block.insert("file_id".to_owned(), json!(file_id));
+            }
+            block.insert("start_page_number".to_owned(), json!(start_page_number));
+            block.insert("end_page_number".to_owned(), json!(end_page_number));
+            Some(Value::Object(block))
+        }
+        CitationLocation::Url {
+            url,
+            title,
+            encrypted_index,
+        } => {
+            let cited_text = citation.cited_text.as_deref()?;
+            let encrypted_index = encrypted_index.as_deref()?;
+            let mut block = Map::new();
+            block.insert("type".to_owned(), json!("web_search_result_location"));
+            block.insert("cited_text".to_owned(), json!(cited_text));
+            block.insert("url".to_owned(), json!(url));
+            if let Some(title) = title {
+                block.insert("title".to_owned(), json!(title));
+            }
+            block.insert("encrypted_index".to_owned(), json!(encrypted_index));
+            Some(Value::Object(block))
+        }
+    }
 }
 
 /// One image block.

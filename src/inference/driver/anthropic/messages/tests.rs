@@ -8,6 +8,7 @@
     reason = "a test asserts, so a panic is how it reports the failure"
 )]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -19,10 +20,10 @@ use super::super::{
 use super::request::build;
 use super::response::parse;
 use crate::error::ErrorKind;
-use crate::inference::{CacheTtl, FinishReason, ModelRef, ModelRequest, ProviderOptions};
+use crate::inference::{CacheTtl, Field, FinishReason, ModelRef, ModelRequest, ProviderOptions};
 use crate::message::{
-    Content, MediaSource, Message, Part, PartKind, Role, ToolArguments, ToolCall, ToolName,
-    ToolResult,
+    Citation, CitationLocation, Content, MediaSource, Message, Part, PartKind, Role, TextRange,
+    TimedSpan, ToolArguments, ToolCall, ToolName, ToolResult, TranscriptMeta,
 };
 
 fn config() -> Config {
@@ -68,6 +69,48 @@ fn call(id: &str, arguments: &str) -> ToolCall {
 fn result(id: &str, text: &str) -> Part {
     Part::ToolResult {
         result: ToolResult::ok(id, Content::text(text)),
+    }
+}
+
+fn transcribed_text(text: &str) -> Part {
+    Part::Text {
+        text: text.to_owned(),
+        citations: Vec::new(),
+        transcript: Some(TranscriptMeta {
+            language: Some("transcript-language-sentinel".to_owned()),
+            emotion: Some("transcript-emotion-sentinel".to_owned()),
+            segments: Some(vec![TimedSpan {
+                text: "transcript-segment-sentinel".to_owned(),
+                start_millis: Some(0.0),
+                end_millis: Some(250.0),
+                text_start: Some(0),
+                text_end: Some(26),
+                words: None,
+                additional_fields: BTreeMap::from([(
+                    "segment_extra".to_owned(),
+                    json!("transcript-segment-extra-sentinel"),
+                )]),
+            }]),
+            words: Some(vec![TimedSpan {
+                text: "transcript-word-sentinel".to_owned(),
+                start_millis: Some(10.0),
+                end_millis: Some(20.0),
+                text_start: Some(0),
+                text_end: Some(22),
+                words: None,
+                additional_fields: BTreeMap::from([(
+                    "word_extra".to_owned(),
+                    json!("transcript-word-extra-sentinel"),
+                )]),
+            }]),
+            additional_annotations: vec![json!({
+                "type": "transcript-annotation-sentinel"
+            })],
+            additional_fields: BTreeMap::from([(
+                "task".to_owned(),
+                json!("transcript-field-sentinel"),
+            )]),
+        }),
     }
 }
 
@@ -154,6 +197,55 @@ fn a_tool_result_travels_in_a_user_message_not_a_tool_role() {
     // The content is the blocks a result carries, so a picture in one is carried rather than
     // flattened into prose.
     assert_eq!(messages[2]["content"][0]["content"][0]["text"], "done");
+}
+
+#[test]
+fn an_mcp_style_tool_result_body_is_text_then_image_block() {
+    // The MCP adapter turns a text block and an inline image blob into exactly this content, in
+    // that order; the offline body must carry both blocks rather than flatten the image into prose.
+    let body = body(&request(vec![
+        Message::user("run the tool"),
+        assistant([Part::ToolCall {
+            call: call("toolu_1", "{}"),
+        }]),
+        tool([Part::ToolResult {
+            result: ToolResult::ok(
+                "toolu_1",
+                Content::new([
+                    Part::Text {
+                        text: "Here is the screenshot".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
+                    },
+                    Part::Image {
+                        source: MediaSource::Inline {
+                            media_type: "image/png".to_owned(),
+                            bytes: b"hello".to_vec(),
+                        },
+                    },
+                ]),
+            ),
+        }]),
+    ]));
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages[2]["role"], "user");
+    let result = &messages[2]["content"][0];
+    assert_eq!(result["type"], "tool_result");
+    assert_eq!(result["tool_use_id"], "toolu_1");
+    assert_eq!(
+        result["content"],
+        json!([
+            {"type": "text", "text": "Here is the screenshot"},
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "aGVsbG8="
+                }
+            },
+        ])
+    );
 }
 
 #[test]
@@ -289,6 +381,8 @@ fn reasoning_from_another_vendor_is_not_replayed() {
                     },
                     Part::Text {
                         text: "answer".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
                     },
                 ]),
             ]),
@@ -453,6 +547,7 @@ fn a_video_or_audio_part_is_refused_by_its_coordinate() {
             },
             format: None,
             duration_millis: None,
+            subtitles: None,
         },
     ] {
         let kind = part.kind();
@@ -816,6 +911,409 @@ fn a_streaming_call_asks_for_a_stream_and_a_whole_one_does_not() {
     assert_eq!(streaming.warnings.len(), whole.warnings.len());
 }
 
+#[test]
+fn anthropic_replays_citations_on_the_text_block() {
+    // Same-vendor and vendor-neutral citations travel back in the wire's own three shapes, and an
+    // unknown object replays its raw JSON; span and transcript have no field and are omitted.
+    let request = request(vec![
+        Message::user("hi"),
+        assistant([Part::Text {
+            text: "the answer".to_owned(),
+            citations: vec![
+                Citation {
+                    span: Some(TextRange { start: 0, end: 3 }),
+                    cited_text: Some("blue".to_owned()),
+                    location: CitationLocation::DocumentChars {
+                        document_index: 0,
+                        document_title: None,
+                        file_id: None,
+                        start_char_index: 0,
+                        end_char_index: 4,
+                    },
+                    source: Some("anthropic".to_owned()),
+                },
+                Citation {
+                    span: None,
+                    cited_text: Some("sky".to_owned()),
+                    location: CitationLocation::DocumentPages {
+                        document_index: 1,
+                        document_title: Some("Report".to_owned()),
+                        file_id: Some("file-2".to_owned()),
+                        start_page_number: 2,
+                        end_page_number: 4,
+                    },
+                    source: None,
+                },
+                Citation {
+                    span: None,
+                    cited_text: Some("cloud".to_owned()),
+                    location: CitationLocation::Url {
+                        url: "https://example.com".to_owned(),
+                        title: Some("Example".to_owned()),
+                        encrypted_index: Some("enc_1".to_owned()),
+                    },
+                    source: Some("anthropic".to_owned()),
+                },
+                Citation {
+                    span: None,
+                    cited_text: None,
+                    location: CitationLocation::Unknown {
+                        wire_type: Some("content_block_location".to_owned()),
+                        raw: json!({
+                            "type": "content_block_location",
+                            "cited_text": "x",
+                            "document_index": 0,
+                            "start_block_index": 1,
+                            "end_block_index": 3
+                        }),
+                    },
+                    source: None,
+                },
+            ],
+            transcript: Some(TranscriptMeta {
+                language: Some("en".to_owned()),
+                ..TranscriptMeta::default()
+            }),
+        }]),
+    ]);
+    let prepared = build(&requested(), &request, &config(), false).unwrap();
+    assert!(prepared.warnings.is_empty());
+    let block = &prepared.body["messages"][1]["content"][0];
+    assert_eq!(block["type"], "text");
+    assert_eq!(block["text"], "the answer");
+    assert_eq!(
+        block["citations"],
+        json!([
+            {
+                "type": "char_location",
+                "cited_text": "blue",
+                "document_index": 0,
+                "start_char_index": 0,
+                "end_char_index": 4
+            },
+            {
+                "type": "page_location",
+                "cited_text": "sky",
+                "document_index": 1,
+                "document_title": "Report",
+                "file_id": "file-2",
+                "start_page_number": 2,
+                "end_page_number": 4
+            },
+            {
+                "type": "web_search_result_location",
+                "cited_text": "cloud",
+                "url": "https://example.com",
+                "title": "Example",
+                "encrypted_index": "enc_1"
+            },
+            {
+                "type": "content_block_location",
+                "cited_text": "x",
+                "document_index": 0,
+                "start_block_index": 1,
+                "end_block_index": 3
+            }
+        ])
+    );
+    assert!(block["citations"][0].get("span").is_none());
+    assert!(block.get("transcript").is_none());
+}
+
+#[test]
+fn transcript_metadata_is_not_replayed_in_user_or_assistant_history() {
+    let mut request = request(vec![
+        Message {
+            role: Role::User,
+            content: Content::new([transcribed_text("user prose")]),
+            metadata: None,
+        },
+        Message {
+            role: Role::Assistant,
+            content: Content::new([transcribed_text("assistant prose")]),
+            metadata: None,
+        },
+    ]);
+    request.instructions = Some(Arc::new(Content::new([transcribed_text(
+        "instruction prose",
+    )])));
+    let prepared = build(&requested(), &request, &config(), false).unwrap();
+    assert!(prepared.warnings.is_empty(), "{:?}", prepared.warnings);
+    assert_eq!(prepared.body["system"], "instruction prose");
+    let messages = prepared.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages[0]["content"],
+        json!([{"type": "text", "text": "user prose"}])
+    );
+    assert_eq!(
+        messages[1]["content"],
+        json!([{"type": "text", "text": "assistant prose"}])
+    );
+    let serialized = prepared.body.to_string();
+    for marker in [
+        "transcript",
+        "language",
+        "emotion",
+        "segments",
+        "words",
+        "additional_fields",
+        "additional_annotations",
+        "transcript-language-sentinel",
+        "transcript-emotion-sentinel",
+        "transcript-segment-sentinel",
+        "transcript-segment-extra-sentinel",
+        "transcript-word-sentinel",
+        "transcript-word-extra-sentinel",
+        "transcript-annotation-sentinel",
+        "transcript-field-sentinel",
+    ] {
+        assert!(!serialized.contains(marker), "{marker}: {serialized}");
+    }
+}
+
+#[test]
+fn a_text_part_with_no_citations_keeps_its_wire_shape() {
+    let body = body(&request(vec![Message::user("hi")]));
+    assert_eq!(
+        body["messages"][0]["content"][0],
+        json!({"type": "text", "text": "hi"})
+    );
+}
+
+#[test]
+fn a_citation_from_another_vendor_is_skipped_and_warned_once() {
+    let request = request(vec![
+        Message::user("hi"),
+        assistant([Part::Text {
+            text: "answer".to_owned(),
+            citations: vec![
+                Citation {
+                    span: None,
+                    cited_text: Some("a".to_owned()),
+                    location: CitationLocation::DocumentChars {
+                        document_index: 0,
+                        document_title: None,
+                        file_id: None,
+                        start_char_index: 0,
+                        end_char_index: 1,
+                    },
+                    source: Some("openai".to_owned()),
+                },
+                Citation {
+                    span: None,
+                    cited_text: Some("b".to_owned()),
+                    location: CitationLocation::DocumentChars {
+                        document_index: 0,
+                        document_title: None,
+                        file_id: None,
+                        start_char_index: 1,
+                        end_char_index: 2,
+                    },
+                    source: Some("anthropic".to_owned()),
+                },
+            ],
+            transcript: None,
+        }]),
+    ]);
+    let prepared = build(&requested(), &request, &config(), false).unwrap();
+    assert_eq!(prepared.warnings.len(), 1);
+    assert_eq!(prepared.warnings[0].field, Field::Messages);
+    assert_eq!(prepared.warnings[0].code, "citations_not_replayable");
+    assert!(
+        prepared.warnings[0]
+            .message
+            .contains("messages[1].content[0]"),
+        "the warning names the text part: {:?}",
+        prepared.warnings[0]
+    );
+    assert!(
+        prepared.warnings[0].message.contains("1 of 2"),
+        "the warning carries the skipped count: {:?}",
+        prepared.warnings[0]
+    );
+    let block = &prepared.body["messages"][1]["content"][0];
+    assert_eq!(block["text"], "answer");
+    assert_eq!(block["citations"].as_array().unwrap().len(), 1);
+    assert_eq!(block["citations"][0]["cited_text"], "b");
+}
+
+#[test]
+fn citations_missing_replay_fields_are_skipped_and_counted() {
+    let document_chars = |start, end, cited_text: Option<&str>| Citation {
+        span: None,
+        cited_text: cited_text.map(str::to_owned),
+        location: CitationLocation::DocumentChars {
+            document_index: 0,
+            document_title: None,
+            file_id: None,
+            start_char_index: start,
+            end_char_index: end,
+        },
+        source: Some("anthropic".to_owned()),
+    };
+    let document_pages = |cited_text: Option<&str>| Citation {
+        span: None,
+        cited_text: cited_text.map(str::to_owned),
+        location: CitationLocation::DocumentPages {
+            document_index: 0,
+            document_title: None,
+            file_id: None,
+            start_page_number: 1,
+            end_page_number: 2,
+        },
+        source: Some("anthropic".to_owned()),
+    };
+    let url = |encrypted_index: Option<&str>, cited_text: Option<&str>| Citation {
+        span: None,
+        cited_text: cited_text.map(str::to_owned),
+        location: CitationLocation::Url {
+            url: "https://example.com".to_owned(),
+            title: None,
+            encrypted_index: encrypted_index.map(str::to_owned),
+        },
+        source: Some("anthropic".to_owned()),
+    };
+    let request = request(vec![
+        Message::user("hi"),
+        assistant([Part::Text {
+            text: "answer".to_owned(),
+            citations: vec![
+                document_chars(0, 1, None),
+                document_pages(None),
+                url(None, Some("x")),
+                url(Some("enc"), None),
+                document_chars(1, 2, Some("kept")),
+                url(Some("enc"), Some("kept web")),
+            ],
+            transcript: None,
+        }]),
+    ]);
+    let prepared = build(&requested(), &request, &config(), false).unwrap();
+    assert_eq!(prepared.warnings.len(), 1);
+    assert_eq!(prepared.warnings[0].code, "citations_not_replayable");
+    assert!(
+        prepared.warnings[0].message.contains("4 of 6"),
+        "the warning aggregates every skip in the part: {:?}",
+        prepared.warnings[0]
+    );
+    let block = &prepared.body["messages"][1]["content"][0];
+    assert_eq!(block["text"], "answer");
+    let citations = block["citations"].as_array().unwrap();
+    assert_eq!(citations.len(), 2);
+    assert_eq!(citations[0]["type"], "char_location");
+    assert_eq!(citations[0]["cited_text"], "kept");
+    assert_eq!(citations[1]["type"], "web_search_result_location");
+    assert_eq!(citations[1]["cited_text"], "kept web");
+}
+
+#[test]
+fn a_text_part_whose_citations_are_all_skipped_still_sends_its_text() {
+    let request = request(vec![
+        Message::user("hi"),
+        assistant([Part::Text {
+            text: "answer".to_owned(),
+            citations: vec![Citation {
+                span: None,
+                cited_text: Some("x".to_owned()),
+                location: CitationLocation::Url {
+                    url: "https://example.com".to_owned(),
+                    title: None,
+                    encrypted_index: None,
+                },
+                source: Some("anthropic".to_owned()),
+            }],
+            transcript: None,
+        }]),
+    ]);
+    let prepared = build(&requested(), &request, &config(), false).unwrap();
+    assert_eq!(prepared.warnings.len(), 1);
+    let block = &prepared.body["messages"][1]["content"][0];
+    assert_eq!(block["text"], "answer");
+    assert!(block.get("citations").is_none(), "{block}");
+}
+
+#[test]
+fn a_prepared_request_keeps_citation_warnings_before_option_warnings() {
+    let mut request = request(vec![
+        Message::user("hi"),
+        assistant([Part::Text {
+            text: "answer".to_owned(),
+            citations: vec![Citation {
+                span: None,
+                cited_text: Some("x".to_owned()),
+                location: CitationLocation::DocumentChars {
+                    document_index: 0,
+                    document_title: None,
+                    file_id: None,
+                    start_char_index: 0,
+                    end_char_index: 1,
+                },
+                source: Some("openai".to_owned()),
+            }],
+            transcript: None,
+        }]),
+    ]);
+    request.max_output_tokens = None;
+    let prepared = build(&requested(), &request, &config(), false).unwrap();
+    let codes: Vec<&str> = prepared
+        .warnings
+        .iter()
+        .map(|warning| warning.code.as_str())
+        .collect();
+    assert_eq!(codes, ["citations_not_replayable", "max_tokens_defaulted"]);
+}
+
+#[test]
+fn citations_in_instructions_warn_at_their_coordinate() {
+    let citation = |text: &str| Citation {
+        span: None,
+        cited_text: Some(text.to_owned()),
+        location: CitationLocation::DocumentChars {
+            document_index: 0,
+            document_title: None,
+            file_id: None,
+            start_char_index: 0,
+            end_char_index: 1,
+        },
+        source: Some("anthropic".to_owned()),
+    };
+    let mut request = request(vec![Message::user("hi")]);
+    request.instructions = Some(Arc::new(Content::new([
+        Part::Text {
+            text: "plain ".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
+        },
+        Part::Text {
+            text: "one".to_owned(),
+            citations: vec![citation("a")],
+            transcript: None,
+        },
+        Part::Text {
+            text: " two".to_owned(),
+            citations: vec![citation("b"), citation("c")],
+            transcript: None,
+        },
+    ])));
+    let prepared = build(&requested(), &request, &config(), false).unwrap();
+    assert_eq!(prepared.body["system"], "plain one two");
+    assert_eq!(prepared.body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(prepared.warnings.len(), 2, "{:?}", prepared.warnings);
+    for (warning, at, count) in [
+        (&prepared.warnings[0], "instructions[1]", 1),
+        (&prepared.warnings[1], "instructions[2]", 2),
+    ] {
+        assert_eq!(warning.field, Field::Messages);
+        assert_eq!(warning.code, "citations_not_replayable");
+        assert!(warning.message.contains(at), "{warning:?}");
+        assert!(
+            warning.message.contains(&format!("{count} citation")),
+            "{warning:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------- response
 
 #[test]
@@ -1025,20 +1523,405 @@ fn a_server_tool_result_is_refused_rather_than_flattened() {
 }
 
 #[test]
-fn citations_are_reported_as_dropped() {
-    // The prose is what the model said; the sources have no part in this crate, so losing them is
-    // announced rather than silent.
+fn known_citation_types_map_to_typed_locations() {
+    let mut body = answer_body();
+    body["content"] = json!([{
+        "type": "text",
+        "text": "the sky is blue",
+        "citations": [
+            {
+                "type": "char_location",
+                "cited_text": "blue",
+                "document_index": 2,
+                "document_title": "Doc",
+                "file_id": "file-1",
+                "start_char_index": 4,
+                "end_char_index": 9
+            },
+            {
+                "type": "page_location",
+                "cited_text": "sky",
+                "document_index": 1,
+                "document_title": "Report",
+                "file_id": "file-2",
+                "start_page_number": 2,
+                "end_page_number": 5
+            },
+            {
+                "type": "web_search_result_location",
+                "url": "https://example.com/a",
+                "title": "Example",
+                "encrypted_index": "enc_abc",
+                "cited_text": "blue"
+            }
+        ]
+    }]);
+    let answered = answer(&body).unwrap();
+    assert_eq!(answered.message.content.as_text(), "the sky is blue");
+    assert!(answered.warnings.is_empty());
+    let Part::Text {
+        citations,
+        transcript,
+        ..
+    } = &answered.message.content.0[0]
+    else {
+        panic!("{:?}", answered.message.content.0[0]);
+    };
+    assert_eq!(transcript, &None);
+    assert_eq!(
+        citations,
+        &vec![
+            Citation {
+                span: None,
+                cited_text: Some("blue".to_owned()),
+                location: CitationLocation::DocumentChars {
+                    document_index: 2,
+                    document_title: Some("Doc".to_owned()),
+                    file_id: Some("file-1".to_owned()),
+                    start_char_index: 4,
+                    end_char_index: 9,
+                },
+                source: Some("anthropic".to_owned()),
+            },
+            Citation {
+                span: None,
+                cited_text: Some("sky".to_owned()),
+                location: CitationLocation::DocumentPages {
+                    document_index: 1,
+                    document_title: Some("Report".to_owned()),
+                    file_id: Some("file-2".to_owned()),
+                    start_page_number: 2,
+                    end_page_number: 5,
+                },
+                source: Some("anthropic".to_owned()),
+            },
+            Citation {
+                span: None,
+                cited_text: Some("blue".to_owned()),
+                location: CitationLocation::Url {
+                    url: "https://example.com/a".to_owned(),
+                    title: Some("Example".to_owned()),
+                    encrypted_index: Some("enc_abc".to_owned()),
+                },
+                source: Some("anthropic".to_owned()),
+            },
+        ]
+    );
+}
+
+#[test]
+fn empty_citation_strings_are_kept_and_absent_options_stay_none() {
+    let mut body = answer_body();
+    body["content"] = json!([{
+        "type": "text",
+        "text": "answer",
+        "citations": [
+            {
+                "type": "char_location",
+                "cited_text": "",
+                "document_index": 0,
+                "start_char_index": 0,
+                "end_char_index": 0,
+                "document_title": null,
+                "file_id": null
+            },
+            {
+                "type": "web_search_result_location",
+                "cited_text": "",
+                "url": "https://example.com/a",
+                "title": null,
+                "encrypted_index": ""
+            }
+        ]
+    }]);
+    let answered = answer(&body).unwrap();
+    let Part::Text { citations, .. } = &answered.message.content.0[0] else {
+        panic!("{:?}", answered.message.content.0[0]);
+    };
+    assert_eq!(
+        citations,
+        &vec![
+            Citation {
+                span: None,
+                cited_text: Some(String::new()),
+                location: CitationLocation::DocumentChars {
+                    document_index: 0,
+                    document_title: None,
+                    file_id: None,
+                    start_char_index: 0,
+                    end_char_index: 0,
+                },
+                source: Some("anthropic".to_owned()),
+            },
+            Citation {
+                span: None,
+                cited_text: Some(String::new()),
+                location: CitationLocation::Url {
+                    url: "https://example.com/a".to_owned(),
+                    title: None,
+                    encrypted_index: Some(String::new()),
+                },
+                source: Some("anthropic".to_owned()),
+            },
+        ]
+    );
+}
+
+#[test]
+fn unknown_citations_are_preserved_whole() {
+    let mut body = answer_body();
+    let raw_objects = [
+        json!({
+            "type": "content_block_location",
+            "cited_text": "x",
+            "document_index": 0,
+            "start_block_index": 1,
+            "end_block_index": 2
+        }),
+        json!({
+            "type": "search_result_location",
+            "cited_text": "y",
+            "source": "s",
+            "title": "t",
+            "search_result_index": 1,
+            "start_block_index": 0,
+            "end_block_index": 1
+        }),
+        json!({"type": "brand_new_location", "value": [1, 2]}),
+        json!({"cited_text": "no type", "document_index": 0}),
+        json!({"type": 7, "value": true}),
+    ];
+    body["content"] = json!([{
+        "type": "text",
+        "text": "answer",
+        "citations": raw_objects.clone()
+    }]);
+    let answered = answer(&body).unwrap();
+    let Part::Text { citations, .. } = &answered.message.content.0[0] else {
+        panic!("{:?}", answered.message.content.0[0]);
+    };
+    let expected_wire_types = [
+        Some("content_block_location"),
+        Some("search_result_location"),
+        Some("brand_new_location"),
+        None,
+        None,
+    ];
+    assert_eq!(citations.len(), raw_objects.len());
+    for (citation, (raw, wire_type)) in citations
+        .iter()
+        .zip(raw_objects.iter().zip(expected_wire_types))
+    {
+        assert_eq!(citation.span, None);
+        assert_eq!(citation.cited_text, None);
+        assert_eq!(citation.source.as_deref(), Some("anthropic"));
+        assert_eq!(
+            citation.location,
+            CitationLocation::Unknown {
+                wire_type: wire_type.map(str::to_owned),
+                raw: raw.clone(),
+            }
+        );
+    }
+}
+
+#[test]
+fn malformed_citations_are_refused_by_coordinate() {
+    let cases = [
+        (
+            json!("not an array"),
+            "content[0].citations",
+            "not an array",
+        ),
+        (json!([42]), "content[0].citations[0]", "not a JSON object"),
+        (
+            json!([{
+                "type": "char_location",
+                "cited_text": "x",
+                "document_index": 0,
+                "start_char_index": 2,
+                "end_char_index": 1
+            }]),
+            "content[0].citations[0]",
+            "ends before it starts",
+        ),
+        (
+            json!([{
+                "type": "char_location",
+                "cited_text": "x",
+                "document_index": -1,
+                "start_char_index": 0,
+                "end_char_index": 1
+            }]),
+            "content[0].citations[0]",
+            "non-negative integer",
+        ),
+        (
+            json!([{
+                "type": "char_location",
+                "cited_text": "x",
+                "document_index": 0,
+                "start_char_index": 0.5,
+                "end_char_index": 1
+            }]),
+            "content[0].citations[0]",
+            "non-negative integer",
+        ),
+        (
+            json!([{
+                "type": "char_location",
+                "cited_text": 3,
+                "document_index": 0,
+                "start_char_index": 0,
+                "end_char_index": 1
+            }]),
+            "content[0].citations[0]",
+            "cited_text",
+        ),
+        (
+            json!([{
+                "type": "char_location",
+                "document_index": 0,
+                "start_char_index": 0,
+                "end_char_index": 1
+            }]),
+            "content[0].citations[0]",
+            "cited_text",
+        ),
+        (
+            json!([{
+                "type": "char_location",
+                "cited_text": "x",
+                "document_index": 0,
+                "start_char_index": 0,
+                "end_char_index": 1,
+                "document_title": 7
+            }]),
+            "content[0].citations[0]",
+            "document_title",
+        ),
+        (
+            json!([{
+                "type": "page_location",
+                "cited_text": "x",
+                "document_index": 0,
+                "start_page_number": 0,
+                "end_page_number": 1
+            }]),
+            "content[0].citations[0]",
+            "page_location",
+        ),
+        (
+            json!([{
+                "type": "page_location",
+                "cited_text": "x",
+                "document_index": 0,
+                "start_page_number": 2,
+                "end_page_number": 2
+            }]),
+            "content[0].citations[0]",
+            "page_location",
+        ),
+        (
+            json!([{
+                "type": "page_location",
+                "cited_text": "x",
+                "document_index": -1,
+                "start_page_number": 1,
+                "end_page_number": 2
+            }]),
+            "content[0].citations[0]",
+            "non-negative integer",
+        ),
+        (
+            json!([{
+                "type": "web_search_result_location",
+                "cited_text": "x",
+                "url": "",
+                "encrypted_index": "enc"
+            }]),
+            "content[0].citations[0]",
+            "URL is empty",
+        ),
+        (
+            json!([{
+                "type": "web_search_result_location",
+                "cited_text": "x",
+                "url": "https://example.com"
+            }]),
+            "content[0].citations[0]",
+            "encrypted_index",
+        ),
+        (
+            json!([{
+                "type": "web_search_result_location",
+                "url": "https://example.com",
+                "encrypted_index": "enc"
+            }]),
+            "content[0].citations[0]",
+            "cited_text",
+        ),
+        (
+            json!([{
+                "type": "web_search_result_location",
+                "cited_text": "x",
+                "url": "https://example.com",
+                "encrypted_index": "enc",
+                "title": 1
+            }]),
+            "content[0].citations[0]",
+            "title",
+        ),
+    ];
+    for (citations, field, needle) in cases {
+        let mut body = answer_body();
+        body["content"] = json!([{
+            "type": "text",
+            "text": "answer",
+            "citations": citations
+        }]);
+        let error = answer(&body).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some(field), "{error:?}");
+        assert!(error.message.contains(needle), "{error:?}");
+    }
+}
+
+#[test]
+fn citations_are_kept_on_the_text_part() {
+    // The prose is what the model said and the sources stay beside it rather than being lost.
     let mut body = answer_body();
     body["content"] = json!([{
         "type": "text",
         "text": "the sky is blue",
         "citations": [{"type": "web_search_result_location", "url": "https://example.com",
-                       "title": "sky", "cited_text": "blue"}]
+                       "title": "sky", "cited_text": "blue", "encrypted_index": "enc_1"}]
     }]);
     let answered = answer(&body).unwrap();
     assert_eq!(answered.message.content.as_text(), "the sky is blue");
-    assert_eq!(answered.warnings.len(), 1);
-    assert_eq!(answered.warnings[0].code, "citations_dropped");
+    assert!(answered.warnings.is_empty());
+    let Part::Text {
+        citations,
+        transcript,
+        ..
+    } = &answered.message.content.0[0]
+    else {
+        panic!("{:?}", answered.message.content.0[0]);
+    };
+    assert_eq!(transcript, &None);
+    assert_eq!(
+        citations,
+        &vec![Citation {
+            span: None,
+            cited_text: Some("blue".to_owned()),
+            location: CitationLocation::Url {
+                url: "https://example.com".to_owned(),
+                title: Some("sky".to_owned()),
+                encrypted_index: Some("enc_1".to_owned()),
+            },
+            source: Some("anthropic".to_owned()),
+        }]
+    );
 }
 
 #[test]

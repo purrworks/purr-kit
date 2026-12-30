@@ -179,35 +179,49 @@ impl DashScope {
             model = crate::tracing::debug(model),
             "driver.route"
         );
-        let prepared = generation::build(model, &request, &self.config, false)?;
+        let mut prepared = generation::build(model, &request, &self.config, false)?;
+        let request_warnings = std::mem::take(&mut prepared.warnings);
         let posted = self.post(prepared).await?;
-        generation::response::parse(
+        let mut answer = generation::response::parse(
             &posted.body,
             self.config.vendor(),
             &posted.model,
             posted.request_id,
-        )
+        )?;
+        // What the request could not carry comes first: it describes the call, not the answer.
+        let mut warnings = request_warnings;
+        warnings.append(&mut answer.warnings);
+        answer.warnings = warnings;
+        Ok(answer)
     }
 
     /// One conversation call, whole.
     async fn answer(&self, model: &ModelRef, request: ModelRequest) -> Result<GenerateResponse> {
-        let prepared = generation::build(model, &request, &self.config, false)?;
+        let mut prepared = generation::build(model, &request, &self.config, false)?;
+        let request_warnings = std::mem::take(&mut prepared.warnings);
         let posted = self.post(prepared).await?;
-        generation::response::parse(
+        let mut answer = generation::response::parse(
             &posted.body,
             self.config.vendor(),
             &posted.model,
             posted.request_id,
         )?
-        .into_single()
+        .into_single()?;
+        // What the request could not carry comes first: it describes the call, not the answer.
+        let mut warnings = request_warnings;
+        warnings.append(&mut answer.warnings);
+        answer.warnings = warnings;
+        Ok(answer)
     }
 
     /// One conversation call, incrementally.
     async fn stream(&self, model: &ModelRef, request: ModelRequest) -> Result<Box<dyn Stream>> {
-        let prepared = generation::build(model, &request, &self.config, true)?;
+        let mut prepared = generation::build(model, &request, &self.config, true)?;
+        let request_warnings = std::mem::take(&mut prepared.warnings);
         let model = prepared.model.clone();
         let (response, request_id) = self.open_stream(prepared).await?;
-        let assembler = generation::Assembler::new(self.config.vendor(), model, request_id);
+        let assembler =
+            generation::Assembler::new(self.config.vendor(), model, request_id, request_warnings);
         Ok(Box::new(
             crate::inference::driver::frames::ResponseStream::new(
                 assembler,

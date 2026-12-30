@@ -61,16 +61,69 @@ impl Indexer {
     }
 }
 
-/// Which half of a reasoning item has already streamed.
+/// How one reasoning item's streamed text has been laid out so far.
 ///
-/// The final answer joins an item's summary and raw content with a newline; the stream records
-/// which half it is in so the first raw content delta after a summary carries the same separator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReasoningHalf {
-    /// Summary deltas have streamed.
-    Summary,
-    /// Raw content deltas have streamed.
-    Content,
+/// The final answer joins each summary entry and each content entry with a newline, and joins a
+/// non-empty summary to non-empty content with one more. The stream records which entry is open and
+/// whether each half has emitted text, so its increments carry the same separators.
+#[derive(Debug, Default)]
+struct ReasoningState {
+    /// The summary entry whose deltas are arriving, if any.
+    summary_entry: Option<u32>,
+    /// Whether an earlier summary entry was already seen.
+    summary_seen: bool,
+    /// Whether summary text, including an entry boundary, has been emitted.
+    summary_text: bool,
+    /// The content entry whose deltas are arriving, if any.
+    content_entry: Option<u32>,
+    /// Whether an earlier content entry was already seen.
+    content_seen: bool,
+    /// Whether content text, including a boundary or the summary separator, has been emitted.
+    content_text: bool,
+}
+
+impl ReasoningState {
+    /// Fold one summary delta in, with the separator its entry boundary needs.
+    fn summary_delta(&mut self, entry: u32, delta: &str) -> String {
+        let mut text = String::new();
+        if self.summary_entry != Some(entry) {
+            if self.summary_seen {
+                text.push('\n');
+            }
+            self.summary_seen = true;
+            self.summary_entry = Some(entry);
+        }
+        text.push_str(delta);
+        if !text.is_empty() {
+            self.summary_text = true;
+        }
+        text
+    }
+
+    /// Fold one raw content delta in, with the separators its entry and half boundaries need.
+    fn content_delta(&mut self, entry: u32, delta: &str) -> String {
+        let mut text = String::new();
+        if self.content_entry != Some(entry) {
+            if self.content_seen {
+                self.push_content(&mut text, "\n");
+            }
+            self.content_seen = true;
+            self.content_entry = Some(entry);
+        }
+        if !delta.is_empty() {
+            self.push_content(&mut text, delta);
+        }
+        text
+    }
+
+    /// Append content text, emitting the summary-to-content newline only when both halves have text.
+    fn push_content(&mut self, text: &mut String, piece: &str) {
+        if !self.content_text && self.summary_text {
+            text.push('\n');
+        }
+        text.push_str(piece);
+        self.content_text = true;
+    }
 }
 
 /// Frames in, events out, and the answer that the last frame settles.
@@ -78,8 +131,8 @@ enum ReasoningHalf {
 #[doc(hidden)]
 pub struct Assembler {
     indexer: Indexer,
-    /// Which half of each reasoning item has streamed, by output item index.
-    reasoning: HashMap<u32, ReasoningHalf>,
+    /// How each reasoning item has streamed so far, by output item index.
+    reasoning: HashMap<u32, ReasoningState>,
     /// Set by the terminal event: the answer, or why there is none.
     answer: Option<Result<GenerateResponse>>,
     /// Set by an error frame that ended the stream early.
@@ -172,7 +225,7 @@ impl Assembler {
                 response_id: event["response"]["id"].as_str().map(str::to_owned),
             })),
             "response.output_item.added" => {
-                let output = index_of(&event, "output_index");
+                let output = index_of(&event, "output_index")?;
                 let item = &event["item"];
                 match item["type"].as_str().unwrap_or_default() {
                     // A function call is one part, and the name arrives before the arguments do.
@@ -200,21 +253,21 @@ impl Assembler {
             }
             "response.content_part.added" => {
                 self.indexer.part(
-                    index_of(&event, "output_index"),
-                    index_of(&event, "content_index"),
+                    index_of(&event, "output_index")?,
+                    index_of(&event, "content_index")?,
                 );
                 Ok(None)
             }
             "response.content_part.done" => {
-                let output = index_of(&event, "output_index");
-                let content = index_of(&event, "content_index");
+                let output = index_of(&event, "output_index")?;
+                let content = index_of(&event, "content_index")?;
                 Ok(self
                     .indexer
                     .end(output, content)
                     .map(|index| StreamEvent::PartEnd { index }))
             }
             "response.output_item.done" => {
-                let output = index_of(&event, "output_index");
+                let output = index_of(&event, "output_index")?;
                 let index = match event["item"]["type"].as_str().unwrap_or_default() {
                     "function_call" => {
                         validate_call(&event["item"], &format!("output[{output}]"))?;
@@ -232,8 +285,8 @@ impl Assembler {
             }
             "response.output_text.delta" | "response.refusal.delta" => {
                 let index = self.indexer.part(
-                    index_of(&event, "output_index"),
-                    index_of(&event, "content_index"),
+                    index_of(&event, "output_index")?,
+                    index_of(&event, "content_index")?,
                 );
                 Ok(Some(StreamEvent::Text {
                     index,
@@ -241,7 +294,7 @@ impl Assembler {
                 }))
             }
             "response.function_call_arguments.delta" => {
-                let index = self.indexer.part(index_of(&event, "output_index"), 0);
+                let index = self.indexer.part(index_of(&event, "output_index")?, 0);
                 Ok(Some(StreamEvent::ToolCall {
                     index,
                     id: None,
@@ -250,33 +303,36 @@ impl Assembler {
                 }))
             }
             "response.reasoning_summary_text.delta" => {
-                let output = index_of(&event, "output_index");
+                let output = index_of(&event, "output_index")?;
+                let summary = entry_index_of(&event, "summary_index")?;
                 let index = self.indexer.part(output, 0);
-                self.reasoning
+                let delta = event["delta"].as_str().unwrap_or_default();
+                let text = self
+                    .reasoning
                     .entry(output)
-                    .or_insert(ReasoningHalf::Summary);
+                    .or_default()
+                    .summary_delta(summary, delta);
                 Ok(Some(StreamEvent::Reasoning {
                     index,
-                    text: event["delta"].as_str().unwrap_or_default().to_owned(),
+                    text,
                     signature: None,
                     id: event["item_id"].as_str().map(str::to_owned),
                     source: Some(self.vendor.clone()),
                 }))
             }
             "response.reasoning_text.delta" => {
-                // One `Reasoning` part per reasoning item. The final answer joins summary and raw
-                // content with a newline, so the first raw delta after a summary carries the same
-                // separator and the streamed increments equal the answer's text.
-                let output = index_of(&event, "output_index");
+                // One `Reasoning` part per reasoning item. Each summary and content entry ends with
+                // a newline before the next, and summary joins content with a newline only when
+                // both carry text, so the increments equal the final answer's text.
+                let output = index_of(&event, "output_index")?;
+                let content = entry_index_of(&event, "content_index")?;
                 let index = self.indexer.part(output, 0);
-                let separator = self.reasoning.insert(output, ReasoningHalf::Content)
-                    == Some(ReasoningHalf::Summary);
                 let delta = event["delta"].as_str().unwrap_or_default();
-                let text = if separator {
-                    format!("\n{delta}")
-                } else {
-                    delta.to_owned()
-                };
+                let text = self
+                    .reasoning
+                    .entry(output)
+                    .or_default()
+                    .content_delta(content, delta);
                 Ok(Some(StreamEvent::Reasoning {
                     index,
                     text,
@@ -407,11 +463,35 @@ fn validate_call_arguments(item: &Value, at: &str) -> Result<()> {
 }
 
 /// An index field, which is a small non-negative integer on the wire.
-fn index_of(event: &Value, key: &str) -> u32 {
-    event[key]
+fn index_of(event: &Value, key: &str) -> Result<u32> {
+    let value = event.get(key).ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            format!("a stream event carries no {key}"),
+        )
+        .at("event")
+    })?;
+    value
         .as_u64()
         .and_then(|value| u32::try_from(value).ok())
-        .unwrap_or_default()
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unusable,
+                format!("a stream event's {key} is not an integer index"),
+            )
+            .at("event")
+        })
+}
+
+/// A reasoning entry index, where a single-entry event that omits it names entry 0.
+///
+/// The wire names `summary_index` or `content_index` on a multi-entry item; an event without one
+/// belongs to the only entry, while a value that is present must still be an index.
+fn entry_index_of(event: &Value, key: &str) -> Result<u32> {
+    match event.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(_) => index_of(event, key),
+    }
 }
 
 /// A top-level `error` frame, as one of this crate's failures.
@@ -460,6 +540,7 @@ mod tests {
 
     use super::*;
     use crate::inference::FinishReason;
+    use crate::message::{Citation, CitationLocation, Part, TextRange};
 
     fn requested() -> ModelRef {
         ModelRef::new("openai/gpt-5").unwrap()
@@ -478,6 +559,16 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 StreamEvent::PartEnd { index } => Some(*index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn reasoning_text(events: &[StreamEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Reasoning { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect()
@@ -818,13 +909,7 @@ mod tests {
             .into_iter()
             .filter_map(|frame| feed(&mut assembler, frame))
             .collect();
-        let streamed: String = shown
-            .iter()
-            .filter_map(|event| match event {
-                StreamEvent::Reasoning { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
+        let streamed = reasoning_text(&shown);
         assert_eq!(streamed, "short\nraw", "{shown:?}");
         let answer = assembler.into_answer().unwrap();
         match &answer.message.content.0[0] {
@@ -835,6 +920,285 @@ mod tests {
                 )
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn multiple_reasoning_summary_and_content_entries_match_the_whole_answer() {
+        let mut assembler = assembler();
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "gAAA",
+            "summary": [
+                {"type": "summary_text", "text": "first"},
+                {"type": "summary_text", "text": "second"}
+            ],
+            "content": [
+                {"type": "reasoning_text", "text": "one"},
+                {"type": "reasoning_text", "text": "two"}
+            ]
+        });
+        let whole_body = json!({
+            "id": "resp_1",
+            "object": "response",
+            "status": "completed",
+            "model": "gpt-5",
+            "output": [item],
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        });
+        let frames = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1"}
+            }),
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "summary_index": 0,
+                "item_id": "rs_1",
+                "delta": "first"
+            }),
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "summary_index": 1,
+                "item_id": "rs_1",
+                "delta": "second"
+            }),
+            json!({
+                "type": "response.reasoning_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "item_id": "rs_1",
+                "delta": "one"
+            }),
+            json!({
+                "type": "response.reasoning_text.delta",
+                "output_index": 0,
+                "content_index": 1,
+                "item_id": "rs_1",
+                "delta": "two"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": item
+            }),
+            completed(json!([item])),
+        ];
+        let shown: Vec<StreamEvent> = frames
+            .into_iter()
+            .filter_map(|frame| feed(&mut assembler, frame))
+            .collect();
+        let streamed = reasoning_text(&shown);
+        assert_eq!(streamed, "first\nsecond\none\ntwo", "{shown:?}");
+        let answer = assembler.into_answer().unwrap();
+        let whole = response::parse(
+            &whole_body,
+            "openai",
+            &requested(),
+            Some("req_1".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            answer, whole,
+            "the whole and streamed paths produce the same reasoning text"
+        );
+    }
+
+    #[test]
+    fn an_empty_summary_delta_does_not_add_a_separator_before_content() {
+        let mut assembler = assembler();
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "gAAA",
+            "summary": [{"type": "summary_text", "text": ""}],
+            "content": [{"type": "reasoning_text", "text": "raw"}]
+        });
+        let frames = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1"}
+            }),
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "summary_index": 0,
+                "item_id": "rs_1",
+                "delta": ""
+            }),
+            json!({
+                "type": "response.reasoning_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "item_id": "rs_1",
+                "delta": "raw"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": item
+            }),
+            completed(json!([item])),
+        ];
+        let shown: Vec<StreamEvent> = frames
+            .into_iter()
+            .filter_map(|frame| feed(&mut assembler, frame))
+            .collect();
+        let streamed = reasoning_text(&shown);
+        assert_eq!(streamed, "raw", "{shown:?}");
+        let answer = assembler.into_answer().unwrap();
+        match &answer.message.content.0[0] {
+            Part::Reasoning { text, .. } => assert_eq!(text, &streamed),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn interleaved_summary_and_content_entries_match_the_final_answer() {
+        let mut assembler = assembler();
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "gAAA",
+            "summary": [
+                {"type": "summary_text", "text": "a"},
+                {"type": "summary_text", "text": "b"}
+            ],
+            "content": [
+                {"type": "reasoning_text", "text": ""},
+                {"type": "reasoning_text", "text": "c"}
+            ]
+        });
+        let frames = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1"}
+            }),
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "summary_index": 0,
+                "item_id": "rs_1",
+                "delta": "a"
+            }),
+            json!({
+                "type": "response.reasoning_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "item_id": "rs_1",
+                "delta": ""
+            }),
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "summary_index": 1,
+                "item_id": "rs_1",
+                "delta": "b"
+            }),
+            json!({
+                "type": "response.reasoning_text.delta",
+                "output_index": 0,
+                "content_index": 1,
+                "item_id": "rs_1",
+                "delta": "c"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": item
+            }),
+            completed(json!([item])),
+        ];
+        let shown: Vec<StreamEvent> = frames
+            .into_iter()
+            .filter_map(|frame| feed(&mut assembler, frame))
+            .collect();
+        let streamed = reasoning_text(&shown);
+        assert_eq!(streamed, "a\nb\n\nc", "{shown:?}");
+        let answer = assembler.into_answer().unwrap();
+        match &answer.message.content.0[0] {
+            Part::Reasoning { text, .. } => assert_eq!(text, &streamed),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_or_malformed_event_index_is_unusable_and_emits_no_part_end() {
+        for frame in [
+            json!({"type": "response.output_text.delta", "content_index": 0, "delta": "hi"}),
+            json!({"type": "response.output_text.delta", "output_index": 0, "delta": "hi"}),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": "0",
+                "content_index": 0,
+                "delta": "hi"
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": "0",
+                "delta": "hi"
+            }),
+        ] {
+            let mut assembler = assembler();
+            let outcome = assembler.apply(&frame.to_string());
+            let error = match outcome {
+                Err(error) => error,
+                Ok(Some(StreamEvent::PartEnd { index })) => {
+                    panic!("{frame} emitted PartEnd({index}) instead of failing")
+                }
+                Ok(other) => panic!("{frame} was accepted as {other:?}"),
+            };
+            assert_eq!(error.kind, ErrorKind::Unusable, "{frame}");
+            assert_eq!(error.field.as_deref(), Some("event"), "{frame}");
+            assert!(assembler.into_answer().is_err());
+        }
+
+        for frame in [
+            json!({"type": "response.content_part.done", "content_index": 0}),
+            json!({"type": "response.content_part.done", "output_index": 0}),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": -1,
+                "content_index": 0
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "content_index": 1.5
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "content_index": 4294967296u64
+            }),
+        ] {
+            let mut assembler = assembler();
+            feed(
+                &mut assembler,
+                json!({
+                    "type": "response.content_part.added",
+                    "output_index": 0,
+                    "content_index": 0
+                }),
+            );
+            let outcome = assembler.apply(&frame.to_string());
+            let error = match outcome {
+                Err(error) => error,
+                Ok(Some(StreamEvent::PartEnd { index })) => {
+                    panic!("{frame} emitted PartEnd({index}) instead of failing")
+                }
+                Ok(other) => panic!("{frame} was accepted as {other:?}"),
+            };
+            assert_eq!(error.kind, ErrorKind::Unusable, "{frame}");
+            assert_eq!(error.field.as_deref(), Some("event"), "{frame}");
+            assert!(assembler.into_answer().is_err());
         }
     }
 
@@ -1671,5 +2035,104 @@ mod tests {
             matches!(event, StreamEvent::Text { index: 0, ref text } if text == "hi"),
             "{event:?}"
         );
+    }
+
+    #[test]
+    fn a_streamed_answer_carries_citations_from_the_terminal_response() {
+        let mut assembler = assembler();
+        let item = json!({
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{
+                "type": "output_text",
+                "text": "你好🙂",
+                "annotations": [{
+                    "type": "url_citation",
+                    "url": "https://example.com/a",
+                    "title": "A",
+                    "start_index": 0,
+                    "end_index": 3
+                }]
+            }]
+        });
+        let frames = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "message", "id": "msg_1"}
+            }),
+            json!({
+                "type": "response.content_part.added",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": ""}
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "你好🙂"
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "content_index": 0,
+                "part": item["content"][0]
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": item
+            }),
+            completed(json!([item])),
+        ];
+        let shown: Vec<StreamEvent> = frames
+            .into_iter()
+            .filter_map(|frame| feed(&mut assembler, frame))
+            .collect();
+        assert!(
+            matches!(&shown[0], StreamEvent::Text { index: 0, text } if text == "你好🙂"),
+            "{shown:?}"
+        );
+        assert_eq!(shown[1], StreamEvent::PartEnd { index: 0 });
+        assert!(matches!(
+            shown[2],
+            StreamEvent::End {
+                finish: FinishReason::Stop
+            }
+        ));
+        assert_eq!(
+            shown.len(),
+            3,
+            "no new stream event carries citations: {shown:?}"
+        );
+        let answer = assembler.into_answer().unwrap();
+        assert!(answer.warnings.is_empty());
+        match &answer.message.content.0[0] {
+            Part::Text {
+                text,
+                citations,
+                transcript,
+            } => {
+                assert_eq!(text, "你好🙂");
+                assert!(transcript.is_none());
+                assert_eq!(
+                    citations,
+                    &[Citation {
+                        span: Some(TextRange { start: 0, end: 3 }),
+                        cited_text: None,
+                        location: CitationLocation::Url {
+                            url: "https://example.com/a".to_owned(),
+                            title: Some("A".to_owned()),
+                            encrypted_index: None,
+                        },
+                        source: Some("openai".to_owned()),
+                    }]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

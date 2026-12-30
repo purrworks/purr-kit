@@ -9,14 +9,16 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{
     CacheTtl, Details, Field, FinishReason, GenerateResponse, InputTokenUsage, ModelRef, Outcome,
     OutputTokenUsage, ReasoningAccounting, Receipt, Usage, Warning,
 };
-use crate::message::{Content, Message, Part, Role, ToolArguments, ToolCall, ToolName};
+use crate::message::{
+    Citation, CitationLocation, Content, Message, Part, Role, ToolArguments, ToolCall, ToolName,
+};
 
 /// The blocks a driver that declares no server tools refuses by name.
 ///
@@ -67,23 +69,12 @@ pub(crate) fn parse(
                 let text = block["text"].as_str().ok_or_else(|| {
                     Error::new(ErrorKind::Unusable, "a text block carries no text").at(&at)
                 })?;
+                let citations = read_citations(block, &at, vendor)?;
                 parts.push(Part::Text {
                     text: text.to_owned(),
+                    citations,
+                    transcript: None,
                 });
-                if let Some(citations) = block["citations"].as_array()
-                    && !citations.is_empty()
-                {
-                    // This crate has no citation vocabulary, and the prose still says what the model
-                    // said: the sources are reported as dropped rather than silently lost.
-                    warnings.push(Warning {
-                        field: Field::Output,
-                        code: "citations_dropped".to_owned(),
-                        message: format!(
-                            "{at} cites {} source(s), which this crate has no part for",
-                            citations.len()
-                        ),
-                    });
-                }
             }
             "thinking" => {
                 let signature = block["signature"]
@@ -197,6 +188,148 @@ pub(crate) fn parse(
             usage: usage(&body["usage"])?,
         },
         warnings,
+    })
+}
+
+/// The citations a text block carries, or an empty list when it reports none.
+fn read_citations(block: &Value, at: &str, vendor: &str) -> Result<Vec<Citation>> {
+    let Some(value) = block.get("citations") else {
+        return Ok(Vec::new());
+    };
+    let entries = value.as_array().ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            "a text block's citations is not an array",
+        )
+        .at(format!("{at}.citations"))
+    })?;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| read_citation(entry, &format!("{at}.citations[{index}]"), vendor))
+        .collect()
+}
+
+/// One citation, with its recognized location or the whole object when the type is not one this
+/// driver reads.
+fn read_citation(value: &Value, at: &str, vendor: &str) -> Result<Citation> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| Error::new(ErrorKind::Unusable, "a citation is not a JSON object").at(at))?;
+    let wire_type = object.get("type").and_then(Value::as_str);
+    let location = match wire_type {
+        Some("char_location") => read_char_location(object, at)?,
+        Some("page_location") => read_page_location(object, at)?,
+        Some("web_search_result_location") => read_web_search_location(object, at)?,
+        unknown => {
+            return Ok(Citation {
+                span: None,
+                cited_text: None,
+                location: CitationLocation::Unknown {
+                    wire_type: unknown.map(str::to_owned),
+                    raw: value.clone(),
+                },
+                source: Some(vendor.to_owned()),
+            });
+        }
+    };
+    let cited_text = required_string(object, "cited_text", at)?.to_owned();
+    Ok(Citation {
+        span: None,
+        cited_text: Some(cited_text),
+        location,
+        source: Some(vendor.to_owned()),
+    })
+}
+
+/// A `char_location` citation, refusing reversed bounds.
+fn read_char_location(object: &Map<String, Value>, at: &str) -> Result<CitationLocation> {
+    let document_index = required_index(object, "document_index", at)?;
+    let start_char_index = required_index(object, "start_char_index", at)?;
+    let end_char_index = required_index(object, "end_char_index", at)?;
+    if start_char_index > end_char_index {
+        return Err(Error::new(
+            ErrorKind::Unusable,
+            "a char_location citation ends before it starts",
+        )
+        .at(at));
+    }
+    Ok(CitationLocation::DocumentChars {
+        document_index,
+        document_title: optional_string(object, "document_title", at)?,
+        file_id: optional_string(object, "file_id", at)?,
+        start_char_index,
+        end_char_index,
+    })
+}
+
+/// A `page_location` citation, refusing a zero start or a range that is not half-open.
+fn read_page_location(object: &Map<String, Value>, at: &str) -> Result<CitationLocation> {
+    let document_index = required_index(object, "document_index", at)?;
+    let start_page_number = required_index(object, "start_page_number", at)?;
+    let end_page_number = required_index(object, "end_page_number", at)?;
+    if start_page_number == 0 || end_page_number <= start_page_number {
+        return Err(Error::new(
+            ErrorKind::Unusable,
+            "a page_location citation must start at page 1 or later and end after it starts",
+        )
+        .at(at));
+    }
+    Ok(CitationLocation::DocumentPages {
+        document_index,
+        document_title: optional_string(object, "document_title", at)?,
+        file_id: optional_string(object, "file_id", at)?,
+        start_page_number,
+        end_page_number,
+    })
+}
+
+/// A `web_search_result_location` citation, carrying the opaque replay handle.
+fn read_web_search_location(object: &Map<String, Value>, at: &str) -> Result<CitationLocation> {
+    let url = required_string(object, "url", at)?;
+    if url.is_empty() {
+        return Err(Error::new(ErrorKind::Unusable, "a citation URL is empty").at(at));
+    }
+    let encrypted_index = required_string(object, "encrypted_index", at)?.to_owned();
+    Ok(CitationLocation::Url {
+        url: url.to_owned(),
+        title: optional_string(object, "title", at)?,
+        encrypted_index: Some(encrypted_index),
+    })
+}
+
+/// A required string field, refusing a missing or non-string value.
+fn required_string<'a>(object: &'a Map<String, Value>, key: &str, at: &str) -> Result<&'a str> {
+    object.get(key).and_then(Value::as_str).ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            format!("a citation carries no {key} string"),
+        )
+        .at(at)
+    })
+}
+
+/// An optional string field: absent or `null` is `None`, anything else non-string is refused.
+fn optional_string(object: &Map<String, Value>, key: &str, at: &str) -> Result<Option<String>> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(Error::new(
+            ErrorKind::Unusable,
+            format!("a citation's {key} is not a string"),
+        )
+        .at(at)),
+    }
+}
+
+/// A required non-negative integer field.
+fn required_index(object: &Map<String, Value>, key: &str, at: &str) -> Result<u64> {
+    object.get(key).and_then(Value::as_u64).ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            format!("a citation's {key} is not a non-negative integer"),
+        )
+        .at(at)
     })
 }
 

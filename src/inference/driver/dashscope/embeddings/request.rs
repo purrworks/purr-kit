@@ -138,6 +138,7 @@ fn text(
                 "parameters": Value::Object(parameters),
             }),
             model,
+            warnings: Vec::new(),
         },
         expected: request.input.len(),
         dimensions: None,
@@ -162,7 +163,7 @@ fn multimodal(
         for (part_index, part) in content.0.iter().enumerate() {
             let at = format!("input[{index}].content[{part_index}]");
             contents.push(match part {
-                Part::Text { text } => json!({"text": text}),
+                Part::Text { text, .. } => json!({"text": text}),
                 Part::Image { source } => {
                     json!({"image": media::wire_string(source)})
                 }
@@ -231,6 +232,7 @@ fn multimodal(
                 "parameters": Value::Object(parameters),
             }),
             model,
+            warnings: Vec::new(),
         },
         expected,
         dimensions: None,
@@ -305,7 +307,7 @@ fn text_of(content: &Content, at: &str) -> Result<String> {
     let mut text = String::new();
     for (index, part) in content.0.iter().enumerate() {
         match part {
-            Part::Text { text: fragment } => text.push_str(fragment),
+            Part::Text { text: fragment, .. } => text.push_str(fragment),
             other => {
                 return Err(Error::unsupported(format!(
                     "text embeddings carry text content, not a {:?} part",
@@ -437,6 +439,8 @@ mod tests {
         let content = Content::new([
             Part::Text {
                 text: "what is this?".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Image {
                 source: MediaSource::Url {
@@ -517,9 +521,13 @@ mod tests {
             vec![Content::new([
                 Part::Text {
                     text: "one".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
                 Part::Text {
                     text: "two".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
             ])],
             |request| {
@@ -538,9 +546,13 @@ mod tests {
             vec![Content::new([
                 Part::Text {
                     text: "one".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
                 Part::Text {
                     text: "two".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
             ])],
             |request| {

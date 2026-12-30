@@ -229,6 +229,7 @@ pub(crate) fn assemble(
             },
             format: parts.format,
             duration_millis: None,
+            subtitles: None,
         }
     } else if let Some(url) = parts.url {
         warnings.push(Warning {
@@ -244,6 +245,7 @@ pub(crate) fn assemble(
             },
             format: parts.format,
             duration_millis: None,
+            subtitles: None,
         }
     } else {
         return Err(Error::new(

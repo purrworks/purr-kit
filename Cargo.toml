@@ -68,7 +68,7 @@ skill-directory = ["dep:yaml_serde"]
 router-lua = ["dep:mlua"]
 openai = [
     "dep:base64",
-    "dep:eventsource-stream",
+    "dep:sse-stream",
     "dep:futures-util",
     "dep:reqwest",
     "dep:rustls",
@@ -77,7 +77,7 @@ openai = [
 # A second driver names the same crates: they are what any driver over HTTP needs, not one vendor's.
 anthropic = [
     "dep:base64",
-    "dep:eventsource-stream",
+    "dep:sse-stream",
     "dep:futures-util",
     "dep:reqwest",
     "dep:rustls",
@@ -88,7 +88,7 @@ anthropic = [
 # options, errors and stream assembly that wire spells rather than another vendor's.
 dashscope = [
     "dep:base64",
-    "dep:eventsource-stream",
+    "dep:sse-stream",
     "dep:futures-util",
     "dep:reqwest",
     "dep:rustls",
@@ -98,7 +98,7 @@ dashscope = [
 # editing and T2A speech, whole or streamed; the vendor's conversations belong to `anthropic`.
 minimax = [
     "dep:base64",
-    "dep:eventsource-stream",
+    "dep:sse-stream",
     "dep:futures-util",
     "dep:reqwest",
     "dep:rustls",
@@ -164,7 +164,11 @@ tracing = { version = "0.1", default-features = false, features = [
 # Mozilla list, because a bundled list is a data dependency every build would carry and nobody asked
 # for. The provider is ring, linked by the `rustls` entry below rather than chosen by `reqwest`.
 base64 = { version = "0.22", optional = true }
-eventsource-stream = { version = "0.2", optional = true }
+# The SSE parser the drivers share with `rmcp` 3.x, whose `^0.2.4` resolves to the same 0.2.6, so a
+# build carries one parser rather than two. Its default feature set is empty, it strips a leading BOM
+# natively, and its field parsing is deliberately strict: an unknown field or duplicate metadata line
+# is an error rather than ignored.
+sse-stream = { version = "0.2.6", optional = true }
 futures-util = { version = "0.3", optional = true }
 reqwest = { version = "0.13", default-features = false, features = [
     "json",

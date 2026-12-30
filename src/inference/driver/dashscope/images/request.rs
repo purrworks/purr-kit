@@ -105,6 +105,7 @@ pub(crate) fn build(model: &ModelRef, request: &ModelRequest, config: &Config) -
             "parameters": Value::Object(parameters),
         }),
         model: model.clone(),
+        warnings: Vec::new(),
     })
 }
 
@@ -139,7 +140,7 @@ fn body_content(request: &ModelRequest) -> Result<(Vec<Value>, bool)> {
     for (index, part) in message.content.0.iter().enumerate() {
         let at = format!("messages[0].content[{index}]");
         match part {
-            Part::Text { text } => {
+            Part::Text { text, .. } => {
                 texts += 1;
                 content.push(json!({"text": text}));
             }
@@ -242,6 +243,8 @@ mod tests {
         let mut request = request(Content::new([
             Part::Text {
                 text: "make it blue".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Image {
                 source: MediaSource::Inline {
@@ -264,6 +267,8 @@ mod tests {
         let mut request = request(Content::new([
             Part::Text {
                 text: "make it blue".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Image {
                 source: MediaSource::Url {
@@ -349,6 +354,8 @@ mod tests {
         let unsupported = request(Content::new([
             Part::Text {
                 text: "a cat".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Audio {
                 source: MediaSource::Url {
@@ -357,6 +364,7 @@ mod tests {
                 },
                 format: None,
                 duration_millis: None,
+                subtitles: None,
             },
         ]));
         assert_eq!(
@@ -387,9 +395,13 @@ mod tests {
         let request = request(Content::new([
             Part::Text {
                 text: "one".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Text {
                 text: "two".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
         ]));
         let error = build(&model(), &request, &config()).unwrap_err();

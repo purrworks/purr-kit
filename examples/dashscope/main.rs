@@ -360,6 +360,8 @@ async fn multimodal_turn(provider: &Provider, model: &str) -> ExampleResult {
                 },
                 Part::Text {
                     text: "What is in this image? It is one pixel.".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
             ]),
             metadata: None,
@@ -505,6 +507,7 @@ async fn asr_turn(provider: &Provider, model: &str) -> ExampleResult {
                 },
                 format: None,
                 duration_millis: None,
+                subtitles: None,
             }]),
             metadata: None,
         }]

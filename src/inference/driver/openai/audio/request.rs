@@ -51,7 +51,7 @@ fn prompt_of(messages: &[Message]) -> Result<String> {
     let mut prompt = String::new();
     for (index, part) in message.content.0.iter().enumerate() {
         match part {
-            Part::Text { text } => prompt.push_str(text),
+            Part::Text { text, .. } => prompt.push_str(text),
             other => {
                 return Err(Error::unsupported(format!(
                     "speech synthesizes a string, not a {:?} part",

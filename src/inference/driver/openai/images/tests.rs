@@ -49,6 +49,26 @@ fn one_image() -> Message {
     }
 }
 
+fn inline_image_message(media_type: &str) -> Message {
+    Message {
+        role: Role::User,
+        content: Content::new([
+            Part::Image {
+                source: MediaSource::Inline {
+                    media_type: media_type.to_owned(),
+                    bytes: vec![1, 2, 3],
+                },
+            },
+            Part::Text {
+                text: "colour it".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
+            },
+        ]),
+        metadata: None,
+    }
+}
+
 #[test]
 fn the_ids_name_the_two_routes() {
     assert_eq!(ImagesOptions::ID, "openai/images");
@@ -122,6 +142,8 @@ fn an_edit_carries_its_images_a_prompt_and_a_mask() {
     let mut message = one_image();
     message.content.0.push(Part::Text {
         text: "make it winter".to_owned(),
+        citations: Vec::new(),
+        transcript: None,
     });
     let prepared = edits(
         &model(),
@@ -172,6 +194,8 @@ fn an_edit_whose_image_is_a_url_is_refused_rather_than_fetched() {
                 },
                 Part::Text {
                     text: "colour it".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
             ]),
             metadata: None,
@@ -182,6 +206,7 @@ fn an_edit_whose_image_is_a_url_is_refused_rather_than_fetched() {
     .err()
     .unwrap();
     assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(error.field.as_deref(), Some("messages[0].content[0]"));
 }
 
 fn answer() -> Value {
@@ -408,6 +433,8 @@ fn image_option_ranges_are_checked_before_the_wire() {
         let mut message = one_image();
         message.content.0.push(Part::Text {
             text: "make it winter".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         });
         let error = edits(&model(), &request(vec![message]), &config(), &options)
             .err()
@@ -423,6 +450,8 @@ fn a_mask_url_is_refused_at_the_mask_field() {
     let mut message = one_image();
     message.content.0.push(Part::Text {
         text: "make it winter".to_owned(),
+        citations: Vec::new(),
+        transcript: None,
     });
     let error = edits(
         &model(),
@@ -451,6 +480,8 @@ fn an_edit_image_error_names_its_content_coordinate_not_its_image_ordinal() {
             content: Content::new([
                 Part::Text {
                     text: "make it winter".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
                 Part::Image {
                     source: MediaSource::Url {
@@ -472,7 +503,14 @@ fn an_edit_image_error_names_its_content_coordinate_not_its_image_ordinal() {
 
 #[test]
 fn an_edit_with_an_empty_or_invalid_media_type_is_refused_by_coordinate() {
-    for media_type in ["", "not a media type"] {
+    for media_type in [
+        "",
+        "not a media type",
+        "image",
+        "image/",
+        "image/p ng",
+        "image/png/extra",
+    ] {
         let error = edits(
             &model(),
             &request(vec![Message {
@@ -486,6 +524,8 @@ fn an_edit_with_an_empty_or_invalid_media_type_is_refused_by_coordinate() {
                     },
                     Part::Text {
                         text: "colour it".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
                     },
                 ]),
                 metadata: None,
@@ -505,6 +545,163 @@ fn an_edit_with_an_empty_or_invalid_media_type_is_refused_by_coordinate() {
 }
 
 #[test]
+fn a_non_image_or_wildcard_media_type_is_refused_by_coordinate() {
+    for media_type in [
+        "text/plain",
+        "TEXT/PLAIN; charset=utf-8",
+        "image/*",
+        "IMAGE/*; quality=90",
+    ] {
+        let error = edits(
+            &model(),
+            &request(vec![inline_image_message(media_type)]),
+            &config(),
+            &ImageEditOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{media_type:?}");
+        assert_eq!(
+            error.field.as_deref(),
+            Some("messages[0].content[0]"),
+            "{media_type:?}"
+        );
+    }
+}
+
+#[test]
+fn a_known_image_type_is_accepted_with_case_and_parameters() {
+    for media_type in [
+        "image/png",
+        "IMAGE/PNG",
+        "Image/Jpeg; charset=binary",
+        "image/webp; quality=0.9",
+        "image/gif; charset=utf-8",
+        "IMAGE/SVG+XML",
+    ] {
+        let prepared = edits(
+            &model(),
+            &request(vec![inline_image_message(media_type)]),
+            &config(),
+            &ImageEditOptions {
+                mask: Some(MediaSource::Inline {
+                    media_type: media_type.to_owned(),
+                    bytes: vec![9],
+                }),
+                ..ImageEditOptions::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{media_type:?} was refused: {error:?}"));
+        assert!(prepared.form.is_some(), "{media_type:?}");
+    }
+}
+
+#[test]
+fn a_valid_image_subtype_without_a_supported_extension_is_refused_by_coordinate() {
+    for media_type in ["image/tiff", "image/bmp", "IMAGE/AVIF; quality=90"] {
+        let error = edits(
+            &model(),
+            &request(vec![inline_image_message(media_type)]),
+            &config(),
+            &ImageEditOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{media_type:?}");
+        assert_eq!(
+            error.field.as_deref(),
+            Some("messages[0].content[0]"),
+            "{media_type:?}"
+        );
+    }
+
+    let error = edits(
+        &model(),
+        &request(vec![Message {
+            role: Role::User,
+            content: Content::new([
+                Part::Text {
+                    text: "colour it".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
+                },
+                Part::Image {
+                    source: MediaSource::Inline {
+                        media_type: "image/png".to_owned(),
+                        bytes: vec![1, 2, 3],
+                    },
+                },
+                Part::Image {
+                    source: MediaSource::Inline {
+                        media_type: "image/tiff".to_owned(),
+                        bytes: vec![4, 5, 6],
+                    },
+                },
+            ]),
+            metadata: None,
+        }]),
+        &config(),
+        &ImageEditOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(error.field.as_deref(), Some("messages[0].content[2]"));
+}
+
+#[test]
+fn a_mask_follows_the_same_media_type_rules() {
+    for (media_type, kind) in [
+        ("text/plain", ErrorKind::Invalid),
+        ("image/*", ErrorKind::Invalid),
+        ("image/", ErrorKind::Invalid),
+        ("not a media type", ErrorKind::Invalid),
+        ("image/tiff", ErrorKind::Unsupported),
+    ] {
+        let error = edits(
+            &model(),
+            &request(vec![inline_image_message("image/png")]),
+            &config(),
+            &ImageEditOptions {
+                mask: Some(MediaSource::Inline {
+                    media_type: media_type.to_owned(),
+                    bytes: vec![9],
+                }),
+                ..ImageEditOptions::default()
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind, kind, "{media_type:?}");
+        assert_eq!(
+            error.field.as_deref(),
+            Some("options.mask"),
+            "{media_type:?}"
+        );
+    }
+}
+
+#[test]
+fn empty_inline_mask_bytes_are_refused_at_the_mask_field() {
+    let error = edits(
+        &model(),
+        &request(vec![inline_image_message("image/png")]),
+        &config(),
+        &ImageEditOptions {
+            mask: Some(MediaSource::Inline {
+                media_type: "image/png".to_owned(),
+                bytes: Vec::new(),
+            }),
+            ..ImageEditOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.field.as_deref(), Some("options.mask"));
+}
+
+#[test]
 fn empty_inline_image_bytes_are_refused() {
     let error = edits(
         &model(),
@@ -519,6 +716,8 @@ fn empty_inline_image_bytes_are_refused() {
                 },
                 Part::Text {
                     text: "colour it".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
             ]),
             metadata: None,

@@ -203,6 +203,12 @@ pub enum Part {
     Text {
         /// The text.
         text: String,
+        /// Sources the text cites, in provider order; empty when none are reported.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        citations: Vec<Citation>,
+        /// Transcription metadata; carried by transcribed text, `None` for ordinary prose.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<TranscriptMeta>,
     },
     /// An image, inline or by URL.
     Image {
@@ -219,6 +225,9 @@ pub enum Part {
         /// Duration, when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_millis: Option<u64>,
+        /// Inline subtitles; `None` when not provided, `Some(vec![])` for an explicit empty list.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitles: Option<Vec<TimedSpan>>,
     },
     /// Video.
     Video {

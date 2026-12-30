@@ -1341,6 +1341,8 @@ mod tests {
         message.content = Content::new([
             Part::Text {
                 text: "secret prompt".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Image {
                 source: MediaSource::Url {

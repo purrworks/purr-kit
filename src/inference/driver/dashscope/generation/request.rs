@@ -8,6 +8,9 @@
 //!
 //! There is one conversation endpoint, so a model name and the media a request carries no longer
 //! select anything: prose and media are both content the same native resource receives.
+//!
+//! A text part's citations cannot travel on this wire's message content string, so a part that
+//! carries them sends prose only and reports one `citations_not_replayable` warning.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,7 +24,7 @@ use super::options::{
 use crate::error::{Error, Result};
 use crate::inference::driver::dashscope::config::{Config, Resource};
 use crate::inference::driver::dashscope::request::Prepared;
-use crate::inference::{ModelRef, ModelRequest, ProviderOptions};
+use crate::inference::{Field, ModelRef, ModelRequest, ProviderOptions, Warning};
 use crate::message::{Message, Part, Role, ToolDefinition};
 
 /// The parameters the driver writes itself, which no extension map may replace.
@@ -96,7 +99,7 @@ pub(crate) fn build(
     streaming: bool,
 ) -> Result<Prepared> {
     crate::inference::driver::model::check_model(model, config.vendor())?;
-    let messages = conversation(request)?;
+    let (messages, warnings) = conversation(request, config.vendor())?;
 
     let mut parameters = Map::new();
     // This driver reads answers, not the raw `text` result shape: tool calls, reasoning and replay
@@ -170,6 +173,7 @@ pub(crate) fn build(
             "parameters": Value::Object(parameters),
         }),
         model: model.clone(),
+        warnings,
     })
 }
 
@@ -511,8 +515,8 @@ fn merge_additional(
     Ok(())
 }
 
-/// The conversation, in the order the caller wrote it.
-fn conversation(request: &ModelRequest) -> Result<Vec<Value>> {
+/// The conversation, in the order the caller wrote it, and what it could not carry.
+fn conversation(request: &ModelRequest, vendor: &str) -> Result<(Vec<Value>, Vec<Warning>)> {
     if request.messages.is_empty() {
         return Err(Error::invalid(
             "a conversation needs at least one message, and instructions alone are not a turn",
@@ -525,35 +529,71 @@ fn conversation(request: &ModelRequest) -> Result<Vec<Value>> {
         .map(|options| &options.content_options);
     let mut consumed = BTreeSet::new();
     let mut wire = Vec::with_capacity(request.messages.len() + 1);
+    let mut warnings = Vec::new();
 
     if let Some(instructions) = &request.instructions {
-        let parts: Vec<Value> = instructions
+        let all_prose = instructions
             .0
             .iter()
-            .enumerate()
-            .map(|(index, part)| match part {
-                Part::Text { text } => Ok(json!({"text": text})),
-                Part::Data { value, .. } => Ok(json!({"text": value.to_string()})),
-                other => Err(Error::unsupported(format!(
-                    "the system turn is prose on this wire, not a {:?} part",
-                    other.kind()
-                ))
-                .at(format!("instructions[{index}]"))),
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .all(|part| matches!(part, Part::Text { .. }));
+        let mut parts = Vec::with_capacity(instructions.0.len());
+        for (index, part) in instructions.0.iter().enumerate() {
+            match part {
+                Part::Text {
+                    text, citations, ..
+                } => {
+                    warn_citations_not_replayable(
+                        &format!("instructions[{index}]"),
+                        citations.len(),
+                        &mut warnings,
+                    );
+                    parts.push(json!({"text": text}));
+                }
+                Part::Data { value, .. } => parts.push(json!({"text": value.to_string()})),
+                other => {
+                    return Err(Error::unsupported(format!(
+                        "the system turn is prose on this wire, not a {:?} part",
+                        other.kind()
+                    ))
+                    .at(format!("instructions[{index}]")));
+                }
+            }
+        }
         if !parts.is_empty() {
-            wire.push(json!({"role": "system", "content": text_or_array(parts, true)}));
+            wire.push(json!({"role": "system", "content": text_or_array(parts, all_prose)}));
         }
     }
 
     for (message_index, message) in request.messages.iter().enumerate() {
         match message.role {
-            Role::System | Role::User => {
-                let content = user_content(message, message_index, content_options, &mut consumed)?;
+            Role::System => {
+                let content = system_content(
+                    message,
+                    message_index,
+                    content_options,
+                    &mut consumed,
+                    &mut warnings,
+                )?;
                 wire.push(json!({"role": role_word(message.role), "content": content}));
             }
-            Role::Assistant => wire.push(assistant_message(message, message_index)?),
-            Role::Tool => wire.extend(tool_messages(message, message_index)?),
+            Role::User => {
+                let content = user_content(
+                    message,
+                    message_index,
+                    content_options,
+                    &mut consumed,
+                    &mut warnings,
+                )?;
+                wire.push(json!({"role": role_word(message.role), "content": content}));
+            }
+            Role::Assistant => {
+                if let Some(message) =
+                    assistant_message(message, message_index, vendor, &mut warnings)?
+                {
+                    wire.push(message);
+                }
+            }
+            Role::Tool => wire.extend(tool_messages(message, message_index, &mut warnings)?),
         }
     }
 
@@ -576,7 +616,50 @@ fn conversation(request: &ModelRequest) -> Result<Vec<Value>> {
         }
     }
 
-    Ok(wire)
+    Ok((wire, warnings))
+}
+
+/// One system message's content: prose and data only, like the instructions field.
+fn system_content(
+    message: &Message,
+    message_index: usize,
+    content_options: Option<&BTreeMap<PartAddress, ContentOptions>>,
+    consumed: &mut BTreeSet<PartAddress>,
+    warnings: &mut Vec<Warning>,
+) -> Result<Value> {
+    let mut items = Vec::with_capacity(message.content.0.len());
+    let mut addressed = false;
+    let all_prose = message
+        .content
+        .0
+        .iter()
+        .all(|part| matches!(part, Part::Text { .. }));
+    for (part_index, part) in message.content.0.iter().enumerate() {
+        if !matches!(part, Part::Text { .. } | Part::Data { .. }) {
+            return Err(Error::unsupported(format!(
+                "the system turn is prose on this wire, not a {:?} part",
+                part.kind()
+            ))
+            .at(format!("messages[{message_index}].content[{part_index}]")));
+        }
+        if content_options.is_some_and(|options| {
+            options.contains_key(&PartAddress {
+                message_index,
+                part_index,
+            })
+        }) {
+            addressed = true;
+        }
+        items.push(content_item(
+            part,
+            message_index,
+            part_index,
+            content_options,
+            consumed,
+            warnings,
+        )?);
+    }
+    Ok(text_or_array(items, all_prose && !addressed))
 }
 
 /// One message's content, carrying media through the conversation route's own spelling.
@@ -585,9 +668,15 @@ fn user_content(
     message_index: usize,
     content_options: Option<&BTreeMap<PartAddress, ContentOptions>>,
     consumed: &mut BTreeSet<PartAddress>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Value> {
     let mut items = Vec::with_capacity(message.content.0.len());
     let mut addressed = false;
+    let all_prose = message
+        .content
+        .0
+        .iter()
+        .all(|part| matches!(part, Part::Text { .. }));
     for (part_index, part) in message.content.0.iter().enumerate() {
         if content_options.is_some_and(|options| {
             options.contains_key(&PartAddress {
@@ -603,9 +692,10 @@ fn user_content(
             part_index,
             content_options,
             consumed,
+            warnings,
         )?);
     }
-    Ok(text_or_array(items, !addressed))
+    Ok(text_or_array(items, all_prose && !addressed))
 }
 
 /// One content item.
@@ -615,6 +705,7 @@ fn content_item(
     part_index: usize,
     content_options: Option<&BTreeMap<PartAddress, ContentOptions>>,
     consumed: &mut BTreeSet<PartAddress>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Value> {
     let at = format!("messages[{message_index}].content[{part_index}]");
     let address = PartAddress {
@@ -628,7 +719,10 @@ fn content_item(
         });
     let settings_path = content_settings_path(message_index, part_index);
     match part {
-        Part::Text { text } => {
+        Part::Text {
+            text, citations, ..
+        } => {
+            warn_citations_not_replayable(&at, citations.len(), warnings);
             let mut item = Map::new();
             item.insert("text".to_owned(), json!(text));
             add_content_settings(
@@ -781,17 +875,108 @@ fn add_content_settings(
     Ok(())
 }
 
+/// Prose and JSON data joined into one wire string.
+///
+/// Consecutive prose parts stay unseparated, while a JSON segment gets a newline at every boundary
+/// it shares with prose or another JSON segment: two serialised values side by side would read as
+/// neither.
+#[derive(Default)]
+struct Paragraph {
+    text: String,
+    trailing_json: bool,
+}
+
+impl Paragraph {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push_text(&mut self, fragment: &str) {
+        if fragment.is_empty() {
+            return;
+        }
+        if self.trailing_json {
+            self.text.push('\n');
+        }
+        self.text.push_str(fragment);
+        self.trailing_json = false;
+    }
+
+    fn push_data(&mut self, value: &Value) {
+        if !self.text.is_empty() {
+            self.text.push('\n');
+        }
+        self.text.push_str(&value.to_string());
+        self.trailing_json = true;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn into_string(self) -> String {
+        self.text
+    }
+}
+
 /// One assistant turn: prose, a reasoning trace, and the calls it asked for.
-fn assistant_message(message: &Message, message_index: usize) -> Result<Value> {
-    let mut text = String::new();
+///
+/// A reasoning part this wire cannot replay is left out and reported. An assistant turn with
+/// nothing else left is omitted rather than sent as an empty message.
+fn assistant_message(
+    message: &Message,
+    message_index: usize,
+    vendor: &str,
+    warnings: &mut Vec<Warning>,
+) -> Result<Option<Value>> {
+    let mut text = Paragraph::new();
     let mut reasoning = String::new();
     let mut calls = Vec::new();
+    let mut skipped_reasoning = false;
     for (part_index, part) in message.content.0.iter().enumerate() {
         let at = format!("messages[{message_index}].content[{part_index}]");
         match part {
-            Part::Text { text: fragment } => text.push_str(fragment),
-            Part::Data { value, .. } => text.push_str(&value.to_string()),
-            Part::Reasoning { text: fragment, .. } => reasoning.push_str(fragment),
+            Part::Text {
+                text: fragment,
+                citations,
+                ..
+            } => {
+                warn_citations_not_replayable(&at, citations.len(), warnings);
+                text.push_text(fragment);
+            }
+            Part::Data { value, .. } => text.push_data(value),
+            Part::Reasoning {
+                text: fragment,
+                source,
+                ..
+            } => {
+                if let Some(source) = source.as_deref()
+                    && source != vendor
+                {
+                    warnings.push(Warning {
+                        field: Field::Messages,
+                        code: "reasoning_not_replayable".to_owned(),
+                        message: format!(
+                            "{at} carries reasoning from {source:?}, not {vendor:?}, so it was not \
+                             replayed"
+                        ),
+                    });
+                    skipped_reasoning = true;
+                    continue;
+                }
+                if fragment.is_empty() {
+                    warnings.push(Warning {
+                        field: Field::Messages,
+                        code: "reasoning_not_replayable".to_owned(),
+                        message: format!(
+                            "{at} carries reasoning with no text, so it was not replayed"
+                        ),
+                    });
+                    skipped_reasoning = true;
+                    continue;
+                }
+                reasoning.push_str(fragment);
+            }
             Part::ToolCall { call } => calls.push(json!({
                 "id": call.id,
                 "type": "function",
@@ -816,7 +1001,7 @@ fn assistant_message(message: &Message, message_index: usize) -> Result<Value> {
     if !text.is_empty() || !calls.is_empty() {
         // The replay of a tool call carries an empty content string rather than a missing field: the
         // wire's own examples spell the turn with both, and a missing `content` is a different shape.
-        wire.insert("content".to_owned(), json!(text));
+        wire.insert("content".to_owned(), json!(text.into_string()));
     }
     if !reasoning.is_empty() {
         wire.insert("reasoning_content".to_owned(), json!(reasoning));
@@ -825,16 +1010,23 @@ fn assistant_message(message: &Message, message_index: usize) -> Result<Value> {
         wire.insert("tool_calls".to_owned(), Value::Array(calls));
     }
     if wire.len() == 1 {
+        if skipped_reasoning {
+            return Ok(None);
+        }
         return Err(Error::unsupported(
             "an assistant turn with no prose, reasoning or tool call has nothing to replay",
         )
         .at(format!("messages[{message_index}]")));
     }
-    Ok(Value::Object(wire))
+    Ok(Some(Value::Object(wire)))
 }
 
 /// One tool message's results, each as a message of its own.
-fn tool_messages(message: &Message, message_index: usize) -> Result<Vec<Value>> {
+fn tool_messages(
+    message: &Message,
+    message_index: usize,
+    warnings: &mut Vec<Warning>,
+) -> Result<Vec<Value>> {
     let mut wire = Vec::with_capacity(message.content.0.len());
     for (part_index, part) in message.content.0.iter().enumerate() {
         let at = format!("messages[{message_index}].content[{part_index}]");
@@ -845,50 +1037,72 @@ fn tool_messages(message: &Message, message_index: usize) -> Result<Vec<Value>> 
             ))
             .at(at));
         };
-        let mut content = String::new();
+        let mut content = Paragraph::new();
         for (inner_index, inner) in result.content.0.iter().enumerate() {
+            let inner_at = format!("{at}.content[{inner_index}]");
             match inner {
-                Part::Text { text } => content.push_str(text),
-                Part::Data { value, .. } => content.push_str(&value.to_string()),
+                Part::Text {
+                    text, citations, ..
+                } => {
+                    warn_citations_not_replayable(&inner_at, citations.len(), warnings);
+                    content.push_text(text);
+                }
+                Part::Data { value, .. } => content.push_data(value),
                 other => {
                     return Err(Error::unsupported(format!(
                         "this wire's tool result is text, and messages[{message_index}].\
                          content[{part_index}].content[{inner_index}] is a {:?} part",
                         other.kind()
                     ))
-                    .at(format!(
-                        "messages[{message_index}].content[{part_index}].content[{inner_index}]"
-                    )));
+                    .at(inner_at));
                 }
             }
         }
         wire.push(json!({
             "role": "tool",
-            "content": content,
+            "content": content.into_string(),
             "tool_call_id": result.call_id,
         }));
     }
     Ok(wire)
 }
 
-/// A list of content items, as a string when the whole of it is prose.
+/// A list of content items, as a string when every part is prose.
 ///
 /// A prose-only turn is sent as one string, the shape the host accepts for plain text; several prose
-/// parts are joined in the order the caller wrote them. A message that includes media, or that has a
-/// content part addressed by `content_options`, is sent as an array, because there a part's kind is
-/// part of what the model is given.
-fn text_or_array(items: Vec<Value>, may_use_string: bool) -> Value {
-    if may_use_string {
-        let mut text = String::new();
-        for item in &items {
-            match item.get("text").and_then(Value::as_str) {
-                Some(fragment) => text.push_str(fragment),
-                None => return Value::Array(items),
-            }
-        }
-        return json!(text);
+/// parts are joined in the order the caller wrote them. A message that includes data or media, or
+/// that has a content part addressed by `content_options`, is sent as an array, because there a
+/// part's kind is part of what the model is given. The caller decides from the parts, because a data
+/// item is spelled with the same `text` key as prose.
+fn text_or_array(items: Vec<Value>, all_prose: bool) -> Value {
+    if !all_prose {
+        return Value::Array(items);
     }
-    Value::Array(items)
+    let mut text = String::new();
+    for item in &items {
+        match item.get("text").and_then(Value::as_str) {
+            Some(fragment) => text.push_str(fragment),
+            None => return Value::Array(items),
+        }
+    }
+    json!(text)
+}
+
+/// Report one text part whose citations this wire's message string has no field to replay.
+///
+/// The prose is still sent; the loss is reported once per part with its coordinate and count.
+fn warn_citations_not_replayable(at: &str, citation_count: usize, warnings: &mut Vec<Warning>) {
+    if citation_count == 0 {
+        return;
+    }
+    warnings.push(Warning {
+        field: Field::Messages,
+        code: "citations_not_replayable".to_owned(),
+        message: format!(
+            "{at} carries {citation_count} citation(s), and this wire's message content is a \
+             string with no citations field, so only its text was sent"
+        ),
+    });
 }
 
 /// The wire's role word.
@@ -932,7 +1146,10 @@ mod tests {
     use crate::ErrorKind;
     use crate::inference::ModelRef;
     use crate::inference::driver::dashscope::ImageDetail;
-    use crate::message::{Content, MediaSource, PartKind, ToolArguments, ToolCall, ToolName};
+    use crate::message::{
+        Citation, CitationLocation, Content, MediaSource, PartKind, TimedSpan, ToolArguments,
+        ToolCall, ToolName, TranscriptMeta,
+    };
 
     fn model() -> ModelRef {
         ModelRef::new("dashscope/qwen3-vl-plus").unwrap()
@@ -964,8 +1181,19 @@ mod tests {
         request
     }
 
+    fn prepared(request: &ModelRequest) -> Prepared {
+        build(&model(), request, &config(), false).unwrap()
+    }
+
     fn body(request: &ModelRequest) -> Value {
-        build(&model(), request, &config(), false).unwrap().body
+        prepared(request).body
+    }
+
+    fn data(value: Value) -> Part {
+        Part::Data {
+            media_type: None,
+            value,
+        }
     }
 
     #[test]
@@ -986,14 +1214,79 @@ mod tests {
             content: Content::new([
                 Part::Text {
                     text: "one ".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
                 Part::Text {
                     text: "two".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
             ]),
             metadata: None,
         }]));
         assert_eq!(body["input"]["messages"][0]["content"], "one two");
+    }
+
+    #[test]
+    fn data_alone_in_a_system_or_user_turn_stays_a_separate_item() {
+        for role in [Role::System, Role::User] {
+            let body = body(&request(vec![Message {
+                role,
+                content: Content::new([data(json!({"answer": 42}))]),
+                metadata: None,
+            }]));
+            assert_eq!(
+                body["input"]["messages"][0]["content"],
+                json!([{"text": "{\"answer\":42}"}]),
+                "{role:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn consecutive_data_parts_keep_their_own_items_in_order() {
+        let body = body(&request(vec![Message {
+            role: Role::User,
+            content: Content::new([data(json!({"a": 1})), data(json!({"b": 2}))]),
+            metadata: None,
+        }]));
+        assert_eq!(
+            body["input"]["messages"][0]["content"],
+            json!([
+                {"text": "{\"a\":1}"},
+                {"text": "{\"b\":2}"},
+            ])
+        );
+    }
+
+    #[test]
+    fn mixed_prose_and_data_keep_their_order_as_separate_items() {
+        let body = body(&request(vec![Message {
+            role: Role::User,
+            content: Content::new([
+                Part::Text {
+                    text: "before".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
+                },
+                data(json!({"k": 1})),
+                Part::Text {
+                    text: "after".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
+                },
+            ]),
+            metadata: None,
+        }]));
+        assert_eq!(
+            body["input"]["messages"][0]["content"],
+            json!([
+                {"text": "before"},
+                {"text": "{\"k\":1}"},
+                {"text": "after"},
+            ])
+        );
     }
 
     #[test]
@@ -1012,6 +1305,241 @@ mod tests {
             messages[1]["content"], "in the transcript",
             "an existing system message keeps its place"
         );
+    }
+
+    #[test]
+    fn instructions_with_data_use_an_item_array_and_keep_order() {
+        let mut request = request(vec![Message::user("hi")]);
+        request.instructions = Some(Arc::new(Content::new([
+            Part::Text {
+                text: "be ".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
+            },
+            data(json!({"tone": "terse"})),
+            Part::Text {
+                text: " terse".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
+            },
+        ])));
+        let body = body(&request);
+        assert_eq!(
+            body["input"]["messages"][0]["content"],
+            json!([
+                {"text": "be "},
+                {"text": "{\"tone\":\"terse\"}"},
+                {"text": " terse"},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_system_turn_of_pure_prose_is_one_string_message_and_keeps_its_role() {
+        let body = body(&request(vec![Message {
+            role: Role::System,
+            content: Content::new([
+                Part::Text {
+                    text: "be ".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
+                },
+                Part::Text {
+                    text: "terse".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
+                },
+            ]),
+            metadata: None,
+        }]));
+        assert_eq!(body["input"]["messages"][0]["role"], "system");
+        assert_eq!(body["input"]["messages"][0]["content"], "be terse");
+    }
+
+    #[test]
+    fn a_system_turn_keeps_prose_and_data_as_separate_items_in_order() {
+        let body = body(&request(vec![Message {
+            role: Role::System,
+            content: Content::new([
+                Part::Text {
+                    text: "be ".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
+                },
+                data(json!({"tone": "terse"})),
+                Part::Text {
+                    text: " terse".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
+                },
+            ]),
+            metadata: None,
+        }]));
+        assert_eq!(
+            body["input"]["messages"][0]["content"],
+            json!([
+                {"text": "be "},
+                {"text": "{\"tone\":\"terse\"}"},
+                {"text": " terse"},
+            ])
+        );
+        assert_eq!(body["input"]["messages"][0]["role"], "system");
+    }
+
+    #[test]
+    fn a_system_turn_refuses_every_media_kind_at_its_part_coordinate() {
+        let media = |kind: &str, source| match kind {
+            "image" => Part::Image { source },
+            "audio" => Part::Audio {
+                source,
+                format: Some("mp3".to_owned()),
+                duration_millis: None,
+                subtitles: None,
+            },
+            "video" => Part::Video { source },
+            "file" => Part::File { source, name: None },
+            _ => unreachable!(),
+        };
+        for (name, part) in [
+            (
+                "Image",
+                media(
+                    "image",
+                    MediaSource::Url {
+                        media_type: "image/png".to_owned(),
+                        url: "https://example.com/a.png".to_owned(),
+                    },
+                ),
+            ),
+            (
+                "Audio",
+                media(
+                    "audio",
+                    MediaSource::Inline {
+                        media_type: "audio/mpeg".to_owned(),
+                        bytes: vec![1, 2, 3],
+                    },
+                ),
+            ),
+            (
+                "Video",
+                media(
+                    "video",
+                    MediaSource::Url {
+                        media_type: "video/mp4".to_owned(),
+                        url: "https://example.com/a.mp4".to_owned(),
+                    },
+                ),
+            ),
+            (
+                "File",
+                media(
+                    "file",
+                    MediaSource::Url {
+                        media_type: "application/pdf".to_owned(),
+                        url: "https://example.com/a.pdf".to_owned(),
+                    },
+                ),
+            ),
+        ] {
+            let error = build(
+                &model(),
+                &request(vec![Message {
+                    role: Role::System,
+                    content: Content::new([
+                        Part::Text {
+                            text: "describe".to_owned(),
+                            citations: Vec::new(),
+                            transcript: None,
+                        },
+                        part,
+                    ]),
+                    metadata: None,
+                }]),
+                &config(),
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unsupported, "{name}");
+            assert_eq!(
+                error.field.as_deref(),
+                Some("messages[0].content[1]"),
+                "{name}"
+            );
+            assert!(error.message.contains(name), "{name}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn a_system_turn_refuses_the_same_kinds_instructions_refuse() {
+        let image = Part::Image {
+            source: MediaSource::Url {
+                media_type: "image/png".to_owned(),
+                url: "https://example.com/a.png".to_owned(),
+            },
+        };
+        let mut with_instructions = request(vec![Message::user("hi")]);
+        with_instructions.instructions = Some(Arc::new(Content::new([image.clone()])));
+        let error = build(&model(), &with_instructions, &config(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(error.field.as_deref(), Some("instructions[0]"));
+
+        let with_system = request(vec![Message {
+            role: Role::System,
+            content: Content::new([image]),
+            metadata: None,
+        }]);
+        let error = build(&model(), &with_system, &config(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(error.field.as_deref(), Some("messages[0].content[0]"));
+    }
+
+    #[test]
+    fn content_options_on_a_system_turn_apply_and_are_consumed() {
+        let mut options = GenerationOptions::default();
+        options.content_options.insert(
+            PartAddress {
+                message_index: 0,
+                part_index: 0,
+            },
+            ContentOptions {
+                cache_control: true,
+                ..ContentOptions::default()
+            },
+        );
+        options.content_options.insert(
+            PartAddress {
+                message_index: 0,
+                part_index: 1,
+            },
+            ContentOptions {
+                cache_control: true,
+                ..ContentOptions::default()
+            },
+        );
+        let body = body(&with_options(
+            options,
+            vec![Message {
+                role: Role::System,
+                content: Content::new([
+                    Part::Text {
+                        text: "be ".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
+                    },
+                    data(json!({"tone": "terse"})),
+                ]),
+                metadata: None,
+            }],
+        ));
+        assert_eq!(
+            body["input"]["messages"][0]["content"],
+            json!([
+                {"text": "be ", "cache_control": {"type": "ephemeral"}},
+                {"text": "{\"tone\":\"terse\"}", "cache_control": {"type": "ephemeral"}},
+            ])
+        );
+        assert_eq!(body["input"]["messages"][0]["role"], "system");
     }
 
     #[test]
@@ -1069,8 +1597,110 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_replays_in_its_own_field_and_not_in_the_visible_content() {
+    fn tool_result_prose_and_data_are_joined_with_newline_boundaries() {
         let body = body(&request(vec![
+            Message::user("read it"),
+            Message {
+                role: Role::Tool,
+                content: Content::new([Part::ToolResult {
+                    result: crate::message::ToolResult::ok(
+                        "call_1",
+                        Content::new([
+                            Part::Text {
+                                text: "one ".to_owned(),
+                                citations: Vec::new(),
+                                transcript: None,
+                            },
+                            Part::Text {
+                                text: "two".to_owned(),
+                                citations: Vec::new(),
+                                transcript: None,
+                            },
+                            data(json!({"a": 1})),
+                            data(json!({"b": 2})),
+                            Part::Text {
+                                text: "three ".to_owned(),
+                                citations: Vec::new(),
+                                transcript: None,
+                            },
+                            Part::Text {
+                                text: "four".to_owned(),
+                                citations: Vec::new(),
+                                transcript: None,
+                            },
+                        ]),
+                    ),
+                }]),
+                metadata: None,
+            },
+        ]));
+        assert_eq!(
+            body["input"]["messages"][1]["content"],
+            "one two\n{\"a\":1}\n{\"b\":2}\nthree four"
+        );
+    }
+
+    #[test]
+    fn tool_result_data_alone_is_its_json_text() {
+        let body = body(&request(vec![
+            Message::user("read it"),
+            Message {
+                role: Role::Tool,
+                content: Content::new([Part::ToolResult {
+                    result: crate::message::ToolResult::ok(
+                        "call_1",
+                        Content::new([data(json!({"a": 1}))]),
+                    ),
+                }]),
+                metadata: None,
+            },
+        ]));
+        assert_eq!(body["input"]["messages"][1]["content"], "{\"a\":1}");
+    }
+
+    #[test]
+    fn a_tool_result_image_is_refused_as_unsupported() {
+        let error = build(
+            &model(),
+            &request(vec![
+                Message::user("read it"),
+                Message {
+                    role: Role::Tool,
+                    content: Content::new([Part::ToolResult {
+                        result: crate::message::ToolResult::ok(
+                            "call_1",
+                            Content::new([
+                                Part::Text {
+                                    text: "screenshot".to_owned(),
+                                    citations: Vec::new(),
+                                    transcript: None,
+                                },
+                                Part::Image {
+                                    source: MediaSource::Inline {
+                                        media_type: "image/png".to_owned(),
+                                        bytes: vec![1, 2, 3],
+                                    },
+                                },
+                            ]),
+                        ),
+                    }]),
+                    metadata: None,
+                },
+            ]),
+            &config(),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(
+            error.field.as_deref(),
+            Some("messages[1].content[0].content[1]")
+        );
+    }
+
+    #[test]
+    fn reasoning_replays_in_its_own_field_and_not_in_the_visible_content() {
+        let prepared = prepared(&request(vec![
             Message::user("hi"),
             Message {
                 role: Role::Assistant,
@@ -1083,14 +1713,256 @@ mod tests {
                     },
                     Part::Text {
                         text: "hello".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
                     },
                 ]),
                 metadata: None,
             },
         ]));
-        let message = &body["input"]["messages"][1];
+        assert!(prepared.warnings.is_empty());
+        let message = &prepared.body["input"]["messages"][1];
         assert_eq!(message["content"], "hello");
         assert_eq!(message["reasoning_content"], "weighing");
+    }
+
+    #[test]
+    fn reasoning_with_no_source_replays_without_a_warning() {
+        let prepared = prepared(&request(vec![
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                content: Content::new([
+                    Part::Reasoning {
+                        text: "weighing".to_owned(),
+                        signature: None,
+                        id: None,
+                        source: None,
+                    },
+                    Part::Text {
+                        text: "hello".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
+                    },
+                ]),
+                metadata: None,
+            },
+        ]));
+        assert!(prepared.warnings.is_empty());
+        let message = &prepared.body["input"]["messages"][1];
+        assert_eq!(message["content"], "hello");
+        assert_eq!(message["reasoning_content"], "weighing");
+    }
+
+    #[test]
+    fn an_empty_signature_does_not_block_non_empty_reasoning_replay() {
+        let prepared = prepared(&request(vec![
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                content: Content::new([Part::Reasoning {
+                    text: "weighing".to_owned(),
+                    signature: Some(String::new()),
+                    id: Some("rs_1".to_owned()),
+                    source: Some("dashscope".to_owned()),
+                }]),
+                metadata: None,
+            },
+        ]));
+        assert!(prepared.warnings.is_empty());
+        assert_eq!(
+            prepared.body["input"]["messages"][1]["reasoning_content"],
+            "weighing"
+        );
+    }
+
+    #[test]
+    fn reasoning_from_another_vendor_is_skipped_and_warned_about() {
+        let prepared = prepared(&request(vec![
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                content: Content::new([
+                    Part::Text {
+                        text: "answer".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
+                    },
+                    Part::Reasoning {
+                        text: "weighing".to_owned(),
+                        signature: Some("sig".to_owned()),
+                        id: Some("rs_1".to_owned()),
+                        source: Some("openai".to_owned()),
+                    },
+                ]),
+                metadata: None,
+            },
+        ]));
+        assert_eq!(prepared.warnings.len(), 1);
+        let warning = &prepared.warnings[0];
+        assert_eq!(warning.field, Field::Messages);
+        assert_eq!(warning.code, "reasoning_not_replayable");
+        assert!(
+            warning.message.contains("messages[1].content[1]"),
+            "{warning:?}"
+        );
+        assert!(warning.message.contains("openai"), "{warning:?}");
+        assert!(warning.message.contains("dashscope"), "{warning:?}");
+        let message = &prepared.body["input"]["messages"][1];
+        assert_eq!(message["content"], "answer");
+        assert!(message.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn reasoning_with_empty_text_is_skipped_and_warned_about() {
+        for source in [None, Some("dashscope".to_owned())] {
+            let prepared = prepared(&request(vec![
+                Message::user("hi"),
+                Message {
+                    role: Role::Assistant,
+                    content: Content::new([
+                        Part::Text {
+                            text: "answer".to_owned(),
+                            citations: Vec::new(),
+                            transcript: None,
+                        },
+                        Part::Reasoning {
+                            text: String::new(),
+                            signature: Some("sig".to_owned()),
+                            id: Some("rs_1".to_owned()),
+                            source: source.clone(),
+                        },
+                    ]),
+                    metadata: None,
+                },
+            ]));
+            assert_eq!(prepared.warnings.len(), 1, "{source:?}");
+            let warning = &prepared.warnings[0];
+            assert_eq!(warning.field, Field::Messages, "{source:?}");
+            assert_eq!(warning.code, "reasoning_not_replayable", "{source:?}");
+            assert!(
+                warning.message.contains("messages[1].content[1]"),
+                "{source:?}: {warning:?}"
+            );
+            assert!(
+                warning.message.contains("no text"),
+                "{source:?}: {warning:?}"
+            );
+            let message = &prepared.body["input"]["messages"][1];
+            assert_eq!(message["content"], "answer", "{source:?}");
+            assert!(message.get("reasoning_content").is_none(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn an_assistant_turn_with_only_skipped_reasoning_is_omitted_and_warned_about() {
+        for reasoning in [
+            Part::Reasoning {
+                text: "weighing".to_owned(),
+                signature: None,
+                id: None,
+                source: Some("openai".to_owned()),
+            },
+            Part::Reasoning {
+                text: String::new(),
+                signature: Some("sig".to_owned()),
+                id: Some("rs_1".to_owned()),
+                source: Some("dashscope".to_owned()),
+            },
+        ] {
+            let prepared = prepared(&request(vec![
+                Message::user("hi"),
+                Message {
+                    role: Role::Assistant,
+                    content: Content::new([reasoning.clone()]),
+                    metadata: None,
+                },
+            ]));
+            assert_eq!(prepared.warnings.len(), 1);
+            assert_eq!(prepared.warnings[0].code, "reasoning_not_replayable");
+            assert_eq!(
+                prepared.body["input"]["messages"].as_array().unwrap().len(),
+                1,
+                "only the user turn is sent: {}",
+                prepared.body
+            );
+            assert_eq!(prepared.body["input"]["messages"][0]["role"], "user");
+        }
+    }
+
+    #[test]
+    fn a_request_with_only_skipped_reasoning_uses_the_empty_request_error() {
+        let error = build(
+            &model(),
+            &request(vec![Message {
+                role: Role::Assistant,
+                content: Content::new([Part::Reasoning {
+                    text: String::new(),
+                    signature: Some("sig".to_owned()),
+                    id: Some("rs_1".to_owned()),
+                    source: Some("dashscope".to_owned()),
+                }]),
+                metadata: None,
+            }]),
+            &config(),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("messages"));
+        assert!(error.message.contains("no messages"), "{error:?}");
+    }
+
+    #[test]
+    fn assistant_prose_and_data_are_joined_with_newline_boundaries() {
+        let body = body(&request(vec![
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                content: Content::new([
+                    Part::Text {
+                        text: "one ".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
+                    },
+                    Part::Text {
+                        text: "two".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
+                    },
+                    data(json!({"a": 1})),
+                    data(json!({"b": 2})),
+                    Part::Text {
+                        text: "three ".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
+                    },
+                    Part::Text {
+                        text: "four".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
+                    },
+                ]),
+                metadata: None,
+            },
+        ]));
+        assert_eq!(
+            body["input"]["messages"][1]["content"],
+            "one two\n{\"a\":1}\n{\"b\":2}\nthree four"
+        );
+    }
+
+    #[test]
+    fn assistant_data_alone_is_its_json_text() {
+        let body = body(&request(vec![
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                content: Content::new([data(json!({"a": 1}))]),
+                metadata: None,
+            },
+        ]));
+        assert_eq!(body["input"]["messages"][1]["content"], "{\"a\":1}");
     }
 
     #[test]
@@ -1119,6 +1991,7 @@ mod tests {
                 source,
                 format: Some("mp3".to_owned()),
                 duration_millis: None,
+                subtitles: None,
             },
             "video" => Part::Video { source },
             "file" => Part::File { source, name: None },
@@ -1202,6 +2075,84 @@ mod tests {
         assert_eq!(item["min_pixels"], 128);
         assert_eq!(item["max_pixels"], 1024);
         assert_eq!(item["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn content_options_on_prose_force_an_item_array_instead_of_a_string() {
+        let mut options = GenerationOptions::default();
+        options.content_options.insert(
+            PartAddress {
+                message_index: 0,
+                part_index: 0,
+            },
+            ContentOptions {
+                cache_control: true,
+                ..ContentOptions::default()
+            },
+        );
+        let body = body(&with_options(
+            options,
+            vec![Message {
+                role: Role::User,
+                content: Content::new([
+                    Part::Text {
+                        text: "one ".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
+                    },
+                    Part::Text {
+                        text: "two".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
+                    },
+                ]),
+                metadata: None,
+            }],
+        ));
+        assert_eq!(
+            body["input"]["messages"][0]["content"],
+            json!([
+                {"text": "one ", "cache_control": {"type": "ephemeral"}},
+                {"text": "two"},
+            ])
+        );
+    }
+
+    #[test]
+    fn content_options_on_data_keep_it_an_item_with_its_settings() {
+        let mut options = GenerationOptions::default();
+        options.content_options.insert(
+            PartAddress {
+                message_index: 0,
+                part_index: 1,
+            },
+            ContentOptions {
+                cache_control: true,
+                ..ContentOptions::default()
+            },
+        );
+        let body = body(&with_options(
+            options,
+            vec![Message {
+                role: Role::User,
+                content: Content::new([
+                    Part::Text {
+                        text: "note".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
+                    },
+                    data(json!({"note": "cached"})),
+                ]),
+                metadata: None,
+            }],
+        ));
+        assert_eq!(
+            body["input"]["messages"][0]["content"],
+            json!([
+                {"text": "note"},
+                {"text": "{\"note\":\"cached\"}", "cache_control": {"type": "ephemeral"}},
+            ])
+        );
     }
 
     #[test]
@@ -1716,5 +2667,282 @@ mod tests {
         let error = build(&model(), &request, &config(), false).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
         assert_eq!(error.field.as_deref(), Some("tools[1].input_schema"));
+    }
+
+    fn citation() -> Citation {
+        Citation {
+            span: None,
+            cited_text: None,
+            location: CitationLocation::Url {
+                url: "https://example.com/a".to_owned(),
+                title: Some("A".to_owned()),
+                encrypted_index: None,
+            },
+            source: Some("dashscope".to_owned()),
+        }
+    }
+
+    fn text_with_citations(text: &str, citations: usize) -> Part {
+        Part::Text {
+            text: text.to_owned(),
+            citations: vec![citation(); citations],
+            transcript: None,
+        }
+    }
+
+    fn transcribed_text(text: &str) -> Part {
+        Part::Text {
+            text: text.to_owned(),
+            citations: Vec::new(),
+            transcript: Some(TranscriptMeta {
+                language: Some("transcript-language-sentinel".to_owned()),
+                emotion: Some("transcript-emotion-sentinel".to_owned()),
+                segments: Some(vec![TimedSpan {
+                    text: "transcript-segment-sentinel".to_owned(),
+                    start_millis: Some(0.0),
+                    end_millis: Some(250.0),
+                    text_start: Some(0),
+                    text_end: Some(26),
+                    words: None,
+                    additional_fields: BTreeMap::from([(
+                        "segment_extra".to_owned(),
+                        json!("transcript-segment-extra-sentinel"),
+                    )]),
+                }]),
+                words: Some(vec![TimedSpan {
+                    text: "transcript-word-sentinel".to_owned(),
+                    start_millis: Some(10.0),
+                    end_millis: Some(20.0),
+                    text_start: Some(0),
+                    text_end: Some(22),
+                    words: None,
+                    additional_fields: BTreeMap::from([(
+                        "word_extra".to_owned(),
+                        json!("transcript-word-extra-sentinel"),
+                    )]),
+                }]),
+                additional_annotations: vec![json!({
+                    "type": "transcript-annotation-sentinel"
+                })],
+                additional_fields: BTreeMap::from([(
+                    "task".to_owned(),
+                    json!("transcript-field-sentinel"),
+                )]),
+            }),
+        }
+    }
+
+    fn assert_citation_warning(warning: &Warning, at: &str, count: usize) {
+        assert_eq!(warning.field, Field::Messages);
+        assert_eq!(warning.code, "citations_not_replayable");
+        assert!(warning.message.contains(at), "{warning:?}");
+        assert!(warning.message.contains(&count.to_string()), "{warning:?}");
+    }
+
+    #[test]
+    fn assistant_prose_with_citations_sends_prose_only_and_warns_once_per_part() {
+        let prepared = prepared(&request(vec![
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                content: Content::new([
+                    text_with_citations("one ", 1),
+                    data(json!({"a": 1})),
+                    text_with_citations("two ", 2),
+                    text_with_citations("three", 0),
+                ]),
+                metadata: None,
+            },
+        ]));
+        assert_eq!(
+            prepared.body["input"]["messages"][1]["content"],
+            "one \n{\"a\":1}\ntwo three"
+        );
+        assert_eq!(prepared.warnings.len(), 2);
+        assert_citation_warning(&prepared.warnings[0], "messages[1].content[0]", 1);
+        assert_citation_warning(&prepared.warnings[1], "messages[1].content[2]", 2);
+    }
+
+    #[test]
+    fn user_and_system_prose_with_citations_warn_at_their_part_coordinates() {
+        let prepared = prepared(&request(vec![
+            Message {
+                role: Role::System,
+                content: Content::new([text_with_citations("rules", 2)]),
+                metadata: None,
+            },
+            Message {
+                role: Role::User,
+                content: Content::new([
+                    data(json!({"k": 1})),
+                    text_with_citations("question", 1),
+                    text_with_citations("plain", 0),
+                ]),
+                metadata: None,
+            },
+        ]));
+        assert_eq!(prepared.body["input"]["messages"][0]["content"], "rules");
+        assert_eq!(
+            prepared.body["input"]["messages"][1]["content"],
+            json!([
+                {"text": "{\"k\":1}"},
+                {"text": "question"},
+                {"text": "plain"},
+            ])
+        );
+        assert_eq!(prepared.warnings.len(), 2);
+        assert_citation_warning(&prepared.warnings[0], "messages[0].content[0]", 2);
+        assert_citation_warning(&prepared.warnings[1], "messages[1].content[1]", 1);
+    }
+
+    #[test]
+    fn instructions_with_citations_warn_at_the_instruction_coordinate() {
+        let mut request = request(vec![Message::user("hi")]);
+        request.instructions = Some(Arc::new(Content::new([
+            text_with_citations("be ", 1),
+            data(json!({"tone": "terse"})),
+            text_with_citations(" terse", 2),
+            text_with_citations("", 0),
+        ])));
+        let prepared = prepared(&request);
+        assert_eq!(
+            prepared.body["input"]["messages"][0]["content"],
+            json!([
+                {"text": "be "},
+                {"text": "{\"tone\":\"terse\"}"},
+                {"text": " terse"},
+                {"text": ""},
+            ])
+        );
+        assert_eq!(prepared.warnings.len(), 2);
+        assert_citation_warning(&prepared.warnings[0], "instructions[0]", 1);
+        assert_citation_warning(&prepared.warnings[1], "instructions[2]", 2);
+    }
+
+    #[test]
+    fn tool_result_prose_with_citations_warns_at_the_nested_coordinate_and_keeps_paragraph_layout()
+    {
+        let prepared = prepared(&request(vec![
+            Message::user("read it"),
+            Message {
+                role: Role::Tool,
+                content: Content::new([Part::ToolResult {
+                    result: crate::message::ToolResult::ok(
+                        "call_1",
+                        Content::new([
+                            text_with_citations("one ", 1),
+                            data(json!({"a": 1})),
+                            text_with_citations("two ", 2),
+                            text_with_citations("three", 0),
+                        ]),
+                    ),
+                }]),
+                metadata: None,
+            },
+        ]));
+        assert_eq!(
+            prepared.body["input"]["messages"][1]["content"],
+            "one \n{\"a\":1}\ntwo three"
+        );
+        assert_eq!(prepared.warnings.len(), 2);
+        assert_citation_warning(
+            &prepared.warnings[0],
+            "messages[1].content[0].content[0]",
+            1,
+        );
+        assert_citation_warning(
+            &prepared.warnings[1],
+            "messages[1].content[0].content[2]",
+            2,
+        );
+    }
+
+    #[test]
+    fn a_transcript_is_not_replayed_and_produces_no_warning() {
+        let mut request = request(vec![
+            Message {
+                role: Role::User,
+                content: Content::new([transcribed_text("user prose")]),
+                metadata: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: Content::new([transcribed_text("assistant prose")]),
+                metadata: None,
+            },
+        ]);
+        request.instructions = Some(Arc::new(Content::new([transcribed_text(
+            "instruction prose",
+        )])));
+        let prepared = prepared(&request);
+        assert!(prepared.warnings.is_empty(), "{:?}", prepared.warnings);
+        let messages = prepared.body["input"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "instruction prose");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "user prose");
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[2]["content"], "assistant prose");
+        let body = prepared.body.to_string();
+        for marker in [
+            "transcript",
+            "language",
+            "emotion",
+            "segments",
+            "words",
+            "additional_fields",
+            "additional_annotations",
+            "transcript-language-sentinel",
+            "transcript-emotion-sentinel",
+            "transcript-segment-sentinel",
+            "transcript-segment-extra-sentinel",
+            "transcript-word-sentinel",
+            "transcript-word-extra-sentinel",
+            "transcript-annotation-sentinel",
+            "transcript-field-sentinel",
+        ] {
+            assert!(!body.contains(marker), "{marker}: {body}");
+        }
+    }
+
+    #[test]
+    fn an_openai_source_citation_in_history_is_skipped_and_warned() {
+        let openai_citation = Citation {
+            span: None,
+            cited_text: None,
+            location: CitationLocation::Url {
+                url: "https://example.com/openai".to_owned(),
+                title: Some("OpenAI source".to_owned()),
+                encrypted_index: None,
+            },
+            source: Some("openai".to_owned()),
+        };
+        let prepared = prepared(&request(vec![
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                content: Content::new([Part::Text {
+                    text: "answer".to_owned(),
+                    citations: vec![openai_citation.clone()],
+                    transcript: None,
+                }]),
+                metadata: None,
+            },
+            Message {
+                role: Role::User,
+                content: Content::new([Part::Text {
+                    text: "question".to_owned(),
+                    citations: vec![openai_citation],
+                    transcript: None,
+                }]),
+                metadata: None,
+            },
+        ]));
+        assert_eq!(prepared.body["input"]["messages"][1]["content"], "answer");
+        assert_eq!(prepared.body["input"]["messages"][2]["content"], "question");
+        assert_eq!(prepared.warnings.len(), 2);
+        assert_citation_warning(&prepared.warnings[0], "messages[1].content[0]", 1);
+        assert_citation_warning(&prepared.warnings[1], "messages[2].content[0]", 1);
     }
 }

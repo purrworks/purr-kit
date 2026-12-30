@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use super::response;
 use super::stream::Assembler;
 use crate::error::ErrorKind;
-use crate::inference::{CacheTtl, FinishReason, ModelRef, StreamEvent};
-use crate::message::Part;
+use crate::inference::{CacheTtl, Field, FinishReason, ModelRef, StreamEvent, Warning};
+use crate::message::{Citation, CitationLocation, Part};
 
 fn requested() -> ModelRef {
     ModelRef::new("anthropic/claude-sonnet-4-5").unwrap()
@@ -524,9 +524,9 @@ fn a_block_this_driver_does_not_read_refuses_the_answer_the_stream_was_assemblin
 }
 
 #[test]
-fn a_citation_in_a_stream_reaches_the_answer_as_a_dropped_source() {
-    // This crate has no citation part, so the sources ride on the block and the answer reports the
-    // loss instead of the caller never learning there was one.
+fn a_citation_delta_reaches_the_answer_as_a_typed_citation() {
+    // Citations arrive one delta at a time on the block, so the block carries the whole list into the
+    // answer's mapping rather than dropping it as a warning.
     let mut assembler = assembler();
     feed(
         &mut assembler,
@@ -543,7 +543,22 @@ fn a_citation_in_a_stream_reaches_the_answer_as_a_dropped_source() {
                         "type": "web_search_result_location",
                         "url": "https://example.com",
                         "title": "sky",
-                        "cited_text": "blue"
+                        "cited_text": "blue",
+                        "encrypted_index": "enc_1"
+                    }
+                }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "citations_delta",
+                    "citation": {
+                        "type": "char_location",
+                        "cited_text": "blue",
+                        "document_index": 0,
+                        "start_char_index": 0,
+                        "end_char_index": 4
                     }
                 }
             }),
@@ -554,13 +569,76 @@ fn a_citation_in_a_stream_reaches_the_answer_as_a_dropped_source() {
     );
     let answer = assembler.into_answer().unwrap();
     assert_eq!(answer.message.content.as_text(), "the sky is blue");
-    assert_eq!(answer.warnings.len(), 1);
-    assert_eq!(answer.warnings[0].code, "citations_dropped");
-    assert!(
-        answer.warnings[0].message.contains("content[0]"),
-        "the warning names the block it was dropped from: {:?}",
-        answer.warnings[0]
+    assert!(answer.warnings.is_empty());
+    let Part::Text {
+        citations,
+        transcript,
+        ..
+    } = &answer.message.content.0[0]
+    else {
+        panic!("{:?}", answer.message.content.0[0]);
+    };
+    assert_eq!(transcript, &None);
+    assert_eq!(
+        citations,
+        &vec![
+            Citation {
+                span: None,
+                cited_text: Some("blue".to_owned()),
+                location: CitationLocation::Url {
+                    url: "https://example.com".to_owned(),
+                    title: Some("sky".to_owned()),
+                    encrypted_index: Some("enc_1".to_owned()),
+                },
+                source: Some("anthropic".to_owned()),
+            },
+            Citation {
+                span: None,
+                cited_text: Some("blue".to_owned()),
+                location: CitationLocation::DocumentChars {
+                    document_index: 0,
+                    document_title: None,
+                    file_id: None,
+                    start_char_index: 0,
+                    end_char_index: 4,
+                },
+                source: Some("anthropic".to_owned()),
+            },
+        ]
     );
+}
+
+#[test]
+fn request_warnings_stay_ahead_of_answer_warnings() {
+    let request_warning = Warning {
+        field: Field::Messages,
+        code: "citations_not_replayable".to_owned(),
+        message: "messages[1].content[0] skipped 1 citation(s)".to_owned(),
+    };
+    let mut assembler = Assembler::new(
+        "anthropic",
+        requested(),
+        Some("req_1".to_owned()),
+        vec![request_warning],
+    );
+    feed(
+        &mut assembler,
+        [
+            message_start(),
+            text_start(0),
+            text_delta(0, "hello"),
+            block_stop(0),
+            message_delta("stop_sequence", json!({"output_tokens": 1})),
+            message_stop(),
+        ],
+    );
+    let answer = assembler.into_answer().unwrap();
+    let codes: Vec<&str> = answer
+        .warnings
+        .iter()
+        .map(|warning| warning.code.as_str())
+        .collect();
+    assert_eq!(codes, ["citations_not_replayable", "stop_sequence"]);
 }
 
 #[test]

@@ -39,7 +39,8 @@ enum Draft {
     Text {
         /// The prose so far.
         text: String,
-        /// Sources this crate has no part for, kept so the answer's own mapping reports the loss.
+        /// Citation objects collected from `citations_delta` frames, joined onto the block so the
+        /// answer's own mapping turns them into typed citations.
         citations: Vec<Value>,
     },
     /// A reasoning trace, and the signature that arrives after the trace does.
@@ -318,9 +319,9 @@ impl Assembler {
                         }))
                     }
                     "citations_delta" => {
-                        // A citation has no part in this crate. It is kept on the block rather than
-                        // shown, so the answer says the sources were dropped instead of losing them
-                        // quietly. A citation delta on another kind of block, or one carrying no
+                        // Citations arrive one delta at a time and are kept on the block rather than
+                        // shown as an event, so the answer's mapping reads them once the whole block
+                        // exists. A citation delta on another kind of block, or one carrying no
                         // citation, is malformed rather than something to skip.
                         let Draft::Text { citations, .. } = self.block(index)? else {
                             return Err(not_this_kind(index, "citation"));

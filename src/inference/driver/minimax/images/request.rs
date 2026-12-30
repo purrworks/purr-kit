@@ -209,7 +209,7 @@ fn conversation(request: &ModelRequest) -> Result<Conversation> {
     for (index, part) in message.content.0.iter().enumerate() {
         let at = format!("messages[0].content[{index}]");
         match part {
-            Part::Text { text } => {
+            Part::Text { text, .. } => {
                 if prompt.is_some() {
                     return Err(
                         Error::invalid("an image operation takes exactly one text prompt").at(at),
@@ -423,6 +423,8 @@ mod tests {
             let mut request = request(Content::new([
                 Part::Text {
                     text: "make it blue".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
                 Part::Image {
                     source: MediaSource::Url {
@@ -449,6 +451,8 @@ mod tests {
         let mut request = request(Content::new([
             Part::Text {
                 text: "make it blue".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Image {
                 source: MediaSource::Inline {
@@ -501,6 +505,8 @@ mod tests {
             },
             Part::Text {
                 text: "x".repeat(PROMPT_LIMIT + 1),
+                citations: Vec::new(),
+                transcript: None,
             },
         ]));
         let error = build(&model(), &image_first, &config(), false).unwrap_err();
@@ -513,9 +519,13 @@ mod tests {
         let two_prompts = request(Content::new([
             Part::Text {
                 text: "one".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Text {
                 text: "two".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
         ]));
         let error = build(&model(), &two_prompts, &config(), false).unwrap_err();
@@ -524,6 +534,8 @@ mod tests {
         let too_many = request(Content::new(
             std::iter::once(Part::Text {
                 text: "edit".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             })
             .chain((0..17).map(|_| Part::Image {
                 source: MediaSource::Url {
@@ -578,6 +590,8 @@ mod tests {
         let audio = request(Content::new([
             Part::Text {
                 text: "a cat".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Audio {
                 source: MediaSource::Url {
@@ -586,6 +600,7 @@ mod tests {
                 },
                 format: None,
                 duration_millis: None,
+                subtitles: None,
             },
         ]));
         assert_eq!(
@@ -752,6 +767,8 @@ mod tests {
         let mut request = request(Content::new([
             Part::Text {
                 text: "edit".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Image {
                 source: MediaSource::Inline {
@@ -775,6 +792,8 @@ mod tests {
         let request = request(Content::new([
             Part::Text {
                 text: "edit".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Image {
                 source: MediaSource::Inline {
@@ -794,6 +813,8 @@ mod tests {
         let request = request(Content::new([
             Part::Text {
                 text: "make it winter".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::Image {
                 source: crate::message::MediaSource::Inline {

@@ -21,7 +21,7 @@ use crate::inference::{
     EmbedRequest, Embedder, FinishReason, ModelRef, Operation, Options, ProviderOptions,
     StreamEvent,
 };
-use crate::message::{Content, MediaSource, Message, Part, PartKind};
+use crate::message::{Citation, CitationLocation, Content, MediaSource, Message, Part, PartKind};
 
 fn driver(base_url: &str) -> DashScope {
     let config = Config {
@@ -59,6 +59,49 @@ fn accepted_options_are_declared_per_generation_operation() {
 fn request() -> ModelRequest {
     ModelRequest {
         messages: std::sync::Arc::from([Message::user("hi")]),
+        ..ModelRequest::default()
+    }
+}
+
+fn request_with_foreign_reasoning() -> ModelRequest {
+    ModelRequest {
+        messages: std::sync::Arc::from([
+            Message::user("hi"),
+            Message {
+                role: crate::message::Role::Assistant,
+                content: Content::new([Part::Reasoning {
+                    text: "weighing".to_owned(),
+                    signature: None,
+                    id: None,
+                    source: Some("openai".to_owned()),
+                }]),
+                metadata: None,
+            },
+        ]),
+        ..ModelRequest::default()
+    }
+}
+
+fn request_with_citations() -> ModelRequest {
+    ModelRequest {
+        messages: std::sync::Arc::from([Message {
+            role: crate::message::Role::User,
+            content: Content::new([Part::Text {
+                text: "hi".to_owned(),
+                citations: vec![Citation {
+                    span: None,
+                    cited_text: None,
+                    location: CitationLocation::Url {
+                        url: "https://example.com/a".to_owned(),
+                        title: Some("A".to_owned()),
+                        encrypted_index: None,
+                    },
+                    source: Some("dashscope".to_owned()),
+                }],
+                transcript: None,
+            }]),
+            metadata: None,
+        }]),
         ..ModelRequest::default()
     }
 }
@@ -117,6 +160,23 @@ fn text_answer() -> String {
         "usage": {"input_tokens": 4, "output_tokens": 2},
         "model": "qwen3-vl-plus-2026-01-01",
         "request_id": "body-1"
+    })
+    .to_string()
+}
+
+fn image_url_answer() -> String {
+    json!({
+        "output": {
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": [
+                    {"image": "https://example.com/a.png?sig=1"}
+                ]}
+            }]
+        },
+        "usage": {"input_tokens": 4, "output_tokens": 2},
+        "model": "qwen3-vl-plus-2026-01-01"
     })
     .to_string()
 }
@@ -290,6 +350,119 @@ async fn a_whole_call_posts_the_conversation_body_to_the_multimodal_route() {
 }
 
 #[tokio::test]
+async fn a_whole_call_reports_request_warnings_before_response_warnings() {
+    let (base, server) = serve("200 OK", "application/json", image_url_answer());
+    let driver = driver(&base);
+    let answer = driver
+        .provider()
+        .generate(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request_with_foreign_reasoning(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.warnings.len(), 2);
+    assert_eq!(answer.warnings[0].field, crate::inference::Field::Messages);
+    assert_eq!(answer.warnings[0].code, "reasoning_not_replayable");
+    assert_eq!(answer.warnings[1].field, crate::inference::Field::Output);
+    assert_eq!(answer.warnings[1].code, "expiring_url");
+
+    let sent = String::from_utf8(server.join().unwrap()).unwrap();
+    let body: Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+        body["input"]["messages"].as_array().unwrap().len(),
+        1,
+        "the skipped assistant turn is not sent: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_native_call_reports_request_warnings_before_response_warnings() {
+    let (base, server) = serve("200 OK", "application/json", image_url_answer());
+    let driver = driver(&base);
+    let answer = driver
+        .generate_native(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request_with_foreign_reasoning(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.warnings.len(), 2);
+    assert_eq!(answer.warnings[0].code, "reasoning_not_replayable");
+    assert_eq!(answer.warnings[1].code, "expiring_url");
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_streamed_call_reports_request_warnings_before_response_warnings() {
+    let body = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "message": {"role": "assistant", "content": [
+                    {"image": "https://example.com/a.png?sig=1"}
+                ]}
+            }]}
+        }),
+        json!({
+            "output": {"choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": ""}
+            }]},
+            "usage": {"input_tokens": 4, "output_tokens": 2},
+            "model": "qwen3-vl-plus-2026-01-01"
+        })
+    );
+    let (base, server) = serve("200 OK", "text/event-stream", body);
+    let driver = driver(&base);
+    let mut stream = driver
+        .provider()
+        .generate_stream(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request_with_foreign_reasoning(),
+        )
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        event.unwrap();
+    }
+    let answer = stream.result().unwrap();
+    assert_eq!(answer.warnings.len(), 2);
+    assert_eq!(answer.warnings[0].field, crate::inference::Field::Messages);
+    assert_eq!(answer.warnings[0].code, "reasoning_not_replayable");
+    assert_eq!(answer.warnings[1].field, crate::inference::Field::Output);
+    assert_eq!(answer.warnings[1].code, "expiring_url");
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_whole_call_reports_citation_warnings_before_response_warnings() {
+    let (base, server) = serve("200 OK", "application/json", image_url_answer());
+    let driver = driver(&base);
+    let answer = driver
+        .provider()
+        .generate(
+            &ModelRef::new("dashscope/qwen3-vl-plus").unwrap(),
+            request_with_citations(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.warnings.len(), 2);
+    assert_eq!(answer.warnings[0].field, crate::inference::Field::Messages);
+    assert_eq!(answer.warnings[0].code, "citations_not_replayable");
+    assert_eq!(answer.warnings[1].field, crate::inference::Field::Output);
+    assert_eq!(answer.warnings[1].code, "expiring_url");
+
+    let sent = String::from_utf8(server.join().unwrap()).unwrap();
+    let body: Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["input"]["messages"][0]["content"], "hi");
+    assert!(!body.to_string().contains("citation"), "{body}");
+}
+
+#[tokio::test]
 async fn a_picture_call_uses_the_same_route_and_carries_inline_media_as_a_data_uri() {
     let (base, server) = serve("200 OK", "application/json", text_answer());
     let driver = driver(&base);
@@ -305,6 +478,8 @@ async fn a_picture_call_uses_the_same_route_and_carries_inline_media_as_a_data_u
                 },
                 Part::Text {
                     text: "what is this?".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
             ]),
             metadata: None,
@@ -1298,6 +1473,7 @@ async fn transcription_posts_the_audio_turn_and_keeps_annotations() {
                 },
                 format: None,
                 duration_millis: None,
+                subtitles: None,
             }]),
             metadata: None,
         }]),
@@ -1314,10 +1490,21 @@ async fn transcription_posts_the_audio_turn_and_keeps_annotations() {
         .await
         .unwrap();
     assert_eq!(answer.message.content.as_text(), "hello");
-    assert!(answer.message.content.0.iter().any(|part| matches!(
-        part,
-        Part::Data { value, .. } if value["annotations"].as_array().is_some_and(|items| items.len() == 1)
-    )));
+    assert_eq!(answer.message.content.0.len(), 1);
+    let Part::Text {
+        text, transcript, ..
+    } = &answer.message.content.0[0]
+    else {
+        panic!("{:?}", answer.message.content.0[0]);
+    };
+    assert_eq!(text, "hello");
+    let transcript = transcript.as_ref().unwrap();
+    assert_eq!(transcript.language.as_deref(), Some("en"));
+    assert_eq!(transcript.emotion.as_deref(), Some("neutral"));
+    assert!(
+        transcript.additional_annotations.is_empty(),
+        "audio_info is modeled and is not repeated"
+    );
     assert_eq!(
         answer
             .outcome
@@ -1365,6 +1552,7 @@ async fn a_transcription_stream_emits_text_and_collects_annotations() {
                 },
                 format: None,
                 duration_millis: None,
+                subtitles: None,
             }]),
             metadata: None,
         }]),
@@ -1377,17 +1565,41 @@ async fn a_transcription_stream_emits_text_and_collects_annotations() {
         .await
         .unwrap();
     let mut text = String::new();
+    let mut part_ends = Vec::new();
+    let mut saw_whole_part = false;
     while let Some(event) = stream.next().await {
-        if let StreamEvent::Text { text: fragment, .. } = event.unwrap() {
-            text.push_str(&fragment);
+        match event.unwrap() {
+            StreamEvent::Text { text: fragment, .. } => text.push_str(&fragment),
+            StreamEvent::Part { .. } => saw_whole_part = true,
+            StreamEvent::PartEnd { index } => part_ends.push(index),
+            _ => {}
         }
     }
     assert_eq!(text, "hello");
+    assert!(
+        !saw_whole_part,
+        "metadata no longer emits a whole data part event"
+    );
+    assert_eq!(
+        part_ends,
+        vec![0],
+        "only the streamed text closes its part; no data part closes"
+    );
     let answer = stream.result().unwrap();
-    assert!(answer.message.content.0.iter().any(|part| matches!(
-        part,
-        Part::Data { value, .. } if value["annotations"].as_array().is_some_and(|items| items.len() == 1)
-    )));
+    assert_eq!(answer.message.content.0.len(), 1);
+    let Part::Text {
+        text, transcript, ..
+    } = &answer.message.content.0[0]
+    else {
+        panic!("{:?}", answer.message.content.0[0]);
+    };
+    assert_eq!(text, "hello");
+    let transcript = transcript.as_ref().unwrap();
+    assert_eq!(
+        transcript.additional_annotations,
+        vec![json!({"text": "hi"})],
+        "an unmodeled annotation is kept whole"
+    );
     server.join().unwrap();
 }
 

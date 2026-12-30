@@ -151,10 +151,21 @@ pub struct SearchOptions {
     /// Which search backend to use.
     pub search_strategy: Option<SearchStrategy>,
     /// Whether the answer reports the sources it used.
+    ///
+    /// The host returns them under `output.search_info.search_results`, and this driver maps them
+    /// into `Part::Text.citations`. Setting `enable_citation` or `citation_format` is not required
+    /// for the raw sources to be preserved.
     pub enable_source: Option<bool>,
-    /// Whether the answer carries citation markers.
+    /// Whether the answer carries citation markers in its prose.
+    ///
+    /// The markers (`[1]` or `[ref_1]`) stay in `Part::Text.text` as the host wrote them; this
+    /// setting and `citation_format` choose that spelling only and do not decide whether the raw
+    /// sources from `enable_source` are kept.
     pub enable_citation: Option<bool>,
-    /// Which citation spelling to use.
+    /// Which citation marker spelling to use in the answer text.
+    ///
+    /// It selects `[1]` or `[ref_1]` in the prose; it does not affect whether raw search sources are
+    /// preserved as citations.
     pub citation_format: Option<CitationFormat>,
     /// Parameters this driver has no typed field for.
     pub additional_parameters: BTreeMap<String, serde_json::Value>,

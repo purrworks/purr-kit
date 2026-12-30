@@ -533,6 +533,8 @@ async fn an_edit_posts_reference_data_uris_to_the_edits_resource() {
             content: Content::new([
                 Part::Text {
                     text: "make it blue".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
                 Part::Image {
                     source: MediaSource::Inline {
@@ -628,6 +630,7 @@ async fn speech_whole_posts_the_typed_body_and_decodes_hex() {
         Part::Audio {
             source: MediaSource::Inline { media_type, bytes },
             duration_millis: Some(11124),
+            subtitles: None,
             ..
         } if media_type == "audio/mpeg" && bytes == &[0, 1, 2]
     ));
@@ -839,6 +842,8 @@ async fn a_streamed_edit_posts_references_and_uses_image_edit_events() {
             content: Content::new([
                 Part::Text {
                     text: "make it blue".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
                 Part::Image {
                     source: MediaSource::Inline {
@@ -981,8 +986,11 @@ async fn streamed_speech_reaches_the_caller_and_assembles_the_final_payload() {
         Part::Audio {
             source: MediaSource::Inline { bytes, .. },
             duration_millis: Some(10),
+            subtitles: Some(subtitles),
             ..
         } if bytes == &[0, 1, 2]
+            && subtitles.len() == 1
+            && subtitles[0].text == "say this"
     ));
     let sent = server.join().unwrap();
     assert!(

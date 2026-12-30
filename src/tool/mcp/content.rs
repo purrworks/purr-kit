@@ -5,6 +5,22 @@
 //! is coverage: every block becomes a part or the call fails. A block this adapter skipped would read
 //! to a model as a tool that returned nothing, and "nothing" is an answer — one the server did not
 //! give.
+//!
+//! Only a `ResourceContents::BlobResourceContents` is classified by media type, using its MIME
+//! essence — the substring before `;`, trimmed and compared ASCII-case-insensitively. A concrete
+//! `image/*` becomes `Part::Image`, a concrete `audio/*` becomes `Part::Audio` with `format: None`
+//! and `duration_millis: None`, and a concrete `video/*` becomes `Part::Video`; the `MediaSource`
+//! keeps the server's original `media_type` string. `application/pdf`, text bytes (including
+//! `text/*`), an unknown or missing type, and a wildcard or incomplete type stay `Part::File`, with a
+//! missing type still `application/octet-stream`; a text blob is never guessed as UTF-8 into
+//! `Part::Text`, and invalid base64 is still an explicit error rather than an empty `File`. Media
+//! parts have no `name` field, so the resource URI is not kept, following `TextResourceContents`; a
+//! non-media file still uses the URI as `name`. Retaining a URI on media would need a separate public
+//! type change. `TextResourceContents`, `ResourceLink`, direct `ContentBlock::Image`/`Audio` blocks
+//! and `structuredContent` keep their existing mappings. The resulting `Part::Image` is what the
+//! OpenAI Responses tool output's `input_image` and the Anthropic `tool_result` image block already
+//! carry; DashScope's tool result still refuses image parts as `Unsupported`, so this contract does
+//! not claim every driver carries it.
 
 use base64::Engine;
 use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
@@ -60,7 +76,7 @@ pub(super) fn summary(content: &Content) -> String {
         .all(|part| matches!(part, Part::Text { .. }))
     {
         for part in &content.0 {
-            if let Part::Text { text } = part {
+            if let Part::Text { text, .. } = part {
                 summary.push_text(text);
             }
         }
@@ -71,7 +87,7 @@ pub(super) fn summary(content: &Content) -> String {
             summary.push_text("\n");
         }
         match part {
-            Part::Text { text } => summary.push_text(text),
+            Part::Text { text, .. } => summary.push_text(text),
             Part::Data { value, .. } => summary.push_json(value),
             Part::Image { source } => summary.push_text(&describe_media("image", source)),
             Part::Audio { source, .. } => summary.push_text(&describe_media("audio", source)),
@@ -217,6 +233,8 @@ fn part(block: &ContentBlock) -> Result<Part> {
     match block {
         ContentBlock::Text(text) => Ok(Part::Text {
             text: text.text.clone(),
+            citations: Vec::new(),
+            transcript: None,
         }),
         ContentBlock::Image(image) => Ok(Part::Image {
             source: inline(&image.mime_type, &image.data, "image")?,
@@ -227,6 +245,7 @@ fn part(block: &ContentBlock) -> Result<Part> {
             source: inline(&audio.mime_type, &audio.data, "audio")?,
             format: None,
             duration_millis: None,
+            subtitles: None,
         }),
         ContentBlock::Resource(resource) => contents(&resource.resource),
         // A link is a place rather than a payload, so it travels as a URI the consumer fetches —
@@ -253,28 +272,71 @@ fn part(block: &ContentBlock) -> Result<Part> {
     }
 }
 
+/// The concrete media kinds a blob can become without reinterpreting its bytes.
+enum BlobKind {
+    Image,
+    Audio,
+    Video,
+}
+
+/// The concrete media kind a MIME type names, if it names one.
+///
+/// Only the essence is compared — the substring before `;`, trimmed and ASCII-lowercased — so MIME
+/// parameters do not change the kind. A wildcard or incomplete type names no concrete kind.
+fn blob_kind(media_type: &str) -> Option<BlobKind> {
+    let essence = media_type
+        .split_once(';')
+        .map_or(media_type, |(essence, _)| essence)
+        .trim()
+        .to_ascii_lowercase();
+    let (kind, subtype) = essence.split_once('/')?;
+    if subtype.is_empty() || subtype.contains('*') || subtype.contains('/') {
+        return None;
+    }
+    match kind {
+        "image" => Some(BlobKind::Image),
+        "audio" => Some(BlobKind::Audio),
+        "video" => Some(BlobKind::Video),
+        _ => None,
+    }
+}
+
 /// A resource embedded in a result.
 fn contents(resource: &ResourceContents) -> Result<Part> {
     match resource {
         // The text is the answer a model reads; the URI is where it came from, and a part that
         // carried both would be a file a provider has no field for.
-        ResourceContents::TextResourceContents { text, .. } => {
-            Ok(Part::Text { text: text.clone() })
-        }
-        // A blob's bytes are inline, and the URI is the only name the server gave it.
+        ResourceContents::TextResourceContents { text, .. } => Ok(Part::Text {
+            text: text.clone(),
+            citations: Vec::new(),
+            transcript: None,
+        }),
+        // A blob is decoded before its type is read, so invalid base64 is refused the same way
+        // whatever the media type claims. Only a concrete media kind becomes a media part; the
+        // bytes are not reinterpreted as text, and every other type stays a file named by its URI.
         ResourceContents::BlobResourceContents {
             uri,
             mime_type,
             blob,
             ..
-        } => Ok(Part::File {
-            source: inline(
-                mime_type.as_deref().unwrap_or(UNKNOWN_MEDIA_TYPE),
-                blob,
-                "resource",
-            )?,
-            name: Some(uri.clone()),
-        }),
+        } => {
+            let media_type = mime_type.as_deref().unwrap_or(UNKNOWN_MEDIA_TYPE);
+            let source = inline(media_type, blob, "resource")?;
+            Ok(match blob_kind(media_type) {
+                Some(BlobKind::Image) => Part::Image { source },
+                Some(BlobKind::Audio) => Part::Audio {
+                    source,
+                    format: None,
+                    duration_millis: None,
+                    subtitles: None,
+                },
+                Some(BlobKind::Video) => Part::Video { source },
+                None => Part::File {
+                    source,
+                    name: Some(uri.clone()),
+                },
+            })
+        }
         other => Err(Error::new(
             ErrorKind::Unsupported,
             format!("an MCP resource this adapter does not map: {other:?}"),

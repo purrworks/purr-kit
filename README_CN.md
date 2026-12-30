@@ -22,7 +22,7 @@
 | ------------------ | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `skill-directory`  | 一个装着 `SKILL.md` 的目录                        | `skill::index::Directory`：从 frontmatter 解析、用 BM25 排序的目录册；以及 `Live`，同一份目录册在锁外重建、整体换掉                                                                                           |
 | `router-lua`       | 一段 Lua 脚本，跑在自带的 Lua 5.4 VM 上           | `inference::router::LuaPolicy`：用 Lua 写的 `RoutingPolicy`，只带纯标准库——没有 `os`、`io`、`package`、`debug`、受保护调用、字符串模式匹配、文件加载或网络——从安全的请求摘要返回 provider、model 与 operation |
-| `openai`           | 某个供应商的 HTTP 端点                            | `inference::driver::openai`：responses 面上的一个文本回合（整段或流式）、图像、语音与转写、向量、判定                                                                                                         |
+| `openai`           | 某个供应商的 HTTP 端点                            | `inference::driver::openai`：responses 面上的一个文本回合（整段或流式，支持用户图片/文件与工具图片结果）、图像、语音与转写、向量、判定                                                                        |
 | `anthropic`        | 某个供应商的对话端点                              | `inference::driver::anthropic`：`POST /v1/messages`，整段或流式，带工具调用和回放所需的思考                                                                                                                   |
 | `dashscope`        | 某个供应商的原生 `/api/v1` 接口                   | `inference::driver::dashscope`：原生对话（文本或媒体，整段或流式，带工具、思考、搜索和逐内容项媒体参数）、同步图片、Qwen-TTS 与 Qwen-Audio-TTS、短音频转写，以及文本/多模态向量                               |
 | `minimax`          | 某个供应商的媒体接口                              | `inference::driver::minimax`：H3 文生图与图片编辑（`ImagesOptions`），以及 T2A 语音合成（`SpeechOptions`），整段或流式；对话仍归 `anthropic`，视频返回 `Unsupported`                                          |
@@ -92,7 +92,7 @@ Agent loop 见 `examples/persona`。技能与沙箱示例列在下方。
 | 模块        | 里面是什么                                                                                                                                                                                                                                                                                                                                            |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `error`     | 一种错误形状，带一个指向请求具体位置的坐标。                                                                                                                                                                                                                                                                                                          |
-| `message`   | `Message`、`Content`、`Part`、`ToolCall`、`ToolResult`、`ToolName`、`ToolDefinition`。                                                                                                                                                                                                                                                                |
+| `message`   | `Message`、`Content`、`Part`、`ToolCall`、`ToolResult`、`ToolName`、`ToolDefinition`、`Citation`、`CitationLocation`、`TextRange`、`TimedSpan`、`TranscriptMeta`。                                                                                                                                                                                    |
 | `inference` | 模型身份、能力、上限与生命周期、调用形状、请求测量、流式事件、随答案返回的账目，以及路由：过滤并排序已注册目标、分类并选中一个、通过选中的供应商派发。                                                                                                                                                                                                |
 | `sandbox`   | 边界及其四个维度、后端能强制执行什么，以及它跑的那些会话。在 `sandbox-serve` 与 `sandbox-remote` 后面，是端点与客户端共说的那套协议，以及端点为每条连接作答所用的 `Identity`。                                                                                                                                                                        |
 | `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`、`CapabilitySlot`：真正执行的那一半。`Progress`、`ToolProgressSink`：工具运行时上报的 `Part`，不进入对话。`ToolIndex`、`Lexical`：目录大到放不进 prompt 时怎么找一个。`Source`、`Refresh`：这些工具从哪来。`Described`：描述由调用方自己写的工具。`Mcp`：一个作为来源的 MCP 服务器，藏在 `mcp` feature 后面。 |
@@ -127,6 +127,13 @@ Seatbelt 策略；以及 `sandbox-remote`，自己什么也不限制，端点报
 feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也有一个——`mcp`：它通过
 子进程、一对流或一个 Streamable HTTP 端点连到一个服务器，并用应用自己的来源所用的同一个 `Source`
 接缝把它的工具列出来。
+
+`openai` 驱动不包含原生 assistant 媒体回放。当响应把图片、音频、视频或文件放在 assistant
+消息中，而应用希望模型再次看到这些媒体时，应用要新建一条 `Role::User` 消息并携带需要的
+`Part`；驱动不会擅自把 assistant 媒体改成 user 内容，也不会拼成文本，而是以其精确坐标上的
+`Unsupported` 拒绝。即使 OpenAI schema 允许某些 assistant 输入媒体块，本驱动仍选择这条显式的
+应用层契约。`Reasoning` 回放遵循各自的厂商原生 `source`/`id`/`signature` 规则，工具返回的图片走
+`Tool` 消息的 `function_call_output`；两者都不属于 assistant 媒体回放。
 
 ## 类型放哪
 

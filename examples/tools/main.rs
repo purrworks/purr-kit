@@ -104,6 +104,8 @@ impl Tool for ReadFile {
         // becomes part of the tool's result.
         binding.progress().emit(Part::Text {
             text: format!("reading {path}"),
+            citations: Vec::new(),
+            transcript: None,
         });
         let text = std::fs::read_to_string(root.join(relative)).map_err(|error| {
             Error::new(

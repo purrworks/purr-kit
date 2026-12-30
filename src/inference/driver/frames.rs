@@ -14,14 +14,21 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use eventsource_stream::{Event, EventStreamError, Eventsource};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
+use sse_stream::{Error as SseStreamError, Sse, SseStream};
 use tokio::time::timeout;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::transport::transport;
 use crate::inference::{GenerateResponse, StreamEvent};
 use crate::tracing::event;
+
+/// One SSE event, reduced to the payload the drivers read.
+#[derive(Debug, Default)]
+pub(crate) struct Event {
+    /// The event's data payload, empty when the block carried only metadata.
+    pub(crate) data: String,
+}
 
 /// A source of frames, one future per frame.
 pub(crate) trait Source: Send {
@@ -112,6 +119,8 @@ impl std::fmt::Display for SseFailure {
     }
 }
 
+impl std::error::Error for SseFailure {}
+
 /// Counts raw SSE bytes before the event parser can accumulate an unbounded frame.
 struct StreamBudget {
     max_event: usize,
@@ -178,13 +187,7 @@ impl StreamBudget {
 
 /// The network's frame source.
 pub(crate) struct Network {
-    stream: Pin<
-        Box<
-            dyn futures_util::Stream<
-                    Item = std::result::Result<Event, EventStreamError<SseFailure>>,
-                > + Send,
-        >,
-    >,
+    stream: Pin<Box<dyn Stream<Item = std::result::Result<Sse, SseStreamError>> + Send>>,
 }
 
 impl Network {
@@ -194,9 +197,11 @@ impl Network {
     }
 
     fn with_limits(response: reqwest::Response, max_event: usize, max_total: usize) -> Self {
-        let stream = response
-            .bytes_stream()
-            .scan(StreamBudget::new(max_event, max_total), |budget, item| {
+        // The budget counts the raw bytes the network sent, before the parser removes a leading BOM:
+        // a BOM is still charged to the stream and cannot make the response look smaller.
+        let stream = SseStream::from_bytes_stream(response.bytes_stream().scan(
+            StreamBudget::new(max_event, max_total),
+            |budget, item| {
                 let checked = match item {
                     Ok(chunk) => {
                         let bytes: &[u8] = chunk.as_ref();
@@ -208,11 +213,21 @@ impl Network {
                     Err(error) => Err(SseFailure::Request(error)),
                 };
                 std::future::ready(Some(checked))
-            })
-            .eventsource();
+            },
+        ));
         Self {
             stream: Box::pin(stream),
         }
+    }
+}
+
+/// One parsed SSE block, reduced to what the drivers read.
+///
+/// A block that carried only metadata has no data, and becomes an empty keep-alive frame that the
+/// response loop skips.
+fn frame_from_sse(sse: Sse) -> Event {
+    Event {
+        data: sse.data.unwrap_or_default(),
     }
 }
 
@@ -220,7 +235,7 @@ impl Source for Network {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Event>> + Send + '_>> {
         Box::pin(async move {
             match self.stream.next().await {
-                Some(Ok(event)) => Ok(event),
+                Some(Ok(sse)) => Ok(frame_from_sse(sse)),
                 Some(Err(error)) => Err(stream_error(error)),
                 None => Err(Error::new(ErrorKind::Truncated, "the stream ended").at("stream")),
             }
@@ -228,19 +243,29 @@ impl Source for Network {
     }
 }
 
-/// One eventsource failure, classified the way the failure itself is.
+/// One SSE failure, classified the way the failure itself is.
 ///
-/// The HTTP body's own failure is a transport failure and keeps its kind, so a timed-out stream is
-/// `Timeout` and a dropped connection is `Unavailable`. The byte limits and malformed SSE are this
-/// crate's own refusal to read the stream and stay `Unusable`.
-fn stream_error(error: EventStreamError<SseFailure>) -> Error {
+/// The HTTP body's own failure is passed to `transport` and keeps the kind that function assigns
+/// it, so a timed-out stream stays `Timeout` instead of becoming `Unusable`. The byte limits and the
+/// parser's refusals — malformed or strictly rejected lines, duplicate metadata, invalid UTF-8 and
+/// unparsable integers — are this crate's own refusal to read the stream and stay `Unusable`.
+fn stream_error(error: SseStreamError) -> Error {
     match error {
-        EventStreamError::Transport(SseFailure::Limit(what, limit)) => Error::new(
-            ErrorKind::Unusable,
-            format!("the event stream exceeded its {what} limit of {limit} bytes"),
-        )
-        .at("stream"),
-        EventStreamError::Transport(SseFailure::Request(error)) => transport(error).at("stream"),
+        SseStreamError::Body(error) => match error.downcast::<SseFailure>() {
+            Ok(failure) => match *failure {
+                SseFailure::Limit(what, limit) => Error::new(
+                    ErrorKind::Unusable,
+                    format!("the event stream exceeded its {what} limit of {limit} bytes"),
+                )
+                .at("stream"),
+                SseFailure::Request(error) => transport(error).at("stream"),
+            },
+            Err(other) => Error::new(
+                ErrorKind::Unusable,
+                format!("the event stream broke: {other}"),
+            )
+            .at("stream"),
+        },
         error => Error::new(
             ErrorKind::Unusable,
             format!("the event stream broke: {error}"),
@@ -439,6 +464,29 @@ mod tests {
     use super::*;
     use crate::inference::{FinishReason, GenerateResponse, ModelRef, Outcome, Stream as _};
 
+    /// The bytes of a leading UTF-8 BOM.
+    const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+    type SseItem = std::result::Result<Sse, SseStreamError>;
+
+    async fn events_from_chunks(chunks: Vec<Vec<u8>>) -> Vec<SseItem> {
+        let source =
+            futures_util::stream::iter(chunks.into_iter().map(|chunk| {
+                Ok::<std::io::Cursor<Vec<u8>>, SseFailure>(std::io::Cursor::new(chunk))
+            }));
+        SseStream::from_bytes_stream(source).collect().await
+    }
+
+    fn ok_data(results: &[SseItem]) -> Vec<Option<&str>> {
+        results
+            .iter()
+            .map(|result| match result {
+                Ok(sse) => sse.data.as_deref(),
+                Err(error) => panic!("expected an event, got {error:?}"),
+            })
+            .collect()
+    }
+
     struct Answer;
 
     impl StreamAssembler for Answer {
@@ -481,12 +529,10 @@ mod tests {
         let frames = vec![
             Event {
                 data: "one".to_owned(),
-                ..Event::default()
             },
             Event::default(),
             Event {
                 data: "two".to_owned(),
-                ..Event::default()
             },
         ];
         let mut stream = ResponseStream::new(Answer, List::new(frames), Duration::from_secs(1));
@@ -519,7 +565,6 @@ mod tests {
             Box::pin(async {
                 Ok(Event {
                     data: "terminal".to_owned(),
-                    ..Event::default()
                 })
             })
         }
@@ -643,7 +688,6 @@ mod tests {
 
         let frames = vec![Event {
             data: "[DONE]".to_owned(),
-            ..Event::default()
         }];
         let mut stream = ResponseStream::new(
             SettledOnDone { done: false },
@@ -657,14 +701,279 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_stream_without_a_bom_reaches_its_events_unchanged() {
+        let results = events_from_chunks(vec![b"data: plain\n\n".to_vec()]).await;
+        assert_eq!(ok_data(&results), vec![Some("plain")]);
+    }
+
+    #[tokio::test]
+    async fn plain_sse_emits_one_frame_per_event_with_joined_data_lines() {
+        let results =
+            events_from_chunks(vec![b"data: one\ndata: two\n\ndata: three\n\n".to_vec()]).await;
+        assert_eq!(ok_data(&results), vec![Some("one\ntwo"), Some("three")]);
+    }
+
+    #[tokio::test]
+    async fn a_comment_line_is_ignored() {
+        let results = events_from_chunks(vec![b": keep-alive\ndata: ok\n\n".to_vec()]).await;
+        assert_eq!(ok_data(&results), vec![Some("ok")]);
+    }
+
+    #[tokio::test]
+    async fn a_bom_in_the_first_chunk_is_removed() {
+        let mut chunk = UTF8_BOM.to_vec();
+        chunk.extend_from_slice(b"data: bom\n\n");
+        let results = events_from_chunks(vec![chunk]).await;
+        assert_eq!(ok_data(&results), vec![Some("bom")]);
+    }
+
+    #[tokio::test]
+    async fn a_bom_split_across_two_chunks_is_removed() {
+        for split in 1..UTF8_BOM.len() {
+            let first = UTF8_BOM[..split].to_vec();
+            let mut second = UTF8_BOM[split..].to_vec();
+            second.extend_from_slice(b"data: split\n\n");
+            let results = events_from_chunks(vec![first, second]).await;
+            assert_eq!(ok_data(&results), vec![Some("split")], "split {split}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bom_split_across_three_chunks_survives_empty_chunks() {
+        let mut last = vec![UTF8_BOM[2]];
+        last.extend_from_slice(b"data: empty\n\n");
+        let results = events_from_chunks(vec![
+            Vec::new(),
+            vec![UTF8_BOM[0]],
+            Vec::new(),
+            vec![UTF8_BOM[1]],
+            Vec::new(),
+            last,
+            Vec::new(),
+        ])
+        .await;
+        assert_eq!(ok_data(&results), vec![Some("empty")]);
+    }
+
+    #[tokio::test]
+    async fn a_bom_after_the_first_line_is_not_removed() {
+        let mut second = UTF8_BOM.to_vec();
+        second.extend_from_slice(b"data: second\n\n");
+        let results = events_from_chunks(vec![b"data: first\n\n".to_vec(), second]).await;
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(
+            matches!(&results[0], Ok(sse) if sse.data.as_deref() == Some("first")),
+            "{results:?}"
+        );
+        assert!(
+            matches!(&results[1], Err(SseStreamError::InvalidLine)),
+            "{results:?}"
+        );
+
+        let mut line = b"data: first\n".to_vec();
+        line.extend_from_slice(&UTF8_BOM);
+        line.extend_from_slice(b"data: second\n\n");
+        let results = events_from_chunks(vec![line]).await;
+        assert!(
+            matches!(results.as_slice(), [Err(SseStreamError::InvalidLine)]),
+            "{results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partial_bom_that_turns_into_other_bytes_is_not_dropped() {
+        // EF BB 80 spells U+FEC0, so keeping it turns the first line into an unknown field; if
+        // the staged bytes were dropped the line would become `data:` and yield an event.
+        let mut body = vec![0x80];
+        body.extend_from_slice(b"data: dropped\n\n");
+        let results = events_from_chunks(vec![vec![0xEF], vec![0xBB], body]).await;
+        assert!(
+            matches!(results.as_slice(), [Err(SseStreamError::InvalidLine)]),
+            "{results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lone_ef_followed_by_other_bytes_is_not_dropped() {
+        let results = events_from_chunks(vec![vec![0xEF], b"data: dropped\n\n".to_vec()]).await;
+        assert!(
+            matches!(results.as_slice(), [Err(SseStreamError::InvalidLine)]),
+            "{results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_ending_in_an_incomplete_bom_yields_no_event() {
+        for ending in [vec![0xEF], vec![0xEF, 0xBB]] {
+            let results = events_from_chunks(vec![ending]).await;
+            assert!(results.is_empty(), "{results:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_tail_at_eof_is_dropped_without_an_error() {
+        // `sse-stream` 0.2.6 dispatches a line only when its terminator arrives and never flushes
+        // the unfinished tail, so a truncated final line or unterminated event is discarded.
+        for ending in [
+            b"data: no newline".to_vec(),
+            b"data: no blank line\n".to_vec(),
+            b"data: \xE4\xB8".to_vec(),
+        ] {
+            let results = events_from_chunks(vec![ending]).await;
+            assert!(results.is_empty(), "{results:?}");
+        }
+
+        let results = events_from_chunks(vec![b"data: kept\n\ndata: tail".to_vec()]).await;
+        assert_eq!(ok_data(&results), vec![Some("kept")]);
+    }
+
+    #[tokio::test]
+    async fn crlf_and_bare_cr_terminate_lines_and_events() {
+        let results = events_from_chunks(vec![b"data: a\r\ndata: b\r\n\r\n".to_vec()]).await;
+        assert_eq!(ok_data(&results), vec![Some("a\nb")]);
+
+        let results = events_from_chunks(vec![b"data: a\rdata: b\r\r".to_vec()]).await;
+        assert_eq!(ok_data(&results), vec![Some("a\nb")]);
+    }
+
+    #[tokio::test]
+    async fn a_crlf_split_across_chunks_is_one_line_break() {
+        let results = events_from_chunks(vec![
+            b"data: a\r".to_vec(),
+            b"\ndata: b\r".to_vec(),
+            b"\n\r".to_vec(),
+            b"\n".to_vec(),
+        ])
+        .await;
+        assert_eq!(ok_data(&results), vec![Some("a\nb")]);
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_in_a_complete_line_is_a_parse_error() {
+        let results = events_from_chunks(vec![b"data: \xFF\n\n".to_vec()]).await;
+        assert!(
+            matches!(results.as_slice(), [Err(SseStreamError::Utf8Parse(_))]),
+            "{results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_utf8_character_split_across_chunks_is_not_corrupted() {
+        let results =
+            events_from_chunks(vec![b"data: \xE4\xB8".to_vec(), b"\xAD\n\n".to_vec()]).await;
+        assert_eq!(ok_data(&results), vec![Some("中")]);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_field_or_line_without_a_colon_is_invalid() {
+        for body in [
+            b"foo: bar\n\n".to_vec(),
+            b"data\n\n".to_vec(),
+            b"data: ok\nno-colon\n\n".to_vec(),
+            b"\xEFx\n\n".to_vec(),
+        ] {
+            let results = events_from_chunks(vec![body]).await;
+            assert!(
+                matches!(results.as_slice(), [Err(SseStreamError::InvalidLine)]),
+                "{results:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_metadata_lines_are_rejected() {
+        let results = events_from_chunks(vec![b"event: a\nevent: b\n\n".to_vec()]).await;
+        assert!(
+            matches!(
+                results.as_slice(),
+                [Err(SseStreamError::DuplicatedEventLine)]
+            ),
+            "{results:?}"
+        );
+
+        let results = events_from_chunks(vec![b"id: 1\nid: 2\n\n".to_vec()]).await;
+        assert!(
+            matches!(results.as_slice(), [Err(SseStreamError::DuplicatedIdLine)]),
+            "{results:?}"
+        );
+
+        let results = events_from_chunks(vec![b"retry: 1\nretry: 2\n\n".to_vec()]).await;
+        assert!(
+            matches!(results.as_slice(), [Err(SseStreamError::DuplicatedRetry)]),
+            "{results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_retry_value_is_a_parse_error() {
+        let results = events_from_chunks(vec![b"retry: soon\n\n".to_vec()]).await;
+        assert!(
+            matches!(results.as_slice(), [Err(SseStreamError::IntParse(_))]),
+            "{results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_only_blocks_become_empty_keep_alive_frames_and_are_skipped() {
+        let results = events_from_chunks(vec![
+            b"event: ping\n\nretry: 42\n\nid: 7\n\ndata: real\n\n".to_vec(),
+        ])
+        .await;
+        assert_eq!(results.len(), 4, "{results:?}");
+        assert!(
+            matches!(&results[0], Ok(sse) if sse.event.as_deref() == Some("ping") && sse.data.is_none()),
+            "{results:?}"
+        );
+        assert!(
+            matches!(&results[1], Ok(sse) if sse.retry == Some(42) && sse.data.is_none()),
+            "{results:?}"
+        );
+        assert!(
+            matches!(&results[2], Ok(sse) if sse.id.as_deref() == Some("7") && sse.data.is_none()),
+            "{results:?}"
+        );
+        assert_eq!(results[3].as_ref().unwrap().data.as_deref(), Some("real"));
+
+        let frames: Vec<Event> = results
+            .into_iter()
+            .map(|result| frame_from_sse(result.unwrap()))
+            .collect();
+        assert_eq!(
+            frames.iter().filter(|frame| frame.data.is_empty()).count(),
+            3
+        );
+        let mut stream = ResponseStream::new(Answer, List::new(frames), Duration::from_secs(1));
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(StreamEvent::Text { text, .. })) if text == "real"
+        ));
+    }
+
     #[test]
     fn a_non_transport_sse_failure_stays_unusable() {
-        let utf8 = String::from_utf8(vec![0xff]).unwrap_err();
-        let error = stream_error(EventStreamError::Utf8(utf8));
-        assert_eq!(error.kind, ErrorKind::Unusable);
-        assert_eq!(error.field.as_deref(), Some("stream"));
+        let invalid = vec![0xff_u8];
+        let utf8 = SseStreamError::Utf8Parse(std::str::from_utf8(&invalid).unwrap_err());
+        let int = SseStreamError::IntParse("not a number".parse::<u64>().unwrap_err());
+        let foreign: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(std::io::Error::other("body failed"));
+        for error in [
+            utf8,
+            SseStreamError::InvalidLine,
+            SseStreamError::DuplicatedEventLine,
+            SseStreamError::DuplicatedIdLine,
+            SseStreamError::DuplicatedRetry,
+            int,
+            SseStreamError::Body(foreign),
+        ] {
+            let error = stream_error(error);
+            assert_eq!(error.kind, ErrorKind::Unusable);
+            assert_eq!(error.field.as_deref(), Some("stream"));
+        }
 
-        let error = stream_error(EventStreamError::Transport(SseFailure::Limit("event", 64)));
+        let error = stream_error(SseStreamError::Body(Box::new(SseFailure::Limit(
+            "event", 64,
+        ))));
         assert_eq!(error.kind, ErrorKind::Unusable);
         assert_eq!(error.field.as_deref(), Some("stream"));
         assert!(
@@ -677,6 +986,7 @@ mod tests {
     async fn an_sse_transport_timeout_is_a_timeout_not_unusable() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -707,6 +1017,45 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn a_body_transport_failure_keeps_the_transport_classification() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\ndata: a\n\n",
+                )
+                .await;
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+
+        let mut network = Network::new(response);
+        let event = network.next().await.unwrap();
+        assert_eq!(event.data, "a");
+        let error = network.next().await.unwrap_err();
+        // The downcast reaches `transport`, which classifies reqwest's body decode failure as
+        // `Unusable` with reqwest's own message rather than the generic "event stream broke" text.
+        assert_eq!(error.kind, ErrorKind::Unusable, "{error}");
+        assert!(error.message.contains("decoding response body"), "{error}");
+        assert!(!error.message.contains("the event stream broke"), "{error}");
+        assert_eq!(error.field.as_deref(), Some("stream"));
+        server.abort();
+    }
+
     #[test]
     fn the_sse_budget_resets_at_an_event_boundary_and_bounds_both_sizes() {
         let mut budget = StreamBudget::new(32, 128);
@@ -726,6 +1075,111 @@ mod tests {
             SseFailure::Limit("total stream", 16) => {}
             other => panic!("expected the stream limit, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_network_response_starting_with_a_bom_yields_its_event() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let mut answer =
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    .to_vec();
+            answer.extend_from_slice(&UTF8_BOM);
+            answer.extend_from_slice(b"data: bom\n\n");
+            let _ = stream.write_all(&answer).await;
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+
+        let mut network = Network::new(response);
+        let event = network.next().await.unwrap();
+        assert_eq!(event.data, "bom");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_transport_timeout_after_a_bom_prefix_stays_a_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = stream.write_all(&[0xEF]).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .timeout(Duration::from_millis(100))
+            .send()
+            .await
+            .unwrap();
+
+        let mut network = Network::new(response);
+        let error = network.next().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout, "{error}");
+        assert_eq!(error.field.as_deref(), Some("stream"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_leading_bom_still_counts_toward_the_raw_stream_budget() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            // Three BOM bytes plus nine body bytes: a budget after the parser would see nine, not twelve.
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\xEF\xBB\xBFdata: x\n\n")
+                .await;
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+
+        let mut network = Network::with_limits(response, 64, 10);
+        let error = network.next().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{error}");
+        assert!(
+            error.message.contains("total stream") && error.message.contains("10"),
+            "{error:?}"
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -819,7 +1273,6 @@ mod tests {
 
         let frames = vec![Event {
             data: "one".to_owned(),
-            ..Event::default()
         }];
         let mut stream = ResponseStream::new(Refusing, List::new(frames), Duration::from_secs(1));
         let error = stream.next().await.unwrap().unwrap_err();

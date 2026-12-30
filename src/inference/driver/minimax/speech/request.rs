@@ -332,7 +332,7 @@ fn text_of(request: &ModelRequest) -> Result<String> {
         );
     }
     match &message.content.0[0] {
-        Part::Text { text } if !text.trim().is_empty() => Ok(text.clone()),
+        Part::Text { text, .. } if !text.trim().is_empty() => Ok(text.clone()),
         Part::Text { .. } => Err(Error::invalid("speech text cannot be empty or whitespace")
             .at("messages[0].content[0]")),
         other => Err(Error::unsupported(format!(
@@ -548,6 +548,7 @@ mod tests {
                 },
                 format: None,
                 duration_millis: None,
+                subtitles: None,
             }]),
             metadata: None,
         }]);
