@@ -986,6 +986,7 @@ mod tests {
     async fn an_sse_transport_timeout_is_a_timeout_not_unusable() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1080,6 +1081,7 @@ mod tests {
     async fn a_network_response_starting_with_a_bom_yields_its_event() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1112,6 +1114,7 @@ mod tests {
     async fn a_transport_timeout_after_a_bom_prefix_stays_a_timeout() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
