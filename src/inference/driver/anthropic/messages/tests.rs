@@ -1264,6 +1264,56 @@ fn a_prepared_request_keeps_citation_warnings_before_option_warnings() {
     assert_eq!(codes, ["citations_not_replayable", "max_tokens_defaulted"]);
 }
 
+#[test]
+fn citations_in_instructions_warn_at_their_coordinate() {
+    let citation = |text: &str| Citation {
+        span: None,
+        cited_text: Some(text.to_owned()),
+        location: CitationLocation::DocumentChars {
+            document_index: 0,
+            document_title: None,
+            file_id: None,
+            start_char_index: 0,
+            end_char_index: 1,
+        },
+        source: Some("anthropic".to_owned()),
+    };
+    let mut request = request(vec![Message::user("hi")]);
+    request.instructions = Some(Arc::new(Content::new([
+        Part::Text {
+            text: "plain ".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
+        },
+        Part::Text {
+            text: "one".to_owned(),
+            citations: vec![citation("a")],
+            transcript: None,
+        },
+        Part::Text {
+            text: " two".to_owned(),
+            citations: vec![citation("b"), citation("c")],
+            transcript: None,
+        },
+    ])));
+    let prepared = build(&requested(), &request, &config(), false).unwrap();
+    assert_eq!(prepared.body["system"], "plain one two");
+    assert_eq!(prepared.body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(prepared.warnings.len(), 2, "{:?}", prepared.warnings);
+    for (warning, at, count) in [
+        (&prepared.warnings[0], "instructions[1]", 1),
+        (&prepared.warnings[1], "instructions[2]", 2),
+    ] {
+        assert_eq!(warning.field, Field::Messages);
+        assert_eq!(warning.code, "citations_not_replayable");
+        assert!(warning.message.contains(at), "{warning:?}");
+        assert!(
+            warning.message.contains(&format!("{count} citation")),
+            "{warning:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------- response
 
 #[test]

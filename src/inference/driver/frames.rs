@@ -1020,6 +1020,7 @@ mod tests {
     async fn a_body_transport_failure_keeps_the_transport_classification() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {

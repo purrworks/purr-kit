@@ -347,6 +347,15 @@ pub(crate) fn read_subtitle(value: &Value, at: &str) -> Result<(u64, TimedSpan)>
         &format!("{at}.time_end"),
         "a subtitle entry's time_end",
     )?;
+    if let (Some(start), Some(end)) = (start_millis, end_millis)
+        && end < start
+    {
+        return Err(Error::new(
+            ErrorKind::Unusable,
+            "a subtitle entry's time_end is before its time_begin",
+        )
+        .at(format!("{at}.time_end")));
+    }
     let words = match object.get("timestamped_words") {
         None | Some(Value::Null) => None,
         Some(Value::Array(entries)) => {
@@ -430,6 +439,15 @@ fn read_word(value: &Value, at: &str) -> Result<TimedSpan> {
         &format!("{at}.time_end"),
         "a subtitle word's time_end",
     )?;
+    if let (Some(start), Some(end)) = (start_millis, end_millis)
+        && end < start
+    {
+        return Err(Error::new(
+            ErrorKind::Unusable,
+            "a subtitle word's time_end is before its time_begin",
+        )
+        .at(format!("{at}.time_end")));
+    }
     Ok(TimedSpan {
         text,
         start_millis,
@@ -789,6 +807,15 @@ mod tests {
                 "at.time_end",
             ),
             (
+                json!({
+                    "text": "hi",
+                    "text_begin": 0,
+                    "time_begin": 200,
+                    "time_end": 100
+                }),
+                "at.time_end",
+            ),
+            (
                 json!({"text": "hi", "text_begin": 0, "timestamped_words": {}}),
                 "at.timestamped_words",
             ),
@@ -807,6 +834,10 @@ mod tests {
             (
                 json!({"text": "hi", "text_begin": 0, "timestamped_words": [{"word": "w", "word_begin": 2, "word_end": 1}]}),
                 "at.timestamped_words[0].word_end",
+            ),
+            (
+                json!({"text": "hi", "text_begin": 0, "timestamped_words": [{"word": "w", "time_begin": 200, "time_end": 100}]}),
+                "at.timestamped_words[0].time_end",
             ),
             (
                 json!({"text": "hi", "text_begin": 0, "timestamped_words": [{"word": "w", "word_begin": -1}]}),

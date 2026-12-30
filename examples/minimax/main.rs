@@ -282,44 +282,141 @@ async fn speech_stream(provider: &Provider, model: &str, voice: &str) -> Example
     Ok(())
 }
 
-fn report_speech(label: &str, answer: &purr_kit::inference::GenerateResponse) {
-    let mut audio_bytes = 0usize;
-    let mut subtitles = 0usize;
-    let mut duration = None;
-    for part in &answer.message.content.0 {
+#[derive(Default)]
+struct SpeechSummary {
+    audio_bytes: usize,
+    audio_media_type: Option<String>,
+    audio_url: Option<String>,
+    duration_millis: Option<u64>,
+    subtitles: usize,
+    subtitle_file: Option<String>,
+}
+
+fn summarize_speech(parts: &[Part]) -> SpeechSummary {
+    let mut summary = SpeechSummary::default();
+    for part in parts {
         match part {
             Part::Audio {
-                source: MediaSource::Inline { bytes, media_type },
+                source,
                 duration_millis,
+                subtitles,
                 ..
             } => {
-                audio_bytes += bytes.len();
-                duration = *duration_millis;
-                println!("{label}: audio media_type={media_type}");
+                match source {
+                    MediaSource::Inline { bytes, media_type } => {
+                        summary.audio_bytes += bytes.len();
+                        summary.audio_media_type = Some(media_type.clone());
+                    }
+                    MediaSource::Url { url, .. } => {
+                        summary.audio_url = Some(url.clone());
+                    }
+                }
+                summary.duration_millis = *duration_millis;
+                if let Some(spans) = subtitles {
+                    summary.subtitles += spans.len();
+                }
             }
-            Part::Data { value, .. }
-                if value
-                    .get("subtitles")
-                    .and_then(|items| items.as_array())
-                    .is_some() =>
-            {
-                subtitles += value["subtitles"]
-                    .as_array()
-                    .map(Vec::len)
-                    .unwrap_or_default();
+            Part::File {
+                source: MediaSource::Url { url, .. },
+                ..
+            } => {
+                summary.subtitle_file = Some(url.clone());
             }
             _ => {}
         }
     }
+    summary
+}
+
+fn report_speech(label: &str, answer: &purr_kit::inference::GenerateResponse) {
+    let summary = summarize_speech(&answer.message.content.0);
+    if let Some(media_type) = &summary.audio_media_type {
+        println!("{label}: audio media_type={media_type}");
+    }
+    if let Some(url) = &summary.audio_url {
+        println!("{label}: audio url={url}");
+    }
+    if let Some(file) = &summary.subtitle_file {
+        println!("{label}: subtitle_file={file}");
+    }
     println!(
-        "{label}: model={} audio_bytes={audio_bytes} duration_ms={duration:?} \
-         characters={:?} subtitles={subtitles} warnings={:?}",
+        "{label}: model={} audio_bytes={} duration_ms={:?} \
+         characters={:?} subtitles={} warnings={:?}",
         answer.model,
+        summary.audio_bytes,
+        summary.duration_millis,
         answer.outcome.usage.work.get(&WorkKind::InputCharacters),
+        summary.subtitles,
         answer
             .warnings
             .iter()
             .map(|warning| warning.code.as_str())
             .collect::<Vec<_>>()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purr_kit::message::TimedSpan;
+
+    fn span(text: &str) -> TimedSpan {
+        TimedSpan {
+            text: text.to_owned(),
+            start_millis: None,
+            end_millis: None,
+            text_start: None,
+            text_end: None,
+            words: None,
+            additional_fields: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn speech_summary_counts_inline_subtitles_and_reports_the_subtitle_file() {
+        let parts = vec![
+            Part::Audio {
+                source: MediaSource::Inline {
+                    media_type: "audio/mpeg".to_owned(),
+                    bytes: vec![0, 1, 2],
+                },
+                format: Some("mp3".to_owned()),
+                duration_millis: Some(100),
+                subtitles: Some(vec![span("hi"), span("there")]),
+            },
+            Part::File {
+                source: MediaSource::Url {
+                    media_type: "application/json".to_owned(),
+                    url: "https://example.com/subtitles.json".to_owned(),
+                },
+                name: None,
+            },
+        ];
+        let summary = summarize_speech(&parts);
+        assert_eq!(summary.audio_bytes, 3);
+        assert_eq!(summary.audio_media_type.as_deref(), Some("audio/mpeg"));
+        assert_eq!(summary.duration_millis, Some(100));
+        assert_eq!(
+            summary.subtitles, 2,
+            "inline subtitles on the audio part are counted"
+        );
+        assert_eq!(
+            summary.subtitle_file.as_deref(),
+            Some("https://example.com/subtitles.json")
+        );
+    }
+
+    #[test]
+    fn extra_info_data_is_not_a_subtitle_source() {
+        let parts = vec![Part::Data {
+            media_type: Some("application/json".to_owned()),
+            value: serde_json::json!({
+                "extra_info": {"audio_format": "mp3"},
+                "subtitles": [{"text": "stale"}]
+            }),
+        }];
+        let summary = summarize_speech(&parts);
+        assert_eq!(summary.subtitles, 0);
+        assert_eq!(summary.subtitle_file, None);
+    }
 }

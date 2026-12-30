@@ -134,6 +134,7 @@ impl Assembler {
                 )
                 .at("event"));
             }
+            response::output_parts(&frame["output"], &mut self.parts)?;
             self.pending.push_back(StreamEvent::Usage {
                 usage: response::usage(&self.parts.usage)?,
             });
@@ -147,6 +148,7 @@ impl Assembler {
                 )
                 .at("output.choices"));
             }
+            response::output_parts(&frame["output"], &mut self.parts)?;
             self.pending.push_back(StreamEvent::Usage {
                 usage: response::usage(&self.parts.usage)?,
             });
@@ -201,6 +203,7 @@ impl Assembler {
                 .at("output.choices[0].message"));
             }
         }
+        response::output_parts(&frame["output"], &mut self.parts)?;
         if finishes {
             self.settle(choice)?;
         }
@@ -524,15 +527,15 @@ mod tests {
             {"type": "prosody", "value": 2}
         ]);
         let whole_body = json!({
-            "output": {"choices": [{
-                "finish_reason": "stop",
-                "message": {
-                    "language": "zh",
-                    "emotion": "happy",
-                    "annotations": annotations,
-                    "content": [{"text": "hel"}, {"text": "lo"}]
-                }
-            }]},
+            "output": {
+                "language": "zh",
+                "emotion": "happy",
+                "annotations": annotations,
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": [{"text": "hel"}, {"text": "lo"}]}
+                }]
+            },
             "usage": {"seconds": 1.25, "input_tokens": 4, "output_tokens": 2}
         });
         let whole = response::parse(
@@ -547,21 +550,26 @@ mod tests {
         let mut events = Vec::new();
         for data in [
             frame(json!({
-                "output": {"choices": [{
-                    "finish_reason": null,
-                    "message": {"content": [{"text": "hel"}]}
-                }]}
+                "output": {
+                    "language": "zh",
+                    "emotion": "happy",
+                    "annotations": annotations,
+                    "choices": [{
+                        "finish_reason": null,
+                        "message": {"content": [{"text": "hel"}]}
+                    }]
+                }
             })),
             frame(json!({
-                "output": {"choices": [{
-                    "finish_reason": "stop",
-                    "message": {
-                        "language": "zh",
-                        "emotion": "happy",
-                        "annotations": annotations,
-                        "content": [{"text": "lo"}]
-                    }
-                }]},
+                "output": {
+                    "language": "zh",
+                    "emotion": "happy",
+                    "annotations": annotations,
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"content": [{"text": "lo"}]}
+                    }]
+                },
                 "usage": {"seconds": 1.25, "input_tokens": 4, "output_tokens": 2}
             })),
         ] {
@@ -602,6 +610,68 @@ mod tests {
                 json!({"type": "prosody", "value": 2}),
             ]
         );
+    }
+
+    #[test]
+    fn output_metadata_on_a_usage_only_frame_is_accumulated_once() {
+        let mut assembler = assembler();
+        let mut events = Vec::new();
+        for data in [
+            frame(json!({
+                "output": {
+                    "choices": [],
+                    "language": "zh",
+                    "emotion": "happy",
+                    "annotations": [{"type": "prosody", "value": 1}]
+                },
+                "usage": {"seconds": 0.25}
+            })),
+            frame(json!({
+                "output": {"choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": [{"text": "hi"}]}
+                }]},
+                "usage": {"seconds": 0.5}
+            })),
+        ] {
+            let event = assembler.apply(&data).unwrap();
+            push_events(&mut assembler, event, &mut events);
+        }
+        let answer = assembler.result().unwrap();
+        let Part::Text {
+            text, transcript, ..
+        } = &answer.message.content.0[0]
+        else {
+            panic!("{:?}", answer.message.content.0[0]);
+        };
+        assert_eq!(text, "hi");
+        let transcript = transcript.as_ref().unwrap();
+        assert_eq!(transcript.language.as_deref(), Some("zh"));
+        assert_eq!(transcript.emotion.as_deref(), Some("happy"));
+        assert_eq!(
+            transcript.additional_annotations,
+            vec![json!({"type": "prosody", "value": 1})]
+        );
+    }
+
+    #[test]
+    fn a_non_string_output_language_or_emotion_is_unusable_at_its_coordinate() {
+        for (key, value) in [("language", json!(5)), ("emotion", json!([]))] {
+            let mut output = json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "hi"}}]
+            });
+            output[key] = value;
+            let data = frame(json!({
+                "output": output,
+                "usage": {"seconds": 0.5}
+            }));
+            let mut assembler = assembler();
+            let error = assembler.apply(&data).unwrap_err();
+            let expected = format!("output.{key}");
+            assert_eq!(error.kind, ErrorKind::Unusable);
+            assert_eq!(error.field.as_deref(), Some(expected.as_str()));
+            assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Unusable);
+        }
     }
 
     #[test]

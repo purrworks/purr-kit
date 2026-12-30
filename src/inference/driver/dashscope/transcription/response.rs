@@ -28,6 +28,8 @@ pub(crate) struct TranscriptionParts {
     pub(crate) annotations: Vec<Value>,
     /// The usage object as it arrived; the last one replaces the previous.
     pub(crate) usage: Value,
+    /// The output-level annotations array already read, so repeated streamed frames do not repeat it.
+    output_annotations: Option<Value>,
 }
 
 /// Read one whole transcription answer.
@@ -57,19 +59,7 @@ pub(crate) fn parse(
         ..TranscriptionParts::default()
     };
     message_parts(message, &mut parts)?;
-    if parts.language.is_none()
-        && let Some(language) = body["output"]["language"].as_str()
-    {
-        parts.language = Some(language.to_owned());
-    }
-    if parts.emotion.is_none()
-        && let Some(emotion) = body["output"]["emotion"].as_str()
-    {
-        parts.emotion = Some(emotion.to_owned());
-    }
-    if let Some(annotations) = body["output"].get("annotations") {
-        push_annotations(annotations, &mut parts, "output.annotations")?;
-    }
+    output_parts(&body["output"], &mut parts)?;
     let finish = finish_reason(&choices[0]["finish_reason"])?;
     let request_id = body["request_id"]
         .as_str()
@@ -100,6 +90,7 @@ pub(crate) fn assemble(
         emotion,
         annotations,
         usage: usage_value,
+        output_annotations: _,
     } = parts;
     let transcript = if language.is_some() || emotion.is_some() || !annotations.is_empty() {
         Some(TranscriptMeta {
@@ -255,6 +246,58 @@ pub(crate) fn message_parts(message: &Value, parts: &mut TranscriptionParts) -> 
     Ok(())
 }
 
+/// Read the language, emotion and annotations an answer's `output` object carries.
+///
+/// The whole answer and each streamed frame share this; a frame may repeat the same annotations
+/// array, so only entries past the prefix already accepted are added.
+pub(crate) fn output_parts(output: &Value, parts: &mut TranscriptionParts) -> Result<()> {
+    if let Some(language) = output.get("language") {
+        let language = language.as_str().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unusable,
+                "the transcript's language is not a string",
+            )
+            .at("output.language")
+        })?;
+        if parts.language.is_none() {
+            parts.language = Some(language.to_owned());
+        }
+    }
+    if let Some(emotion) = output.get("emotion") {
+        let emotion = emotion.as_str().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unusable,
+                "the transcript's emotion is not a string",
+            )
+            .at("output.emotion")
+        })?;
+        if parts.emotion.is_none() {
+            parts.emotion = Some(emotion.to_owned());
+        }
+    }
+    if let Some(value) = output.get("annotations") {
+        let annotations = value.as_array().ok_or_else(|| {
+            Error::new(ErrorKind::Unusable, "annotations are not an array").at("output.annotations")
+        })?;
+        let start = parts
+            .output_annotations
+            .as_ref()
+            .and_then(Value::as_array)
+            .map_or(0, |previous| {
+                previous
+                    .iter()
+                    .zip(annotations)
+                    .take_while(|(previous, current)| previous == current)
+                    .count()
+            });
+        for (index, annotation) in annotations.iter().enumerate().skip(start) {
+            push_annotation(annotation, parts, &format!("output.annotations[{index}]"))?;
+        }
+        parts.output_annotations = Some(value.clone());
+    }
+    Ok(())
+}
+
 /// One annotations array: audio-info is modeled, and every other entry is kept in arrival order.
 pub(crate) fn push_annotations(
     value: &Value,
@@ -265,27 +308,30 @@ pub(crate) fn push_annotations(
         .as_array()
         .ok_or_else(|| Error::new(ErrorKind::Unusable, "annotations are not an array").at(at))?;
     for (index, annotation) in annotations.iter().enumerate() {
-        if !annotation.is_object() {
-            return Err(
-                Error::new(ErrorKind::Unusable, "an annotation is not an object")
-                    .at(format!("{at}[{index}]")),
-            );
-        }
-        if annotation["type"].as_str() == Some("audio_info") {
-            if parts.language.is_none()
-                && let Some(language) = annotation["language"].as_str()
-            {
-                parts.language = Some(language.to_owned());
-            }
-            if parts.emotion.is_none()
-                && let Some(emotion) = annotation["emotion"].as_str()
-            {
-                parts.emotion = Some(emotion.to_owned());
-            }
-            continue;
-        }
-        parts.annotations.push(annotation.clone());
+        push_annotation(annotation, parts, &format!("{at}[{index}]"))?;
     }
+    Ok(())
+}
+
+/// One annotation: audio-info is modeled, and any other object is kept in arrival order.
+fn push_annotation(annotation: &Value, parts: &mut TranscriptionParts, at: &str) -> Result<()> {
+    if !annotation.is_object() {
+        return Err(Error::new(ErrorKind::Unusable, "an annotation is not an object").at(at));
+    }
+    if annotation["type"].as_str() == Some("audio_info") {
+        if parts.language.is_none()
+            && let Some(language) = annotation["language"].as_str()
+        {
+            parts.language = Some(language.to_owned());
+        }
+        if parts.emotion.is_none()
+            && let Some(emotion) = annotation["emotion"].as_str()
+        {
+            parts.emotion = Some(emotion.to_owned());
+        }
+        return Ok(());
+    }
+    parts.annotations.push(annotation.clone());
     Ok(())
 }
 
@@ -691,6 +737,27 @@ mod tests {
                     .get(&WorkKind::AudioDurationMillis),
                 Some(&750)
             );
+        }
+    }
+
+    #[test]
+    fn a_non_string_output_language_or_emotion_is_unusable_at_its_coordinate() {
+        for (key, value) in [("language", json!(5)), ("emotion", json!([]))] {
+            let mut output = json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": [{"text": "hi"}]}
+                }]
+            });
+            output[key] = value;
+            let error = parse_body(json!({
+                "output": output,
+                "usage": {"seconds": 0.5}
+            }))
+            .unwrap_err();
+            let expected = format!("output.{key}");
+            assert_eq!(error.kind, ErrorKind::Unusable);
+            assert_eq!(error.field.as_deref(), Some(expected.as_str()));
         }
     }
 

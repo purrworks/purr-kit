@@ -15,7 +15,9 @@ is that it still compiles — `make lint` builds every example target in both fe
 A whole H3 image with explicit dimensions and a JPEG output; a streamed image whose parts arrive in
 completion order and are reordered by `image_index`; a whole speech clip with sentence subtitles; and
 a streamed speech clip with `word_streaming` subtitles, whose chunks carry the cumulative segment so
-the final answer replaces rather than appends.
+the final answer replaces rather than appends. `report_speech` counts inline subtitles from
+`Part::Audio.subtitles` and prints the whole call's `subtitle_file` URL from `Part::File`; the
+extra_info `Part::Data` sidecar is not read as a subtitle source.
 
 One call failing does not stop the rest. A model the account has not opened, a region whose host the
 credential cannot reach, or a voice that is not in the account prints its own error and the next call

@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::inference::driver::dashscope::config::{Config, Resource};
 use crate::inference::driver::dashscope::media;
 use crate::inference::driver::dashscope::request::Prepared;
-use crate::inference::{ModelRef, ModelRequest, ProviderOptions};
+use crate::inference::{Field, ModelRef, ModelRequest, ProviderOptions, Warning};
 use crate::message::{Part, Role};
 
 /// The fields this driver owns inside `asr_options`.
@@ -25,7 +25,7 @@ pub(crate) fn build(
     streaming: bool,
 ) -> Result<Prepared> {
     crate::inference::driver::model::check_model(model, config.vendor())?;
-    let messages = messages(request)?;
+    let (messages, warnings) = messages(request)?;
     let options = request
         .options
         .get::<TranscriptionOptions>()
@@ -68,12 +68,12 @@ pub(crate) fn build(
             "parameters": Value::Object(parameters),
         }),
         model: model.clone(),
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
 /// The system context and the one audio turn.
-fn messages(request: &ModelRequest) -> Result<Vec<Value>> {
+fn messages(request: &ModelRequest) -> Result<(Vec<Value>, Vec<Warning>)> {
     if request.instructions.is_some() {
         return Err(Error::invalid("a transcription has no instructions field").at("instructions"));
     }
@@ -95,6 +95,7 @@ fn messages(request: &ModelRequest) -> Result<Vec<Value>> {
     };
     let user_index = usize::from(context.is_some());
     let mut messages = Vec::with_capacity(2);
+    let mut warnings = Vec::new();
     if let Some(context) = context {
         if context.role != Role::System {
             return Err(Error::invalid(
@@ -108,7 +109,23 @@ fn messages(request: &ModelRequest) -> Result<Vec<Value>> {
         let mut content = Vec::with_capacity(context.content.0.len());
         for (index, part) in context.content.0.iter().enumerate() {
             match part {
-                Part::Text { text, .. } => content.push(json!({"text": text})),
+                Part::Text {
+                    text, citations, ..
+                } => {
+                    if !citations.is_empty() {
+                        let at = format!("messages[0].content[{index}]");
+                        warnings.push(Warning {
+                            field: Field::Messages,
+                            code: "citations_not_replayable".to_owned(),
+                            message: format!(
+                                "{at} carries {} citation(s) that this wire's system context has no \
+                                 citations field to replay, so only its text was sent",
+                                citations.len()
+                            ),
+                        });
+                    }
+                    content.push(json!({"text": text}));
+                }
                 other => {
                     return Err(Error::unsupported(format!(
                         "the transcription context is text, not a {:?} part",
@@ -139,7 +156,7 @@ fn messages(request: &ModelRequest) -> Result<Vec<Value>> {
         "role": "user",
         "content": [{"audio": media::wire_string(source)}],
     }));
-    Ok(messages)
+    Ok((messages, warnings))
 }
 
 #[cfg(test)]
@@ -154,7 +171,7 @@ mod tests {
     use super::*;
     use crate::ErrorKind;
     use crate::inference::driver::Auth;
-    use crate::message::{Content, MediaSource};
+    use crate::message::{Citation, CitationLocation, Content, MediaSource};
 
     fn model() -> ModelRef {
         ModelRef::new("dashscope/qwen3-asr-flash").unwrap()
@@ -374,6 +391,73 @@ mod tests {
             error.field.as_deref(),
             Some("options.dashscope/transcription.additional_parameters.language")
         );
+    }
+
+    #[test]
+    fn citations_in_the_system_context_warn_at_their_coordinate() {
+        let citation = |text: &str| Citation {
+            span: None,
+            cited_text: Some(text.to_owned()),
+            location: CitationLocation::DocumentChars {
+                document_index: 0,
+                document_title: None,
+                file_id: None,
+                start_char_index: 0,
+                end_char_index: 1,
+            },
+            source: Some("dashscope".to_owned()),
+        };
+        let request = request(
+            vec![
+                crate::message::Message {
+                    role: Role::System,
+                    content: Content::new([
+                        Part::Text {
+                            text: "plain ".to_owned(),
+                            citations: Vec::new(),
+                            transcript: None,
+                        },
+                        Part::Text {
+                            text: "one".to_owned(),
+                            citations: vec![citation("a")],
+                            transcript: None,
+                        },
+                        Part::Text {
+                            text: " two".to_owned(),
+                            citations: vec![citation("b"), citation("c")],
+                            transcript: None,
+                        },
+                    ]),
+                    metadata: None,
+                },
+                crate::message::Message {
+                    role: Role::User,
+                    content: Content::new([audio()]),
+                    metadata: None,
+                },
+            ],
+            TranscriptionOptions::default(),
+        );
+        let prepared = build(&model(), &request, &config(), false).unwrap();
+        assert_eq!(prepared.body["input"]["messages"][0]["role"], "system");
+        assert_eq!(
+            prepared.body["input"]["messages"][0]["content"],
+            json!([{"text": "plain "}, {"text": "one"}, {"text": " two"}])
+        );
+        assert_eq!(prepared.body["input"]["messages"][1]["role"], "user");
+        assert_eq!(prepared.warnings.len(), 2, "{:?}", prepared.warnings);
+        for (warning, at, count) in [
+            (&prepared.warnings[0], "messages[0].content[1]", 1),
+            (&prepared.warnings[1], "messages[0].content[2]", 2),
+        ] {
+            assert_eq!(warning.field, Field::Messages);
+            assert_eq!(warning.code, "citations_not_replayable");
+            assert!(warning.message.contains(at), "{warning:?}");
+            assert!(
+                warning.message.contains(&format!("{count} citation")),
+                "{warning:?}"
+            );
+        }
     }
 
     #[test]

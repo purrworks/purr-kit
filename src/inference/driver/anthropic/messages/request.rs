@@ -122,18 +122,33 @@ pub(crate) fn build(
     if let Some(instructions) = &request.instructions {
         // The field takes prose. Anything richer belongs in the conversation, and a dropped image
         // would be a silent change to what the model was told.
-        if let Some(part) = instructions
-            .0
-            .iter()
-            .find(|part| !matches!(part, Part::Text { .. }))
-        {
-            return Err(Error::unsupported(format!(
-                "the system field on this wire is prose, not a {:?} part",
-                part.kind()
-            ))
-            .at("instructions"));
+        let mut text = String::new();
+        for (index, part) in instructions.0.iter().enumerate() {
+            let Part::Text {
+                text: fragment,
+                citations,
+                ..
+            } = part
+            else {
+                return Err(Error::unsupported(format!(
+                    "the system field on this wire is prose, not a {:?} part",
+                    part.kind()
+                ))
+                .at("instructions"));
+            };
+            if !citations.is_empty() {
+                warnings.push(Warning {
+                    field: Field::Messages,
+                    code: "citations_not_replayable".to_owned(),
+                    message: format!(
+                        "instructions[{index}] carries {} citation(s) that this wire's system field \
+                         has no citations field to replay, so only its text was sent",
+                        citations.len()
+                    ),
+                });
+            }
+            text.push_str(fragment);
         }
-        let text = instructions.as_text();
         if !text.is_empty() {
             body.insert("system".to_owned(), json!(text));
         }

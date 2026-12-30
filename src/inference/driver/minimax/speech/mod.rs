@@ -1,8 +1,8 @@
 //! T2A speech synthesis, whole or streamed.
 //!
 //! The resource is `POST /v1/t2a_v2`. A whole call asks for hex bytes or a URL; a stream asks for hex,
-//! because a URL is not a chunk. Subtitles travel beside the audio: as a file on a whole call, and as
-//! segment updates on a stream.
+//! because a URL is not a chunk. Subtitles travel beside the audio: as a file on a whole call or a
+//! terminal stream frame, and as segment updates on a stream.
 
 mod options;
 mod request;
