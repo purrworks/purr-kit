@@ -80,6 +80,8 @@ fn tool_turn() -> Message {
         content: Content::new([
             Part::Text {
                 text: "reading".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
             Part::ToolCall {
                 call: ToolCall {

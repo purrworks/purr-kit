@@ -16,7 +16,11 @@ impl Content {
     /// One text part.
     #[must_use]
     pub fn text(value: impl Into<String>) -> Self {
-        Self(vec![Part::Text { text: value.into() }])
+        Self(vec![Part::Text {
+            text: value.into(),
+            citations: Vec::new(),
+            transcript: None,
+        }])
     }
 
     /// Concatenated prose parts.
@@ -27,7 +31,7 @@ impl Content {
     pub fn as_text(&self) -> String {
         let mut out = String::new();
         for part in &self.0 {
-            if let Part::Text { text } = part {
+            if let Part::Text { text, .. } = part {
                 out.push_str(text);
             }
         }

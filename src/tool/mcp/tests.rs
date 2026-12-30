@@ -1671,12 +1671,20 @@ async fn undecodable(server_side: tokio::io::DuplexStream) {
 #[test]
 fn a_large_text_or_structured_failure_is_summarized_within_the_budget() {
     let text = "a".repeat(5_000);
-    let summary = super::content::summary(&Content::new([Part::Text { text }]));
+    let summary = super::content::summary(&Content::new([Part::Text {
+        text,
+        citations: Vec::new(),
+        transcript: None,
+    }]));
     assert!(summary.len() <= 1024, "{} bytes", summary.len());
     assert!(summary.ends_with("..."), "{summary:?}");
 
     let multibyte = "\u{732b}".repeat(1_000);
-    let summary = super::content::summary(&Content::new([Part::Text { text: multibyte }]));
+    let summary = super::content::summary(&Content::new([Part::Text {
+        text: multibyte,
+        citations: Vec::new(),
+        transcript: None,
+    }]));
     assert!(summary.len() <= 1024, "{} bytes", summary.len());
     assert!(summary.ends_with("..."), "{summary:?}");
     assert!(
@@ -1714,6 +1722,7 @@ async fn an_inlined_payload_arrives_as_the_bytes_it_encoded() {
                 source: inline,
                 format: None,
                 duration_millis: None,
+                subtitles: None,
             },
         ],
         "a block's media type is its own, and a format or a duration nobody measured stays absent"
@@ -1731,6 +1740,8 @@ async fn a_text_resource_arrives_as_its_text_and_a_link_as_its_uri() {
         text.0,
         vec![Part::Text {
             text: "the notes".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         }]
     );
 
@@ -1763,6 +1774,251 @@ async fn a_text_resource_arrives_as_its_text_and_a_link_as_its_uri() {
         } => assert_eq!(media_type, "application/pdf"),
         other => panic!("{other:?}"),
     }
+}
+
+/// A blob resource block the server sent.
+fn blob(uri: &str, mime_type: Option<&str>, encoded: &str) -> ContentBlock {
+    ContentBlock::resource(ResourceContents::BlobResourceContents {
+        uri: uri.to_owned(),
+        mime_type: mime_type.map(str::to_owned),
+        blob: encoded.to_owned(),
+        meta: None,
+    })
+}
+
+#[test]
+fn a_concrete_media_blob_becomes_its_media_part_without_its_uri() {
+    let content = super::content::parts(&CallToolResult::success(vec![
+        blob("file:///tmp/picture.png", Some("image/png"), "aGVsbG8="),
+        blob("file:///tmp/sound.mp3", Some("audio/mpeg"), "aGVsbG8="),
+        blob("file:///tmp/movie.mp4", Some("video/mp4"), "aGVsbG8="),
+    ]))
+    .unwrap();
+    let inline = |media_type: &str| MediaSource::Inline {
+        media_type: media_type.to_owned(),
+        bytes: b"hello".to_vec(),
+    };
+    assert_eq!(
+        content.0,
+        vec![
+            Part::Image {
+                source: inline("image/png"),
+            },
+            Part::Audio {
+                source: inline("audio/mpeg"),
+                format: None,
+                duration_millis: None,
+                subtitles: None,
+            },
+            Part::Video {
+                source: inline("video/mp4"),
+            },
+        ],
+        "a concrete image, audio or video blob is its media part, with no format or duration guessed"
+    );
+    let serialized = serde_json::to_string(&content).unwrap();
+    assert!(
+        !serialized.contains("file:///tmp/"),
+        "a media part keeps no resource URI: {serialized}"
+    );
+}
+
+#[test]
+fn blob_media_type_is_classified_by_its_essence_and_keeps_the_original_spelling() {
+    let content = super::content::parts(&CallToolResult::success(vec![
+        blob(
+            "file:///tmp/a",
+            Some("IMAGE/PNG; charset=utf-8"),
+            "aGVsbG8=",
+        ),
+        blob(
+            "file:///tmp/b",
+            Some(" Audio/MPEG ; codecs=mp3"),
+            "aGVsbG8=",
+        ),
+        blob("file:///tmp/c", Some("video/MP4;codecs=avc1"), "aGVsbG8="),
+    ]))
+    .unwrap();
+    let mapped: Vec<(&str, &str)> = content
+        .0
+        .iter()
+        .map(|part| match part {
+            Part::Image { source } => ("image", source.media_type()),
+            Part::Audio { source, .. } => ("audio", source.media_type()),
+            Part::Video { source } => ("video", source.media_type()),
+            other => panic!("unexpected part: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        mapped,
+        [
+            ("image", "IMAGE/PNG; charset=utf-8"),
+            ("audio", " Audio/MPEG ; codecs=mp3"),
+            ("video", "video/MP4;codecs=avc1"),
+        ],
+        "classification reads the trimmed, lowercased essence while the source keeps the server's text"
+    );
+}
+
+#[test]
+fn non_media_and_non_concrete_blob_types_stay_files_named_by_their_uri() {
+    let cases = [
+        "application/pdf",
+        "text/plain",
+        "image/*",
+        "image/",
+        "image/png/extra",
+        "application/x-custom",
+    ];
+    for (index, mime_type) in cases.into_iter().enumerate() {
+        let uri = format!("file:///tmp/{index}");
+        let content = super::content::parts(&CallToolResult::success(vec![blob(
+            &uri,
+            Some(mime_type),
+            "aGVsbG8=",
+        )]))
+        .unwrap();
+        assert_eq!(
+            content.0,
+            vec![Part::File {
+                source: MediaSource::Inline {
+                    media_type: mime_type.to_owned(),
+                    bytes: b"hello".to_vec(),
+                },
+                name: Some(uri.clone()),
+            }],
+            "{mime_type} names no concrete media kind, so the blob stays a file"
+        );
+    }
+
+    let content = super::content::parts(&CallToolResult::success(vec![blob(
+        "file:///tmp/missing",
+        None,
+        "aGVsbG8=",
+    )]))
+    .unwrap();
+    assert_eq!(
+        content.0,
+        vec![Part::File {
+            source: MediaSource::Inline {
+                media_type: "application/octet-stream".to_owned(),
+                bytes: b"hello".to_vec(),
+            },
+            name: Some("file:///tmp/missing".to_owned()),
+        }],
+        "a missing media type is still application/octet-stream and keeps its URI as the name"
+    );
+}
+
+#[test]
+fn an_invalid_base64_blob_is_unusable_regardless_of_its_media_type() {
+    for mime_type in [Some("image/png"), Some("application/pdf"), None] {
+        let error = super::content::parts(&CallToolResult::success(vec![blob(
+            "file:///tmp/bad",
+            mime_type,
+            "not base64!",
+        )]))
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{mime_type:?}: {error}");
+        assert_eq!(
+            error.field.as_deref(),
+            Some("content"),
+            "{mime_type:?}: {error}"
+        );
+        assert!(error.message.contains("resource"), "{mime_type:?}: {error}");
+    }
+}
+
+#[test]
+fn mixed_blocks_keep_their_order_while_only_resource_blobs_are_classified_by_type() {
+    let mut result = CallToolResult::success(vec![
+        ContentBlock::text("before"),
+        blob("file:///tmp/picture.png", Some("image/png"), "aGVsbG8="),
+        blob(
+            "file:///tmp/report.pdf",
+            Some("application/pdf"),
+            "aGVsbG8=",
+        ),
+        ContentBlock::embedded_text("file:///tmp/notes.txt", "the notes"),
+        ContentBlock::ResourceLink(
+            Resource::new("https://example.invalid/file.txt", "file.txt")
+                .with_mime_type("text/plain"),
+        ),
+        ContentBlock::image("aGVsbG8=", "image/png"),
+        ContentBlock::audio("aGVsbG8=", "audio/mpeg"),
+        blob("file:///tmp/sound.mp3", Some("audio/mpeg"), "aGVsbG8="),
+    ]);
+    result.structured_content = Some(json!({"answer": 42}));
+
+    let content = super::content::parts(&result).unwrap();
+    let kinds: Vec<PartKind> = content.0.iter().map(Part::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            PartKind::Text,
+            PartKind::Image,
+            PartKind::File,
+            PartKind::Text,
+            PartKind::File,
+            PartKind::Image,
+            PartKind::Audio,
+            PartKind::Audio,
+            PartKind::Data,
+        ],
+        "every block is mapped in the order the server wrote it"
+    );
+    let inline = |media_type: &str| MediaSource::Inline {
+        media_type: media_type.to_owned(),
+        bytes: b"hello".to_vec(),
+    };
+    assert_eq!(
+        content.0[2],
+        Part::File {
+            source: inline("application/pdf"),
+            name: Some("file:///tmp/report.pdf".to_owned()),
+        }
+    );
+    assert_eq!(
+        content.0[3],
+        Part::Text {
+            text: "the notes".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
+        }
+    );
+    assert_eq!(
+        content.0[4],
+        Part::File {
+            source: MediaSource::Url {
+                media_type: "text/plain".to_owned(),
+                url: "https://example.invalid/file.txt".to_owned(),
+            },
+            name: Some("file.txt".to_owned()),
+        }
+    );
+    assert_eq!(
+        content.0[5],
+        Part::Image {
+            source: inline("image/png"),
+        }
+    );
+    assert_eq!(
+        content.0[6],
+        Part::Audio {
+            source: inline("audio/mpeg"),
+            format: None,
+            duration_millis: None,
+            subtitles: None,
+        }
+    );
+    assert_eq!(
+        content.0[8],
+        Part::Data {
+            media_type: Some("application/json".to_owned()),
+            value: json!({"answer": 42}),
+        },
+        "structured content is appended after the blocks"
+    );
 }
 
 #[tokio::test]

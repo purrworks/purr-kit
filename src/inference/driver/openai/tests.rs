@@ -5,12 +5,172 @@
     reason = "a test asserts, so a panic is how it reports the failure"
 )]
 
+use serde_json::json;
+
 use super::*;
 use crate::inference::{Options, ProviderOptions};
-use crate::message::PartKind;
+use crate::message::{Content, Message, Part, PartKind, Role};
 
 fn driver(auth: Auth) -> Result<Driver> {
     Driver::new(Config::new(auth, Extra::default()))
+}
+
+fn driver_at(base_url: &str) -> Driver {
+    Driver::new(Config {
+        endpoint: Endpoint::Compatible {
+            base_url: base_url.to_owned(),
+            api_version: None,
+        },
+        auth: Auth::Bearer("sk-1".to_owned()),
+        ..Config::default()
+    })
+    .unwrap()
+}
+
+fn request_with_foreign_reasoning() -> ModelRequest {
+    ModelRequest {
+        messages: std::sync::Arc::from([
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                content: Content::new([Part::Reasoning {
+                    text: "weighing".to_owned(),
+                    signature: None,
+                    id: None,
+                    source: Some("dashscope".to_owned()),
+                }]),
+                metadata: None,
+            },
+        ]),
+        ..ModelRequest::default()
+    }
+}
+
+async fn serve_once(
+    content_type: &'static str,
+    body: String,
+) -> (String, tokio::task::JoinHandle<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let mut expected = None;
+        loop {
+            let read = stream.read(&mut buffer).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if expected.is_none()
+                && let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            {
+                let headers = String::from_utf8_lossy(&request[..position]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                expected = Some(position + 4 + length);
+            }
+            if expected.is_some_and(|expected| request.len() >= expected) {
+                break;
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        String::from_utf8_lossy(&request).into_owned()
+    });
+    (format!("http://{address}"), handle)
+}
+
+#[tokio::test]
+async fn a_whole_call_reports_request_warnings_before_response_warnings() {
+    let body = json!({
+        "id": "resp_1",
+        "object": "response",
+        "status": "completed",
+        "model": "gpt-5",
+        "output": [{
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "refusal", "refusal": "I cannot help with that."}]
+        }],
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+    .to_string();
+    let (base, server) = serve_once("application/json", body).await;
+    let built = driver_at(&base);
+    let answer = built
+        .provider()
+        .generate(
+            &ModelRef::new("openai/gpt-5").unwrap(),
+            request_with_foreign_reasoning(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.warnings.len(), 2);
+    assert_eq!(answer.warnings[0].field, crate::inference::Field::Messages);
+    assert_eq!(answer.warnings[0].code, "reasoning_not_replayable");
+    assert_eq!(answer.warnings[1].field, crate::inference::Field::Output);
+    assert_eq!(answer.warnings[1].code, "refused");
+    let sent = server.await.unwrap();
+    assert!(sent.starts_with("POST /responses HTTP/1.1"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_streamed_call_reports_request_warnings_before_response_warnings() {
+    let body = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type": "response.created", "response": {"id": "resp_1"}}),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "status": "completed",
+                "model": "gpt-5",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "refusal", "refusal": "I cannot help with that."}]
+                }],
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }
+        })
+    );
+    let (base, server) = serve_once("text/event-stream", body).await;
+    let built = driver_at(&base);
+    let mut stream = built
+        .provider()
+        .generate_stream(
+            &ModelRef::new("openai/gpt-5").unwrap(),
+            request_with_foreign_reasoning(),
+        )
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        event.unwrap();
+    }
+    let answer = stream.result().unwrap();
+    assert_eq!(answer.warnings.len(), 2);
+    assert_eq!(answer.warnings[0].field, crate::inference::Field::Messages);
+    assert_eq!(answer.warnings[0].code, "reasoning_not_replayable");
+    assert_eq!(answer.warnings[1].field, crate::inference::Field::Output);
+    assert_eq!(answer.warnings[1].code, "refused");
+    server.await.unwrap();
 }
 
 #[test]
@@ -333,6 +493,7 @@ async fn policy_selected_chat_and_transcription_reach_their_endpoints_and_contra
         },
         format: None,
         duration_millis: None,
+        subtitles: None,
     };
     let mut transcription = ModelRequest {
         messages: vec![Message {
@@ -379,6 +540,7 @@ async fn policy_selected_chat_and_transcription_reach_their_endpoints_and_contra
                 },
                 format: None,
                 duration_millis: None,
+                subtitles: None,
             }]),
             metadata: None,
         }]

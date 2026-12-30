@@ -460,6 +460,7 @@ mod tests {
 
     use super::*;
     use crate::inference::FinishReason;
+    use crate::message::{Citation, CitationLocation, Part, TextRange};
 
     fn requested() -> ModelRef {
         ModelRef::new("openai/gpt-5").unwrap()
@@ -1671,5 +1672,104 @@ mod tests {
             matches!(event, StreamEvent::Text { index: 0, ref text } if text == "hi"),
             "{event:?}"
         );
+    }
+
+    #[test]
+    fn a_streamed_answer_carries_citations_from_the_terminal_response() {
+        let mut assembler = assembler();
+        let item = json!({
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{
+                "type": "output_text",
+                "text": "你好🙂",
+                "annotations": [{
+                    "type": "url_citation",
+                    "url": "https://example.com/a",
+                    "title": "A",
+                    "start_index": 0,
+                    "end_index": 3
+                }]
+            }]
+        });
+        let frames = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "message", "id": "msg_1"}
+            }),
+            json!({
+                "type": "response.content_part.added",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": ""}
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "你好🙂"
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "content_index": 0,
+                "part": item["content"][0]
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": item
+            }),
+            completed(json!([item])),
+        ];
+        let shown: Vec<StreamEvent> = frames
+            .into_iter()
+            .filter_map(|frame| feed(&mut assembler, frame))
+            .collect();
+        assert!(
+            matches!(&shown[0], StreamEvent::Text { index: 0, text } if text == "你好🙂"),
+            "{shown:?}"
+        );
+        assert_eq!(shown[1], StreamEvent::PartEnd { index: 0 });
+        assert!(matches!(
+            shown[2],
+            StreamEvent::End {
+                finish: FinishReason::Stop
+            }
+        ));
+        assert_eq!(
+            shown.len(),
+            3,
+            "no new stream event carries citations: {shown:?}"
+        );
+        let answer = assembler.into_answer().unwrap();
+        assert!(answer.warnings.is_empty());
+        match &answer.message.content.0[0] {
+            Part::Text {
+                text,
+                citations,
+                transcript,
+            } => {
+                assert_eq!(text, "你好🙂");
+                assert!(transcript.is_none());
+                assert_eq!(
+                    citations,
+                    &[Citation {
+                        span: Some(TextRange { start: 0, end: 3 }),
+                        cited_text: None,
+                        location: CitationLocation::Url {
+                            url: "https://example.com/a".to_owned(),
+                            title: Some("A".to_owned()),
+                            encrypted_index: None,
+                        },
+                        source: Some("openai".to_owned()),
+                    }]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -355,6 +355,7 @@ async fn transcription(provider: &Provider) -> ExampleResult {
             // The caller knows this one: 0.3s of sine, generated below. The provider bills a whole
             // second, so `AudioDurationMillis` will not agree with it — and should not.
             duration_millis: Some(300),
+            subtitles: None,
         }]),
         metadata: None,
     };

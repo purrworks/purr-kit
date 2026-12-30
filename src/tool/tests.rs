@@ -1101,12 +1101,16 @@ fn progress_without_a_sink_is_disabled_and_emitting_does_nothing() {
     assert!(!assembled.progress().enabled());
     assembled.progress().emit(Part::Text {
         text: "ignored".to_owned(),
+        citations: Vec::new(),
+        transcript: None,
     });
 
     let empty = Binding::empty();
     assert!(!empty.progress().enabled());
     empty.progress().emit(Part::Text {
         text: "ignored".to_owned(),
+        citations: Vec::new(),
+        transcript: None,
     });
 }
 
@@ -1116,6 +1120,8 @@ async fn calls_without_a_sink_ignore_reported_progress_and_keep_their_result() {
         "reporting",
         vec![Part::Text {
             text: "working".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         }],
     ));
     let mut registry = Registry::new();
@@ -1150,6 +1156,8 @@ async fn a_tool_reports_each_part_in_order_and_only_what_it_emits() {
     let parts = vec![
         Part::Text {
             text: "reading".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         },
         Part::Data {
             media_type: Some("application/json".to_owned()),
@@ -1211,9 +1219,13 @@ async fn a_batch_reports_each_call_progress_with_its_own_id_in_order() {
             vec![
                 Part::Text {
                     text: "first-1".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
                 Part::Text {
                     text: "first-2".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
             ],
         )) as Arc<dyn Tool>,
@@ -1221,6 +1233,8 @@ async fn a_batch_reports_each_call_progress_with_its_own_id_in_order() {
             "second",
             vec![Part::Text {
                 text: "second-1".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             }],
         )) as Arc<dyn Tool>,
     ]);
@@ -1245,7 +1259,7 @@ async fn a_batch_reports_each_call_progress_with_its_own_id_in_order() {
         .into_iter()
         .map(|event| {
             let text = match event.part {
-                Part::Text { text } => text,
+                Part::Text { text, .. } => text,
                 other => panic!("unexpected progress part: {other:?}"),
             };
             (event.tool.as_str().to_owned(), event.call_id, text)
@@ -1279,6 +1293,8 @@ async fn progress_reported_before_a_single_call_fails_is_kept() {
     let parts = vec![
         Part::Text {
             text: "starting".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         },
         Part::Data {
             media_type: None,
@@ -1318,6 +1334,8 @@ async fn progress_reported_before_a_single_call_fails_is_kept() {
 async fn a_batch_keeps_progress_from_a_call_that_then_fails() {
     let parts = vec![Part::Text {
         text: "almost".to_owned(),
+        citations: Vec::new(),
+        transcript: None,
     }];
     let mut registry = Registry::new();
     registry.register(Arc::new(Reporting::failing("reporting", parts.clone())) as Arc<dyn Tool>);
@@ -1356,6 +1374,8 @@ async fn an_unknown_tool_or_an_unsatisfied_capability_reports_no_progress() {
             "reporting",
             vec![Part::Text {
                 text: "should not arrive".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             }],
         )
         .needing(&[<dyn Ledger as Capability>::SLOT]),

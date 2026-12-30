@@ -37,7 +37,7 @@ fn prompt_of(messages: &[Message]) -> Result<String> {
     let mut prompt = String::new();
     for (index, part) in message.content.0.iter().enumerate() {
         match part {
-            Part::Text { text } => prompt.push_str(text),
+            Part::Text { text, .. } => prompt.push_str(text),
             other => {
                 return Err(Error::unsupported(format!(
                     "image generation takes a prompt, not a {:?} part",
@@ -69,7 +69,7 @@ fn edit_inputs(messages: &[Message]) -> Result<(Vec<(usize, MediaSource)>, Strin
     for (index, part) in message.content.0.iter().enumerate() {
         match part {
             Part::Image { source } => images.push((index, source.clone())),
-            Part::Text { text } => match prompt.as_mut() {
+            Part::Text { text, .. } => match prompt.as_mut() {
                 Some(existing) => existing.push_str(text),
                 None => prompt = Some(text.clone()),
             },
@@ -213,31 +213,41 @@ pub(crate) fn edits(
         options.partial_images,
     )?;
     let (images, prompt) = edit_inputs(&request.messages)?;
+    let mut uploads = Vec::with_capacity(images.len());
+    for (part_index, source) in &images {
+        uploads.push(inline(
+            source,
+            format!("messages[0].content[{part_index}]"),
+        )?);
+    }
+    let mask = match &options.mask {
+        Some(mask) => Some(inline(mask, "options.mask".to_owned())?),
+        None => None,
+    };
     let mut form = reqwest::multipart::Form::new()
         .text("model", model.name().to_owned())
         .text("prompt", prompt);
-    for (index, (part_index, source)) in images.iter().enumerate() {
-        let at = format!("messages[0].content[{part_index}]");
-        let (bytes, media_type) = inline(source, &at)?;
+    for (index, upload) in uploads.iter().enumerate() {
         form = form.part(
             "image[]",
-            reqwest::multipart::Part::bytes(bytes.to_owned())
-                .file_name(file_name(index, media_type))
-                .mime_str(media_type)
+            reqwest::multipart::Part::bytes(upload.bytes.to_owned())
+                .file_name(file_name(index, upload.extension))
+                .mime_str(upload.media_type)
                 .map_err(|_| {
-                    Error::invalid(format!("{media_type:?} is not a media type")).at(&at)
+                    Error::invalid(format!("{:?} is not a media type", upload.media_type))
+                        .at(upload.at.clone())
                 })?,
         );
     }
-    if let Some(mask) = &options.mask {
-        let (bytes, media_type) = inline(mask, "options.mask")?;
+    if let Some(upload) = mask {
         form = form.part(
             "mask",
-            reqwest::multipart::Part::bytes(bytes.to_owned())
-                .file_name(format!("mask.{}", extension(media_type)))
-                .mime_str(media_type)
+            reqwest::multipart::Part::bytes(upload.bytes.to_owned())
+                .file_name(format!("mask.{}", upload.extension))
+                .mime_str(upload.media_type)
                 .map_err(|_| {
-                    Error::invalid(format!("{media_type:?} is not a media type")).at("options.mask")
+                    Error::invalid(format!("{:?} is not a media type", upload.media_type))
+                        .at(upload.at)
                 })?,
         );
     }
@@ -282,42 +292,109 @@ pub(crate) fn edits(
     })
 }
 
+/// One validated inline upload, before it becomes a multipart part.
+struct Upload<'a> {
+    /// The content coordinate that names this upload in a refusal.
+    at: String,
+    /// The bytes the caller supplied; borrowed so a real image is copied only into `reqwest`.
+    bytes: &'a [u8],
+    /// The media type exactly as the caller wrote it, for the part's `Content-Type`.
+    media_type: &'a str,
+    /// The extension its essence names, for the part's file name.
+    extension: &'static str,
+}
+
 /// One inline source, by reference: the payload stays where the caller put it.
 ///
 /// Borrowed because an `Arc<[Message]>` keeps the conversation alive, so the caller's buffer is not
 /// cloned per route — a real image is megabytes. `reqwest` needs a `'static` body and takes an
 /// owned copy where the form is built, at the one place that cost is unavoidable.
-fn inline<'a>(source: &'a MediaSource, at: &str) -> Result<(&'a [u8], &'a str)> {
+fn inline<'a>(source: &'a MediaSource, at: String) -> Result<Upload<'a>> {
     match source {
         MediaSource::Inline { media_type, bytes } => {
             if bytes.is_empty() {
-                return Err(
-                    Error::invalid("an uploaded image carries no bytes").at(at.to_owned())
-                );
+                return Err(Error::invalid("an uploaded image carries no bytes").at(at));
             }
-            Ok((bytes.as_slice(), media_type.as_str()))
+            let extension = extension(media_type, &at)?;
+            Ok(Upload {
+                at,
+                bytes: bytes.as_slice(),
+                media_type: media_type.as_str(),
+                extension,
+            })
         }
         MediaSource::Url { .. } => Err(Error::unsupported(
             "an upload takes bytes; fetching a URL would be a second network door this crate does not open",
         )
+        .at(at)),
+    }
+}
+
+/// A file name the wire will accept, derived from the extension its media type names.
+fn file_name(index: usize, extension: &str) -> String {
+    format!("image{index}.{extension}")
+}
+
+/// The extension a media type's essence names, for the file name a multipart part must carry.
+///
+/// The essence is the part before the first `;`, trimmed and ASCII-lowercased: media types are
+/// case-insensitive and parameters do not change the container. The wire takes png, jpeg, webp, gif
+/// and svg+xml; a made-up extension would send a container the provider refuses, so anything else is
+/// refused where the media type was written down.
+fn extension(media_type: &str, at: &str) -> Result<&'static str> {
+    let essence = media_type
+        .split(';')
+        .next()
+        .unwrap_or(media_type)
+        .trim()
+        .to_ascii_lowercase();
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return Err(
+            Error::invalid(format!("{media_type:?} is not a media type")).at(at.to_owned()),
+        );
+    };
+    if kind != "image"
+        || subtype.is_empty()
+        || subtype.contains('*')
+        || !subtype.bytes().all(is_mime_token)
+    {
+        return Err(Error::invalid(format!(
+            "an uploaded image must carry a concrete image media type, not {media_type:?}"
+        ))
+        .at(at.to_owned()));
+    }
+    match essence.as_str() {
+        "image/png" => Ok("png"),
+        "image/jpeg" => Ok("jpg"),
+        "image/webp" => Ok("webp"),
+        "image/gif" => Ok("gif"),
+        "image/svg+xml" => Ok("svg"),
+        _ => Err(Error::unsupported(format!(
+            "this wire edits png, jpeg, webp, gif or svg+xml images, and {media_type:?} is none of them"
+        ))
         .at(at.to_owned())),
     }
 }
 
-/// A file name the wire will accept, derived from the media type.
-fn file_name(index: usize, media_type: &str) -> String {
-    format!("image{index}.{}", extension(media_type))
-}
-
-/// The extension a media type implies, for the file name a multipart part must carry.
-fn extension(media_type: &str) -> &'static str {
-    match media_type {
-        "image/jpeg" => "jpg",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "image/svg+xml" => "svg",
-        _ => "png",
-    }
+/// Whether a byte may appear in a MIME token.
+fn is_mime_token(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 /// How much effort, in wire words.

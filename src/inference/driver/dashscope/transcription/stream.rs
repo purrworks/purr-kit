@@ -1,8 +1,9 @@
 //! A transcript while it arrives.
 //!
-//! Text fragments become `Text` events and the final message; annotations are collected and become
-//! one `Part::Data` at the end. A usage-only frame updates the account without ending the stream; a
-//! frame with a finish reason does.
+//! Text fragments become `Text` events and the final message; language, emotion and unmodeled
+//! annotations are collected onto the final text part's transcript with no data part event. A
+//! usage-only frame updates the account without ending the stream; a frame with a finish reason
+//! does.
 
 use std::collections::VecDeque;
 
@@ -12,7 +13,6 @@ use super::response::{self, TranscriptionParts};
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::frames::StreamAssembler;
 use crate::inference::{GenerateResponse, ModelRef, StreamEvent};
-use crate::message::Part;
 
 /// Frames in, text events out, and the answer a terminal frame settles.
 #[derive(Debug)]
@@ -230,12 +230,6 @@ impl Assembler {
         if has_text {
             self.pending.push_back(StreamEvent::PartEnd { index: 0 });
         }
-        if let Some(part @ Part::Data { .. }) = answer.message.content.0.last().cloned() {
-            let index =
-                u32::try_from(answer.message.content.0.len().saturating_sub(1)).unwrap_or(u32::MAX);
-            self.pending.push_back(StreamEvent::Part { index, part });
-            self.pending.push_back(StreamEvent::PartEnd { index });
-        }
         let finish = answer.finish;
         self.answer = Some(Ok(answer));
         self.pending.push_back(StreamEvent::End { finish });
@@ -283,6 +277,7 @@ mod tests {
 
     use super::*;
     use crate::inference::{FinishReason, WorkKind};
+    use crate::message::Part;
 
     fn requested() -> ModelRef {
         ModelRef::new("dashscope/qwen3-asr-flash").unwrap()
@@ -352,30 +347,37 @@ mod tests {
         );
         assert!(matches!(
             assembler.drain().unwrap().unwrap(),
-            StreamEvent::Part {
-                index: 1,
-                part: Part::Data { .. }
-            }
-        ));
-        assert_eq!(
-            assembler.drain().unwrap().unwrap(),
-            StreamEvent::PartEnd { index: 1 }
-        );
-        assert!(matches!(
-            assembler.drain().unwrap().unwrap(),
             StreamEvent::End {
                 finish: FinishReason::Stop
             }
         ));
-        assert!(assembler.drain().is_none());
+        assert!(
+            assembler.drain().is_none(),
+            "no data part events are emitted after the text"
+        );
         let answer = assembler.result().unwrap();
         assert_eq!(answer.message.content.as_text(), "hello");
-        assert!(answer.message.content.0.iter().any(|part| matches!(
-            part,
-            Part::Data { value, .. } if value["language"] == "en"
-                && value["emotion"] == "neutral"
-                && value["annotations"].as_array().is_some_and(|items| items.len() == 1)
-        )));
+        assert!(
+            !answer
+                .message
+                .content
+                .0
+                .iter()
+                .any(|part| matches!(part, Part::Data { .. })),
+            "metadata lives on the text part's transcript"
+        );
+        assert_eq!(answer.message.content.0.len(), 1);
+        let Part::Text {
+            text, transcript, ..
+        } = &answer.message.content.0[0]
+        else {
+            panic!("{:?}", answer.message.content.0[0]);
+        };
+        assert_eq!(text, "hello");
+        let transcript = transcript.as_ref().unwrap();
+        assert_eq!(transcript.language.as_deref(), Some("en"));
+        assert_eq!(transcript.emotion.as_deref(), Some("neutral"));
+        assert!(transcript.additional_annotations.is_empty());
         assert_eq!(
             answer
                 .outcome
@@ -471,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn a_data_only_transcript_emits_part_and_part_end_at_index_zero() {
+    fn a_metadata_only_transcript_emits_no_part_events() {
         let mut assembler = assembler();
         let mut events = Vec::new();
         let event = assembler
@@ -484,10 +486,144 @@ mod tests {
             })))
             .unwrap();
         push_events(&mut assembler, event, &mut events);
-        assert_eq!(events.len(), 4, "Start, Part, PartEnd, End: {events:?}");
-        assert!(matches!(events[1], StreamEvent::Part { index: 0, .. }));
-        assert_eq!(events[2], StreamEvent::PartEnd { index: 0 });
-        assert!(matches!(events[3], StreamEvent::End { .. }));
+        assert_eq!(events.len(), 2, "Start and End only: {events:?}");
+        assert!(matches!(events[0], StreamEvent::Start { .. }));
+        assert!(matches!(events[1], StreamEvent::End { .. }));
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                StreamEvent::Part { .. } | StreamEvent::PartEnd { .. }
+            )),
+            "no data part event is emitted for metadata alone: {events:?}"
+        );
+        let answer = assembler.result().unwrap();
+        assert_eq!(answer.message.content.0.len(), 1);
+        let Part::Text {
+            text, transcript, ..
+        } = &answer.message.content.0[0]
+        else {
+            panic!("{:?}", answer.message.content.0[0]);
+        };
+        assert_eq!(text, "");
+        let transcript = transcript.as_ref().unwrap();
+        assert_eq!(
+            transcript.additional_annotations,
+            vec![json!({"text": "hi"})]
+        );
+        assert!(transcript.language.is_none());
+        assert!(transcript.emotion.is_none());
+    }
+
+    #[test]
+    fn a_streamed_transcript_matches_the_whole_answer() {
+        let annotations = json!([
+            {"type": "audio_info", "language": "en", "emotion": "neutral"},
+            {"type": "prosody", "value": 1},
+            {"note": "missing type"},
+            {"type": "audio_info", "language": "ja", "emotion": "sad"},
+            {"type": "prosody", "value": 2}
+        ]);
+        let whole_body = json!({
+            "output": {"choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "language": "zh",
+                    "emotion": "happy",
+                    "annotations": annotations,
+                    "content": [{"text": "hel"}, {"text": "lo"}]
+                }
+            }]},
+            "usage": {"seconds": 1.25, "input_tokens": 4, "output_tokens": 2}
+        });
+        let whole = response::parse(
+            &whole_body,
+            "dashscope",
+            &requested(),
+            Some("req-1".to_owned()),
+        )
+        .unwrap();
+
+        let mut assembler = assembler();
+        let mut events = Vec::new();
+        for data in [
+            frame(json!({
+                "output": {"choices": [{
+                    "finish_reason": null,
+                    "message": {"content": [{"text": "hel"}]}
+                }]}
+            })),
+            frame(json!({
+                "output": {"choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "language": "zh",
+                        "emotion": "happy",
+                        "annotations": annotations,
+                        "content": [{"text": "lo"}]
+                    }
+                }]},
+                "usage": {"seconds": 1.25, "input_tokens": 4, "output_tokens": 2}
+            })),
+        ] {
+            let event = assembler.apply(&data).unwrap();
+            push_events(&mut assembler, event, &mut events);
+        }
+        let streamed = assembler.result().unwrap();
+        assert_eq!(
+            streamed, whole,
+            "the whole and streamed paths produce the same transcript"
+        );
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Text { index, text } => {
+                    assert_eq!(*index, 0);
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, ["hel", "lo"], "text deltas are unchanged");
+        let Part::Text {
+            text, transcript, ..
+        } = &streamed.message.content.0[0]
+        else {
+            panic!("{:?}", streamed.message.content.0[0]);
+        };
+        assert_eq!(text, "hello");
+        let transcript = transcript.as_ref().unwrap();
+        assert_eq!(transcript.language.as_deref(), Some("zh"));
+        assert_eq!(transcript.emotion.as_deref(), Some("happy"));
+        assert_eq!(
+            transcript.additional_annotations,
+            vec![
+                json!({"type": "prosody", "value": 1}),
+                json!({"note": "missing type"}),
+                json!({"type": "prosody", "value": 2}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_non_object_annotation_is_refused_with_its_coordinate() {
+        let mut assembler = assembler();
+        let error = assembler
+            .apply(&frame(json!({
+                "output": {"choices": [{
+                    "finish_reason": null,
+                    "message": {
+                        "content": [{"text": "hi"}],
+                        "annotations": ["not an object"]
+                    }
+                }]}
+            })))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(
+            error.field.as_deref(),
+            Some("output.choices[0].message.annotations[0]")
+        );
+        assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Unusable);
     }
 
     #[test]

@@ -235,16 +235,43 @@ from transport error messages while a JSON-RPC error keeps the server's own pros
 
 **Content is mapped, or the call is refused.** A result's blocks become `Part`s — text as `Text`, an
 inlined image or recording as `Image`/`Audio` with `MediaSource::Inline`, a resource's text as `Text`,
-a blob's bytes as a `File`, a link's URI as a `File` by `MediaSource::Url` — and a result's
-`structuredContent` is appended as a `Part::Data`, because a server that answered with only that would
-otherwise arrive as an empty result. The rule behind the list is coverage rather than taste: a block
-this adapter does not map is an error naming it, never a part dropped, because a dropped block reads to
-a model as "the tool returned nothing" and "nothing" is an answer the server did not give. A block kind
-the protocol has not defined yet fails the result's own decoding before the adapter sees it, so the
-refusal a caller reads in that case is `Unusable` rather than `Unsupported`; the adapter's own arm for
-an unknown variant is the compiler's price for a `non_exhaustive` enum, and the place a new block kind
-lands with an answer. A failed call's summary is bounded to 1 KiB, cut on a UTF-8 boundary with an
-ellipsis, while media stays metadata rather than inline bytes.
+a `BlobResourceContents` by its media type as `Image`/`Audio`/`Video`/`File`, a link's URI as a `File`
+by `MediaSource::Url` — and a result's `structuredContent` is appended as a `Part::Data`, because a
+server that answered with only that would otherwise arrive as an empty result. The rule behind the
+list is coverage rather than taste: a block this adapter does not map is an error naming it, never a
+part dropped, because a dropped block reads to a model as "the tool returned nothing" and "nothing"
+is an answer the server did not give. A block kind the protocol has not defined yet fails the result's
+own decoding before the adapter sees it, so the refusal a caller reads in that case is `Unusable`
+rather than `Unsupported`; the adapter's own arm for an unknown variant is the compiler's price for a
+`non_exhaustive` enum, and the place a new block kind lands with an answer. A failed call's summary is
+bounded to 1 KiB, cut on a UTF-8 boundary with an ellipsis, while media stays metadata rather than
+inline bytes.
+
+**Only `ResourceContents::BlobResourceContents` is classified by media type.** Classification uses the
+MIME essence — the substring before `;`, trimmed and compared ASCII-case-insensitively: a concrete
+`image/*` becomes `Part::Image`, a concrete `audio/*` becomes `Part::Audio` with `format: None` and
+`duration_millis: None`, and a concrete `video/*` becomes `Part::Video`; the `MediaSource` keeps the
+server's original `media_type` string rather than the lowercased or stripped essence. Everything else
+stays `Part::File`: `application/pdf`, text bytes (including `text/*`), an unknown or missing media
+type, and a wildcard such as `image/*` or an incomplete type. A missing MIME type is still
+`application/octet-stream`, a text blob is never guessed to be UTF-8 and never becomes `Part::Text`,
+and invalid base64 is still an explicit `Unusable` error rather than an empty `File`.
+
+**A media part keeps no resource URI.** `Part::Image`, `Part::Audio` and `Part::Video` have no `name`
+field, so a blob mapped to one of them does not carry the resource URI as a content field; the URI is
+provenance, and `TextResourceContents` already drops its URI for the same reason. A non-media blob
+that remains `Part::File` still uses the URI as `name`. Retaining a URI on media would be a separate
+change to the public `Part` or `MediaSource` shape, not a field added quietly by this mapping.
+`TextResourceContents` still becomes `Part::Text`, `ResourceLink` still becomes `Part::File` with
+`MediaSource::Url`, and direct `ContentBlock::Image`/`ContentBlock::Audio` blocks together with
+`structuredContent` keep their existing behaviour.
+
+**The shape reaches image-capable tool results where a driver carries it.** With a concrete `image/*`
+blob arriving as `Part::Image`, an MCP tool result already fits the OpenAI Responses tool output's
+`input_image` block and the Anthropic `tool_result` image block, with no extra conversion at the MCP
+boundary. That does not make every mapped kind portable: each driver still carries the parts it
+supports, and DashScope's tool result still refuses an image part as `Unsupported`. This contract
+settles the mapped result shape and does not claim every driver is wired through.
 
 A tool a source lists declares no capability, and this source does not diverge from that: a capability
 is a handle into this process, and a tool answering from another one cannot be given it.

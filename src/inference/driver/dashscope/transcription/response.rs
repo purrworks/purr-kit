@@ -1,16 +1,19 @@
 //! A short-audio transcription answer, shared by the whole and streamed paths.
 //!
-//! Prose is the transcript; language, emotion and annotations are data beside it. The billed audio
-//! duration is a meter, not the clip's measured length, and a duration that is not finite or does not
-//! fit a millisecond count is refused rather than converted silently.
+//! Prose is the transcript, and language, emotion and unmodeled annotations ride on its text part's
+//! transcript rather than a second data part. The billed audio duration is a meter, not the clip's
+//! measured length, and a duration that is not finite or does not fit a millisecond count is refused
+//! rather than converted silently.
 
-use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+use serde_json::Value;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{
     Details, FinishReason, GenerateResponse, ModelRef, Outcome, Receipt, Usage, WorkKind,
 };
-use crate::message::{Content, Message, Part, Role};
+use crate::message::{Content, Message, Part, Role, TranscriptMeta};
 
 /// The fields one transcription has accumulated.
 #[derive(Debug, Default)]
@@ -91,24 +94,31 @@ pub(crate) fn assemble(
     request_id: Option<String>,
     model_name: Option<&str>,
 ) -> Result<GenerateResponse> {
+    let TranscriptionParts {
+        text,
+        language,
+        emotion,
+        annotations,
+        usage: usage_value,
+    } = parts;
+    let transcript = if language.is_some() || emotion.is_some() || !annotations.is_empty() {
+        Some(TranscriptMeta {
+            language,
+            emotion,
+            segments: None,
+            words: None,
+            additional_annotations: annotations,
+            additional_fields: BTreeMap::new(),
+        })
+    } else {
+        None
+    };
     let mut content = Vec::new();
-    if !parts.text.is_empty() {
-        content.push(Part::Text { text: parts.text });
-    }
-    let mut data = Map::new();
-    if let Some(language) = parts.language {
-        data.insert("language".to_owned(), Value::String(language));
-    }
-    if let Some(emotion) = parts.emotion {
-        data.insert("emotion".to_owned(), Value::String(emotion));
-    }
-    if !parts.annotations.is_empty() {
-        data.insert("annotations".to_owned(), Value::Array(parts.annotations));
-    }
-    if !data.is_empty() {
-        content.push(Part::Data {
-            media_type: Some("application/json".to_owned()),
-            value: Value::Object(data),
+    if !text.is_empty() || transcript.is_some() {
+        content.push(Part::Text {
+            text,
+            citations: Vec::new(),
+            transcript,
         });
     }
     if content.is_empty() {
@@ -143,7 +153,7 @@ pub(crate) fn assemble(
                 request_id,
                 response_id: None,
             },
-            usage: usage(&parts.usage)?,
+            usage: usage(&usage_value)?,
         },
         warnings: Vec::new(),
     })
@@ -245,7 +255,7 @@ pub(crate) fn message_parts(message: &Value, parts: &mut TranscriptionParts) -> 
     Ok(())
 }
 
-/// One annotations array, preserving every entry and taking the audio-info language/emotion.
+/// One annotations array: audio-info is modeled, and every other entry is kept in arrival order.
 pub(crate) fn push_annotations(
     value: &Value,
     parts: &mut TranscriptionParts,
@@ -272,6 +282,7 @@ pub(crate) fn push_annotations(
             {
                 parts.emotion = Some(emotion.to_owned());
             }
+            continue;
         }
         parts.annotations.push(annotation.clone());
     }
@@ -378,8 +389,27 @@ mod tests {
         parse(&body, "dashscope", &requested(), Some("req-1".to_owned()))
     }
 
+    fn only_text(answer: &GenerateResponse) -> (&str, Option<&TranscriptMeta>) {
+        assert!(
+            !answer
+                .message
+                .content
+                .0
+                .iter()
+                .any(|part| matches!(part, Part::Data { .. })),
+            "transcription metadata no longer becomes a data sidecar"
+        );
+        assert_eq!(answer.message.content.0.len(), 1);
+        match &answer.message.content.0[0] {
+            Part::Text {
+                text, transcript, ..
+            } => (text, transcript.as_ref()),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
-    fn text_language_emotion_and_annotations_become_parts_and_meters() {
+    fn text_language_emotion_and_audio_info_become_one_text_part_and_meters() {
         let body = json!({
             "output": {"choices": [{
                 "finish_reason": "stop",
@@ -399,19 +429,18 @@ mod tests {
         });
         let answer = parse_body(body).unwrap();
         assert_eq!(answer.message.content.as_text(), "hello world");
-        let data = answer
-            .message
-            .content
-            .0
-            .iter()
-            .find_map(|part| match part {
-                Part::Data { value, .. } => Some(value),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(data["language"], "en");
-        assert_eq!(data["emotion"], "neutral");
-        assert_eq!(data["annotations"].as_array().unwrap().len(), 1);
+        let (text, transcript) = only_text(&answer);
+        assert_eq!(text, "hello world");
+        let transcript = transcript.unwrap();
+        assert_eq!(transcript.language.as_deref(), Some("en"));
+        assert_eq!(transcript.emotion.as_deref(), Some("neutral"));
+        assert!(
+            transcript.additional_annotations.is_empty(),
+            "audio_info is modeled and is never repeated"
+        );
+        assert!(transcript.segments.is_none());
+        assert!(transcript.words.is_none());
+        assert!(transcript.additional_fields.is_empty());
         assert_eq!(
             answer
                 .outcome
@@ -445,10 +474,12 @@ mod tests {
             "usage": {"seconds": 0.5}
         });
         let answer = parse_body(body).unwrap();
-        assert!(answer.message.content.0.iter().any(|part| matches!(
-            part,
-            Part::Data { value, .. } if value["annotations"].as_array().is_some_and(|a| a.len() == 1)
-        )));
+        let (text, transcript) = only_text(&answer);
+        assert_eq!(text, "hello");
+        let transcript = transcript.unwrap();
+        assert_eq!(transcript.language.as_deref(), Some("en"));
+        assert_eq!(transcript.emotion.as_deref(), Some("happy"));
+        assert!(transcript.additional_annotations.is_empty());
 
         let unknown = json!({
             "output": {"choices": [{
@@ -457,7 +488,169 @@ mod tests {
             }]},
             "usage": {"seconds": 0.5}
         });
-        assert_eq!(parse_body(unknown).unwrap_err().kind, ErrorKind::Unusable);
+        let error = parse_body(unknown).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(
+            error.field.as_deref(),
+            Some("output.choices[0].message.content[0]")
+        );
+    }
+
+    #[test]
+    fn audio_info_is_never_repeated_and_unmodeled_annotations_keep_arrival_order() {
+        let body = json!({
+            "output": {"choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": [{"text": "hi"}],
+                    "language": "zh",
+                    "emotion": "calm",
+                    "annotations": [
+                        {"type": "audio_info", "language": "en", "emotion": "neutral"},
+                        {"type": "prosody", "value": 1},
+                        {"note": "missing type"},
+                        {"type": "audio_info", "language": "ja", "emotion": "sad"},
+                        {"type": "prosody", "value": 2}
+                    ]
+                }
+            }]},
+            "usage": {"seconds": 1.0}
+        });
+        let answer = parse_body(body).unwrap();
+        let (text, transcript) = only_text(&answer);
+        assert_eq!(text, "hi");
+        let transcript = transcript.unwrap();
+        assert_eq!(
+            transcript.language.as_deref(),
+            Some("zh"),
+            "the message's language outranks audio_info"
+        );
+        assert_eq!(transcript.emotion.as_deref(), Some("calm"));
+        assert_eq!(
+            transcript.additional_annotations,
+            vec![
+                json!({"type": "prosody", "value": 1}),
+                json!({"note": "missing type"}),
+                json!({"type": "prosody", "value": 2}),
+            ],
+            "only non-audio_info annotations are kept, in arrival order"
+        );
+    }
+
+    #[test]
+    fn text_without_metadata_leaves_transcript_absent() {
+        for body in [
+            json!({
+                "output": {"choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": "hi"}
+                }]},
+                "usage": {"seconds": 0.5}
+            }),
+            json!({
+                "output": {"choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": [{"text": "hi"}]}
+                }]},
+                "usage": {"seconds": 0.5}
+            }),
+        ] {
+            let answer = parse_body(body).unwrap();
+            let (text, transcript) = only_text(&answer);
+            assert_eq!(text, "hi");
+            assert!(transcript.is_none(), "prose alone reports no transcript");
+        }
+    }
+
+    #[test]
+    fn metadata_without_text_still_lands_on_an_empty_text_host() {
+        let annotation_only = json!({
+            "output": {"choices": [{
+                "finish_reason": "stop",
+                "message": {"annotations": [{"type": "prosody", "value": 1}]}
+            }]},
+            "usage": {"seconds": 0.5}
+        });
+        let answer = parse_body(annotation_only).unwrap();
+        let (text, transcript) = only_text(&answer);
+        assert_eq!(text, "");
+        let transcript = transcript.unwrap();
+        assert_eq!(
+            transcript.additional_annotations,
+            vec![json!({"type": "prosody", "value": 1})]
+        );
+
+        let language_only = json!({
+            "output": {"choices": [{
+                "finish_reason": "stop",
+                "message": {"content": "", "language": "en"}
+            }]},
+            "usage": {"seconds": 0.5}
+        });
+        let answer = parse_body(language_only).unwrap();
+        let (text, transcript) = only_text(&answer);
+        assert_eq!(text, "");
+        assert_eq!(transcript.unwrap().language.as_deref(), Some("en"));
+
+        let output_language_only = json!({
+            "output": {
+                "language": "zh",
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": ""}
+                }]
+            },
+            "usage": {"seconds": 0.5}
+        });
+        let answer = parse_body(output_language_only).unwrap();
+        let (text, transcript) = only_text(&answer);
+        assert_eq!(text, "");
+        assert_eq!(transcript.unwrap().language.as_deref(), Some("zh"));
+
+        let audio_info_emotion_only = json!({
+            "output": {"choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": [{"text": ""}],
+                    "annotations": [{"type": "audio_info", "emotion": "sad"}]
+                }
+            }]},
+            "usage": {"seconds": 0.5}
+        });
+        let answer = parse_body(audio_info_emotion_only).unwrap();
+        let (text, transcript) = only_text(&answer);
+        assert_eq!(text, "");
+        let transcript = transcript.unwrap();
+        assert_eq!(transcript.emotion.as_deref(), Some("sad"));
+        assert!(transcript.additional_annotations.is_empty());
+    }
+
+    #[test]
+    fn a_non_object_or_non_array_annotation_is_refused_at_its_field() {
+        for (annotations, field) in [
+            (
+                json!(["not an object"]),
+                "output.choices[0].message.annotations[0]",
+            ),
+            (
+                json!({"not": "an array"}),
+                "output.choices[0].message.annotations",
+            ),
+        ] {
+            let body = json!({
+                "output": {"choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": [{"text": "hi"}],
+                        "annotations": annotations
+                    }
+                }]},
+                "usage": {"seconds": 0.5}
+            });
+            let error = parse_body(body).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable);
+            assert_eq!(error.field.as_deref(), Some(field));
+        }
     }
 
     #[test]
@@ -502,14 +695,22 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_transcript_is_unusable() {
-        let body = json!({
-            "output": {"choices": [{
-                "finish_reason": "stop",
-                "message": {"content": ""}
-            }]},
-            "usage": {"seconds": 1.0}
-        });
-        assert_eq!(parse_body(body).unwrap_err().kind, ErrorKind::Unusable);
+    fn an_empty_transcript_with_no_metadata_is_unusable() {
+        for message in [
+            json!({"content": ""}),
+            json!({}),
+            json!({"content": "", "annotations": []}),
+        ] {
+            let body = json!({
+                "output": {"choices": [{
+                    "finish_reason": "stop",
+                    "message": message
+                }]},
+                "usage": {"seconds": 1.0}
+            });
+            let error = parse_body(body).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable);
+            assert_eq!(error.field.as_deref(), Some("output.choices[0].message"));
+        }
     }
 }

@@ -12,7 +12,7 @@ use crate::inference::driver::minimax::media;
 use crate::inference::{
     Field, FinishReason, GenerateResponse, ModelRef, Outcome, Receipt, Usage, Warning, WorkKind,
 };
-use crate::message::{Content, MediaSource, Message, Part, Role};
+use crate::message::{Content, MediaSource, Message, Part, Role, TimedSpan};
 
 use super::options::SpeechOutputFormat;
 
@@ -31,8 +31,8 @@ pub(crate) struct SpeechAnswer {
     pub(crate) subtitle_file: Option<String>,
     /// The host's additional audio information, kept whole.
     pub(crate) extra_info: Value,
-    /// Sentence or word subtitles collected from a stream.
-    pub(crate) subtitles: Vec<Value>,
+    /// Inline subtitles collected from a stream; `None` when none were reported.
+    pub(crate) subtitles: Option<Vec<TimedSpan>>,
 }
 
 /// Read one whole speech answer.
@@ -151,7 +151,7 @@ pub(crate) fn parse(
             duration_millis,
             subtitle_file,
             extra_info,
-            subtitles: Vec::new(),
+            subtitles: None,
         },
         requested,
         request_id,
@@ -169,6 +169,7 @@ pub(crate) fn assemble(
     let mut warnings = Vec::new();
     let format = answer.format.unwrap_or_else(|| "mp3".to_owned());
     let media_type = media::audio_media_type(&format, "output")?;
+    let subtitles = answer.subtitles;
     let audio = if !answer.bytes.is_empty() {
         Part::Audio {
             source: MediaSource::Inline {
@@ -177,6 +178,7 @@ pub(crate) fn assemble(
             },
             format: Some(format),
             duration_millis: answer.duration_millis,
+            subtitles,
         }
     } else if let Some(url) = answer.url {
         warnings.push(Warning {
@@ -192,6 +194,7 @@ pub(crate) fn assemble(
             },
             format: Some(format),
             duration_millis: answer.duration_millis,
+            subtitles,
         }
     } else {
         return Err(Error::new(
@@ -220,9 +223,6 @@ pub(crate) fn assemble(
     }
     let measured = usage(&answer.extra_info)?;
     let mut native = Map::new();
-    if !answer.subtitles.is_empty() {
-        native.insert("subtitles".to_owned(), Value::Array(answer.subtitles));
-    }
     if answer.extra_info.is_object()
         && answer
             .extra_info
@@ -297,7 +297,7 @@ pub(crate) fn trace_id(body: &Value) -> Result<Option<String>> {
 ///
 /// `text_begin` is the key a streaming update replaces: the vendor sends the whole segment so far,
 /// so treating each frame as new text would multiply the same sentence.
-pub(crate) fn read_subtitle(value: &Value, at: &str) -> Result<(i64, Value)> {
+pub(crate) fn read_subtitle(value: &Value, at: &str) -> Result<(u64, TimedSpan)> {
     let object = value.as_object().ok_or_else(|| {
         Error::new(ErrorKind::Unusable, "a subtitle entry is not an object").at(at)
     })?;
@@ -310,55 +310,189 @@ pub(crate) fn read_subtitle(value: &Value, at: &str) -> Result<(i64, Value)> {
                 ErrorKind::Unusable,
                 format!("a subtitle entry carries a {key:?} field this driver does not read"),
             )
-            .at(at));
+            .at(format!("{at}.{key}")));
         }
     }
-    if object.get("text").and_then(Value::as_str).is_none() {
-        return Err(Error::new(ErrorKind::Unusable, "a subtitle entry carries no text").at(at));
-    }
-    let begin = object
-        .get("text_begin")
-        .and_then(Value::as_i64)
-        .filter(|begin| *begin >= 0)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::Unusable,
-                "a subtitle entry carries no non-negative text_begin",
-            )
-            .at(at)
-        })?;
-    if let Some(value) = object.get("text_end").filter(|value| !value.is_null())
-        && value.as_i64().is_none()
+    let text = read_string(
+        object.get("text"),
+        &format!("{at}.text"),
+        "a subtitle entry's text",
+    )?;
+    let text_start = read_required_index(
+        object.get("text_begin"),
+        &format!("{at}.text_begin"),
+        "a subtitle entry's text_begin",
+    )?;
+    let text_end = read_optional_index(
+        object.get("text_end"),
+        &format!("{at}.text_end"),
+        "a subtitle entry's text_end",
+    )?;
+    if let Some(end) = text_end
+        && end < text_start
     {
         return Err(Error::new(
             ErrorKind::Unusable,
-            "a subtitle entry's text_end is not an integer",
+            "a subtitle entry's text_end is before its text_begin",
         )
-        .at(at));
+        .at(format!("{at}.text_end")));
     }
-    for key in ["time_begin", "time_end"] {
-        if let Some(value) = object.get(key).filter(|value| !value.is_null())
-            && value.as_f64().is_none()
-        {
+    let start_millis = read_optional_millis(
+        object.get("time_begin"),
+        &format!("{at}.time_begin"),
+        "a subtitle entry's time_begin",
+    )?;
+    let end_millis = read_optional_millis(
+        object.get("time_end"),
+        &format!("{at}.time_end"),
+        "a subtitle entry's time_end",
+    )?;
+    let words = match object.get("timestamped_words") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(entries)) => {
+            let mut words = Vec::with_capacity(entries.len());
+            for (index, entry) in entries.iter().enumerate() {
+                let word_at = format!("{at}.timestamped_words[{index}]");
+                words.push(read_word(entry, &word_at)?);
+            }
+            Some(words)
+        }
+        Some(_) => {
             return Err(Error::new(
                 ErrorKind::Unusable,
-                format!("a subtitle entry's {key} is not a number"),
+                "a subtitle entry's timestamped_words is not an array",
             )
-            .at(at));
+            .at(format!("{at}.timestamped_words")));
+        }
+    };
+    Ok((
+        text_start,
+        TimedSpan {
+            text,
+            start_millis,
+            end_millis,
+            text_start: Some(text_start),
+            text_end,
+            words,
+            additional_fields: std::collections::BTreeMap::new(),
+        },
+    ))
+}
+
+/// One nested word timing entry inside a subtitle segment.
+fn read_word(value: &Value, at: &str) -> Result<TimedSpan> {
+    let object = value.as_object().ok_or_else(|| {
+        Error::new(ErrorKind::Unusable, "a subtitle word is not an object").at(at)
+    })?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "word" | "word_begin" | "word_end" | "time_begin" | "time_end"
+        ) {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                format!("a subtitle word carries a {key:?} field this driver does not read"),
+            )
+            .at(format!("{at}.{key}")));
         }
     }
-    if let Some(words) = object
-        .get("timestamped_words")
-        .filter(|value| !value.is_null())
-        && !words.is_array()
+    let text = read_string(
+        object.get("word"),
+        &format!("{at}.word"),
+        "a subtitle word's word",
+    )?;
+    let text_start = read_optional_index(
+        object.get("word_begin"),
+        &format!("{at}.word_begin"),
+        "a subtitle word's word_begin",
+    )?;
+    let text_end = read_optional_index(
+        object.get("word_end"),
+        &format!("{at}.word_end"),
+        "a subtitle word's word_end",
+    )?;
+    if let (Some(start), Some(end)) = (text_start, text_end)
+        && end < start
     {
         return Err(Error::new(
             ErrorKind::Unusable,
-            "a subtitle entry's timestamped_words is not an array",
+            "a subtitle word's word_end is before its word_begin",
+        )
+        .at(format!("{at}.word_end")));
+    }
+    let start_millis = read_optional_millis(
+        object.get("time_begin"),
+        &format!("{at}.time_begin"),
+        "a subtitle word's time_begin",
+    )?;
+    let end_millis = read_optional_millis(
+        object.get("time_end"),
+        &format!("{at}.time_end"),
+        "a subtitle word's time_end",
+    )?;
+    Ok(TimedSpan {
+        text,
+        start_millis,
+        end_millis,
+        text_start,
+        text_end,
+        words: None,
+        additional_fields: std::collections::BTreeMap::new(),
+    })
+}
+
+fn read_string(value: Option<&Value>, at: &str, label: &str) -> Result<String> {
+    match value {
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err(Error::new(ErrorKind::Unusable, format!("{label} is not a string")).at(at)),
+        None => Err(Error::new(ErrorKind::Unusable, format!("{label} is missing")).at(at)),
+    }
+}
+
+fn read_u64(value: &Value, at: &str, label: &str) -> Result<u64> {
+    value.as_u64().ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            format!("{label} is not a non-negative integer"),
+        )
+        .at(at)
+    })
+}
+
+fn read_required_index(value: Option<&Value>, at: &str, label: &str) -> Result<u64> {
+    match value {
+        None | Some(Value::Null) => {
+            Err(Error::new(ErrorKind::Unusable, format!("{label} is missing")).at(at))
+        }
+        Some(value) => read_u64(value, at, label),
+    }
+}
+
+fn read_optional_index(value: Option<&Value>, at: &str, label: &str) -> Result<Option<u64>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => read_u64(value, at, label).map(Some),
+    }
+}
+
+fn read_optional_millis(value: Option<&Value>, at: &str, label: &str) -> Result<Option<f64>> {
+    let millis = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(number)) => number.as_f64().ok_or_else(|| {
+            Error::new(ErrorKind::Unusable, format!("{label} is not a number")).at(at)
+        })?,
+        Some(_) => {
+            return Err(Error::new(ErrorKind::Unusable, format!("{label} is not a number")).at(at));
+        }
+    };
+    if !millis.is_finite() || millis < 0.0 {
+        return Err(Error::new(
+            ErrorKind::Unusable,
+            format!("{label} is not a finite non-negative number"),
         )
         .at(at));
     }
-    Ok((begin, value.clone()))
+    Ok(Some(millis))
 }
 
 /// Speech usage: characters are the meter this surface bills.
@@ -444,6 +578,7 @@ mod tests {
                 source: MediaSource::Inline { media_type, bytes },
                 format: Some(format),
                 duration_millis: Some(11124),
+                subtitles: None,
             } if media_type == "audio/mpeg" && bytes == &[0, 1, 2] && format == "mp3"
         ));
         assert!(matches!(
@@ -458,7 +593,13 @@ mod tests {
             Part::Data { value, .. }
                 if value["extra_info"]["audio_sample_rate"] == 32000
                     && value["extra_info"]["usage_characters"] == 163
+                    && value.get("subtitles").is_none()
         ));
+        assert_eq!(
+            answer.message.content.0.len(),
+            3,
+            "audio, subtitle file and extra_info only"
+        );
         assert_eq!(
             answer.outcome.usage.work.get(&WorkKind::InputCharacters),
             Some(&163)
@@ -482,6 +623,7 @@ mod tests {
             answer.message.content.0[0],
             Part::Audio {
                 source: MediaSource::Url { .. },
+                subtitles: None,
                 ..
             }
         ));
@@ -537,26 +679,147 @@ mod tests {
     }
 
     #[test]
-    fn a_subtitle_entry_needs_its_text_and_a_non_negative_segment_start() {
-        let (begin, value) = read_subtitle(
+    fn a_subtitle_entry_keeps_a_start_without_an_end_and_distinguishes_absent_words() {
+        let (begin, span) = read_subtitle(
             &json!({"text": "hello", "text_begin": 0, "timestamped_words": []}),
             "at",
         )
         .unwrap();
         assert_eq!(begin, 0);
-        assert_eq!(value["text"], "hello");
+        assert_eq!(
+            span,
+            TimedSpan {
+                text: "hello".to_owned(),
+                start_millis: None,
+                end_millis: None,
+                text_start: Some(0),
+                text_end: None,
+                words: Some(Vec::new()),
+                additional_fields: std::collections::BTreeMap::new(),
+            },
+            "the start is kept and the missing end is not fabricated"
+        );
 
-        for value in [
-            json!({"text": "hello"}),
-            json!({"text_begin": 0}),
-            json!({"text": "hello", "text_begin": -1}),
-            json!({"text": "hello", "text_begin": 0, "extra": 1}),
+        for entry in [
+            json!({"text": "hi", "text_begin": 3}),
+            json!({"text": "hi", "text_begin": 3, "timestamped_words": null}),
         ] {
+            let (begin, span) = read_subtitle(&entry, "at").unwrap();
+            assert_eq!(begin, 3);
+            assert_eq!(span.text_start, Some(3));
+            assert_eq!(span.text_end, None);
             assert_eq!(
-                read_subtitle(&value, "at").unwrap_err().kind,
-                ErrorKind::Unusable,
-                "{value}"
+                span.words, None,
+                "an unreported word list is None, not an empty one"
             );
+        }
+    }
+
+    #[test]
+    fn a_subtitle_entry_maps_both_offsets_times_and_nested_words() {
+        let (begin, span) = read_subtitle(
+            &json!({
+                "text": "Hello world",
+                "text_begin": 0,
+                "text_end": 11,
+                "time_begin": 0,
+                "time_end": 25.5,
+                "timestamped_words": [
+                    {"word": "Hello", "word_begin": 0, "word_end": 5, "time_begin": 0, "time_end": 10.5},
+                    {"word": "world", "word_begin": 6, "word_end": 11, "time_begin": 10.5, "time_end": 25.5}
+                ]
+            }),
+            "at",
+        )
+        .unwrap();
+        assert_eq!(begin, 0);
+        assert_eq!(span.start_millis, Some(0.0));
+        assert_eq!(span.end_millis, Some(25.5));
+        assert_eq!(span.text_start, Some(0));
+        assert_eq!(span.text_end, Some(11));
+        assert!(span.additional_fields.is_empty());
+        assert_eq!(
+            span.words,
+            Some(vec![
+                TimedSpan {
+                    text: "Hello".to_owned(),
+                    start_millis: Some(0.0),
+                    end_millis: Some(10.5),
+                    text_start: Some(0),
+                    text_end: Some(5),
+                    words: None,
+                    additional_fields: std::collections::BTreeMap::new(),
+                },
+                TimedSpan {
+                    text: "world".to_owned(),
+                    start_millis: Some(10.5),
+                    end_millis: Some(25.5),
+                    text_start: Some(6),
+                    text_end: Some(11),
+                    words: None,
+                    additional_fields: std::collections::BTreeMap::new(),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn an_invalid_subtitle_entry_is_unusable_with_its_field_coordinate() {
+        for (value, field) in [
+            (json!(["not", "an", "object"]), "at"),
+            (json!({"text": 1, "text_begin": 0}), "at.text"),
+            (json!({"text_begin": 0}), "at.text"),
+            (json!({"text": "hi"}), "at.text_begin"),
+            (json!({"text": "hi", "text_begin": -1}), "at.text_begin"),
+            (json!({"text": "hi", "text_begin": 1.5}), "at.text_begin"),
+            (
+                json!({"text": "hi", "text_begin": 0, "text_end": -1}),
+                "at.text_end",
+            ),
+            (
+                json!({"text": "hi", "text_begin": 5, "text_end": 4}),
+                "at.text_end",
+            ),
+            (
+                json!({"text": "hi", "text_begin": 0, "time_begin": -1}),
+                "at.time_begin",
+            ),
+            (
+                json!({"text": "hi", "text_begin": 0, "time_end": "10"}),
+                "at.time_end",
+            ),
+            (
+                json!({"text": "hi", "text_begin": 0, "timestamped_words": {}}),
+                "at.timestamped_words",
+            ),
+            (
+                json!({"text": "hi", "text_begin": 0, "timestamped_words": [1]}),
+                "at.timestamped_words[0]",
+            ),
+            (
+                json!({"text": "hi", "text_begin": 0, "timestamped_words": [{"word": "w", "extra": 1}]}),
+                "at.timestamped_words[0].extra",
+            ),
+            (
+                json!({"text": "hi", "text_begin": 0, "timestamped_words": [{"word_begin": 0}]}),
+                "at.timestamped_words[0].word",
+            ),
+            (
+                json!({"text": "hi", "text_begin": 0, "timestamped_words": [{"word": "w", "word_begin": 2, "word_end": 1}]}),
+                "at.timestamped_words[0].word_end",
+            ),
+            (
+                json!({"text": "hi", "text_begin": 0, "timestamped_words": [{"word": "w", "word_begin": -1}]}),
+                "at.timestamped_words[0].word_begin",
+            ),
+            (
+                json!({"text": "hi", "text_begin": 0, "extra": 1}),
+                "at.extra",
+            ),
+        ] {
+            let error = read_subtitle(&value, "at").unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{value}");
+            assert_eq!(error.field.as_deref(), Some(field), "{value}");
         }
     }
 

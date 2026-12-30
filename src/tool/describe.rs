@@ -282,6 +282,8 @@ mod tests {
 
         let reported = Part::Text {
             text: "working".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         };
         let inner = Arc::new(Inner {
             progress: Some(reported.clone()),
@@ -323,6 +325,8 @@ mod tests {
 
         let reported = Part::Text {
             text: "working".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         };
         let inner = Arc::new(Inner {
             progress: Some(reported.clone()),

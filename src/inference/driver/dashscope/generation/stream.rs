@@ -21,7 +21,7 @@ use super::response;
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::frames::StreamAssembler;
 use crate::inference::{GenerateResponse, ModelRef, Outcome, Receipt, StreamEvent, Usage, Warning};
-use crate::message::{Content, MediaSource, Message, Part, Role, ToolArguments};
+use crate::message::{Citation, Content, MediaSource, Message, Part, Role, ToolArguments};
 
 /// One part of the answer, as far as it has arrived.
 #[derive(Debug)]
@@ -77,8 +77,11 @@ pub(crate) struct Assembler {
     calls: BTreeMap<u64, u32>,
     /// The latest account, which every frame replaces rather than adds to.
     usage: Usage,
-    /// Media URLs the answer returned, which expire and are reported rather than downloaded.
+    /// What the request itself could not carry, followed by media URLs the answer returned that
+    /// expire and are reported rather than downloaded.
     warnings: Vec<Warning>,
+    /// Turn-level search sources reported by the frames, kept as the latest non-empty list.
+    search_citations: Vec<Citation>,
     /// Events produced by one frame that have not been handed over yet.
     pending: VecDeque<StreamEvent>,
     /// The answer, or why there is none, once a terminal frame has been read.
@@ -90,11 +93,12 @@ pub(crate) struct Assembler {
 }
 
 impl Assembler {
-    /// One per call.
+    /// One per call, with what the request itself could not carry.
     pub(crate) fn new(
         vendor: impl Into<String>,
         requested: ModelRef,
         request_id: Option<String>,
+        warnings: Vec<Warning>,
     ) -> Self {
         Self {
             vendor: vendor.into(),
@@ -108,7 +112,8 @@ impl Assembler {
             audio_url: false,
             calls: BTreeMap::new(),
             usage: Usage::default(),
-            warnings: Vec::new(),
+            warnings,
+            search_citations: Vec::new(),
             pending: VecDeque::new(),
             answer: None,
             failure: None,
@@ -190,6 +195,10 @@ impl Assembler {
             self.usage = response::usage(&frame["usage"])?;
         }
 
+        let citations = response::search_citations(&frame["output"], &self.vendor)?;
+        if !citations.is_empty() {
+            self.search_citations = citations;
+        }
         let Some(choices) = frame["output"]["choices"].as_array() else {
             if has_usage {
                 self.pending.push_back(StreamEvent::Usage {
@@ -436,6 +445,7 @@ impl Assembler {
                         },
                         format: media.format,
                         duration_millis: None,
+                        subtitles: None,
                     }),
                 });
                 Ok(())
@@ -453,6 +463,7 @@ impl Assembler {
                     source: MediaSource::Url { media_type, url },
                     format: media.format,
                     duration_millis: None,
+                    subtitles: None,
                 };
                 self.warnings
                     .push(response::expiring_url(MediaKind::Audio, at));
@@ -600,7 +611,8 @@ impl Assembler {
             .filter(|(_, slot)| !matches!(slot, Slot::Whole(_)))
             .map(|(index, _)| u32::try_from(index).unwrap_or(u32::MAX))
             .collect();
-        let message = self.message()?;
+        let mut message = self.message()?;
+        response::attach_turn_citations(&mut message, std::mem::take(&mut self.search_citations));
         let finish = response::finish_reason(
             &Value::String(reason.to_owned()),
             &message,
@@ -647,7 +659,11 @@ impl Assembler {
         let mut parts = Vec::with_capacity(slots.len());
         for (index, slot) in slots.into_iter().enumerate() {
             parts.push(match slot {
-                Slot::Text(text) => Part::Text { text },
+                Slot::Text(text) => Part::Text {
+                    text,
+                    citations: Vec::new(),
+                    transcript: None,
+                },
                 Slot::Reasoning(text) => Part::Reasoning {
                     text,
                     signature: None,
@@ -710,6 +726,7 @@ impl Assembler {
                     source: MediaSource::Inline { media_type, bytes },
                     format,
                     duration_millis: None,
+                    subtitles: None,
                 },
                 Slot::Whole(part) => part,
             });
@@ -801,11 +818,10 @@ mod tests {
         reason = "a test asserts, so a panic is how it reports the failure"
     )]
 
-    use eventsource_stream::Event;
     use serde_json::json;
 
     use super::*;
-    use crate::inference::driver::frames::{List, ResponseStream};
+    use crate::inference::driver::frames::{Event, List, ResponseStream};
     use crate::inference::{FinishReason, Stream as _};
 
     fn requested() -> ModelRef {
@@ -813,7 +829,12 @@ mod tests {
     }
 
     fn assembler() -> Assembler {
-        Assembler::new("dashscope", requested(), Some("req-1".to_owned()))
+        Assembler::new(
+            "dashscope",
+            requested(),
+            Some("req-1".to_owned()),
+            Vec::new(),
+        )
     }
 
     fn frame(value: Value) -> String {
@@ -911,7 +932,7 @@ mod tests {
         assembler.apply(&terminal_frame("stop")).unwrap();
         let answer = assembler.result().unwrap();
         let parts = &answer.message.content.0;
-        assert!(matches!(&parts[0], Part::Text { text } if text == "x"));
+        assert!(matches!(&parts[0], Part::Text { text, .. } if text == "x"));
         assert!(matches!(&parts[1], Part::Reasoning { text, .. } if text == "why"));
     }
 
@@ -1479,7 +1500,7 @@ mod tests {
             Part::Reasoning { text, source, .. }
                 if text == "why" && source.as_deref() == Some("dashscope")
         ));
-        assert!(matches!(&parts[1], Part::Text { text } if text == "hello"));
+        assert!(matches!(&parts[1], Part::Text { text, .. } if text == "hello"));
         assert!(matches!(
             &parts[2],
             Part::Image {
@@ -1545,19 +1566,15 @@ mod tests {
         let frames = vec![
             Event {
                 data: text_frame("a"),
-                ..Event::default()
             },
             Event {
                 data: text_frame("b"),
-                ..Event::default()
             },
             Event {
                 data: String::new(),
-                ..Event::default()
             },
             Event {
                 data: terminal_frame("stop"),
-                ..Event::default()
             },
         ];
         let mut stream = ResponseStream::new(
@@ -1581,5 +1598,164 @@ mod tests {
         assert!(ended);
         let answer = Box::new(stream).result().unwrap();
         assert_eq!(answer.message.content.as_text(), "ab");
+    }
+
+    fn official_search_results() -> Value {
+        json!([{
+            "url": "https://www.sina.cn/news/detail/5366647989994682.html",
+            "title": "杭州11 月18 日16 时三小时天气预报",
+            "index": 1,
+            "icon": "https://img.alicdn.com/imgextra/i2/O1CN01mvEkNg1mbgbrppM5C_!!6000000004973-55-tps-32-32.svg",
+            "site_name": "新浪网"
+        }])
+    }
+
+    #[test]
+    fn streamed_search_sources_match_the_non_streaming_answer() {
+        let results = official_search_results();
+        let mut assembler = assembler();
+        let first = frame(json!({
+            "output": {
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": null,
+                    "message": {"role": "assistant", "content": [{"text": "hello [1]"}]}
+                }],
+                "search_info": {"search_results": []}
+            }
+        }));
+        let second = frame(json!({
+            "output": {
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": null,
+                    "message": {"role": "assistant", "content": [{"text": " world [ref_1]"}]}
+                }],
+                "search_info": {"search_results": results.clone()}
+            }
+        }));
+        let terminal = frame(json!({
+            "output": {
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": ""}
+                }],
+                "search_info": {"search_results": results.clone()}
+            },
+            "usage": {"input_tokens": 3, "output_tokens": 2},
+            "model": "qwen3-vl-plus-2026-01-01",
+            "request_id": "body-1"
+        }));
+        let mut events = Vec::new();
+        for data in [first, second, terminal] {
+            let event = assembler.apply(&data).unwrap();
+            push_events(&mut assembler, event, &mut events);
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Part { .. })),
+            "no stream event carries citations: {events:?}"
+        );
+        let streamed = assembler.result().unwrap();
+        let Part::Text {
+            text,
+            citations,
+            transcript,
+        } = &streamed.message.content.0[0]
+        else {
+            panic!("the answer should carry one text part");
+        };
+        assert_eq!(text, "hello [1] world [ref_1]");
+        assert_eq!(transcript, &None);
+        assert_eq!(
+            citations.len(),
+            1,
+            "repeated frames do not duplicate sources: {citations:?}"
+        );
+        assert_eq!(
+            citations[0].location,
+            crate::message::CitationLocation::Unknown {
+                wire_type: None,
+                raw: results[0].clone(),
+            }
+        );
+
+        let whole = response::parse(
+            &json!({
+                "output": {
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"text": "hello [1] world [ref_1]"}]
+                        }
+                    }],
+                    "search_info": {"search_results": results}
+                },
+                "usage": {"input_tokens": 3, "output_tokens": 2},
+                "model": "qwen3-vl-plus-2026-01-01",
+                "request_id": "body-1"
+            }),
+            "dashscope",
+            &requested(),
+            Some("req-1".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            streamed.message, whole.choices[0].message,
+            "the streamed and whole answers carry the same parts and citations"
+        );
+    }
+
+    #[test]
+    fn streamed_search_sources_without_text_use_a_separate_empty_text_part() {
+        let results = official_search_results();
+        let mut assembler = assembler();
+        let mut events = Vec::new();
+        let reasoning = frame(json!({
+            "output": {
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": null,
+                    "message": {"role": "assistant", "reasoning_content": "why"}
+                }],
+                "search_info": {"search_results": results}
+            }
+        }));
+        let event = assembler.apply(&reasoning).unwrap();
+        push_events(&mut assembler, event, &mut events);
+        let event = assembler.apply(&terminal_frame("stop")).unwrap();
+        push_events(&mut assembler, event, &mut events);
+        let answer = assembler.result().unwrap();
+        let parts = &answer.message.content.0;
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(&parts[0], Part::Reasoning { .. }));
+        assert!(matches!(
+            &parts[1],
+            Part::Text { text, citations, transcript }
+                if text.is_empty() && citations.len() == 1 && transcript.is_none()
+        ));
+    }
+
+    #[test]
+    fn a_malformed_search_info_in_a_frame_is_unusable_at_its_output_coordinate() {
+        let mut assembler = assembler();
+        let bad = frame(json!({
+            "output": {
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": null,
+                    "message": {"role": "assistant", "content": [{"text": "hi"}]}
+                }],
+                "search_info": "not an object"
+            }
+        }));
+        let error = assembler.apply(&bad).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("output.search_info"));
+        assert_eq!(assembler.result().unwrap_err().kind, ErrorKind::Unusable);
     }
 }

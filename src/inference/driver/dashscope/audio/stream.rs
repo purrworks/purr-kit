@@ -276,6 +276,7 @@ impl Assembler {
                         },
                         format,
                         duration_millis: None,
+                        subtitles: None,
                     }),
                 });
             }
@@ -894,13 +895,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_shared_frame_loop_accepts_an_empty_terminal_audio_payload() {
-        use crate::inference::driver::frames::{List, ResponseStream};
-        use eventsource_stream::Event;
+        use crate::inference::driver::frames::{Event, List, ResponseStream};
 
         let frames = vec![
             Event {
                 data: frame(json!({"output": {"audio": {"data": "AQID", "format": "wav"}}})),
-                ..Event::default()
             },
             Event {
                 data: frame(json!({
@@ -909,7 +908,6 @@ mod tests {
                         "finish_reason": "stop"
                     }
                 })),
-                ..Event::default()
             },
         ];
         let mut stream = ResponseStream::new(
@@ -936,17 +934,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_shared_frame_loop_hands_over_chunks_and_ends() {
-        use crate::inference::driver::frames::{List, ResponseStream};
-        use eventsource_stream::Event;
+        use crate::inference::driver::frames::{Event, List, ResponseStream};
 
         let frames = vec![
             Event {
                 data: frame(json!({"output": {"audio": {"data": "AQID"}}})),
-                ..Event::default()
             },
             Event {
                 data: "[DONE]".to_owned(),
-                ..Event::default()
             },
         ];
         let mut stream = ResponseStream::new(

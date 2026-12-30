@@ -43,14 +43,14 @@ sandbox-remote = ["dep:base64", "dep:reqwest", "dep:rustls", "dep:tokio"]
 sandbox-serve = ["dep:base64", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
 router-lua = ["dep:mlua"]
-openai = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
+openai = ["dep:base64", "dep:sse-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 # A second driver names the same crates: they are what any driver over HTTP needs, not one vendor's.
-anthropic = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
+anthropic = ["dep:base64", "dep:sse-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 # A third driver names the same crates, for the same reason: a driver over HTTP needs them, not a vendor.
-dashscope = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
+dashscope = ["dep:base64", "dep:sse-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 # A fourth driver names the same crates for the same reason, and adds the vendor's media surface:
 # H3 image generation and editing, and T2A speech, whole or streamed.
-minimax = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
+minimax = ["dep:base64", "dep:sse-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 mcp = ["dep:base64", "dep:reqwest", "dep:rmcp", "dep:rustls", "dep:tokio", "rmcp/client", "rmcp/reqwest-tls-no-provider", "rmcp/transport-child-process", "rmcp/transport-streamable-http-client-reqwest"]
 tracing = ["dep:tracing"]
 ```
@@ -113,6 +113,7 @@ Two rules keep the feature set from drifting:
 error        one error shape, with a coordinate in the request
 message      Message · Content · Part · PartKind · ToolCall · ToolResult
              ToolArguments · ToolName · ToolDefinition
+             Citation · CitationLocation · TextRange · TimedSpan · TranscriptMeta
 inference    ModelRef · Capabilities · Limits · Lifecycle · Operation · RequestMeasurement
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
@@ -482,6 +483,267 @@ after resolving URLs rather than a total. `None` is unmeasured, never zero.
 messages use. It once had a narrower `Modality` enum — the same five variants with no
 link between them — and a kind added to one silently went uncounted by the other.
 
+## OpenAI Responses media wire contract
+
+`openai/responses` carries media only in shapes the official Responses wire names; nothing below is
+inferred from another vendor. Sources checked: the
+[Responses create API reference](https://developers.openai.com/api/reference/resources/responses/methods/create),
+the [images guide](https://developers.openai.com/api/docs/guides/images-vision), the
+[file inputs guide](https://developers.openai.com/api/docs/guides/file-inputs), the
+[OpenAPI specification](https://raw.githubusercontent.com/openai/openai-openapi/master/openapi.yaml),
+and the official SDK types under
+[`src/openai/types/responses`](https://github.com/openai/openai-python/tree/main/src/openai/types/responses).
+
+A user message carries an image by URL or as inline bytes in a data URL; both use `image_url`:
+
+```json
+{
+  "role": "user",
+  "content": [
+    { "type": "input_image", "image_url": "https://example.com/a.png", "detail": "auto" },
+    { "type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "auto" }
+  ]
+}
+```
+
+`image_url` is `format: uri`; inline bytes are a `data:<media-type>;base64,<base64>` URL, not a
+separate bare-base64 field. `type` is always `input_image`. The message schema marks `detail`
+required with default `auto` (`low`, `high`, `auto`, `original`); the Python and curl guide
+examples omit it, and the SDK replay validator allows omitted or null `detail` only for `user`.
+`file_id` is an optional alternative source, but `MediaSource` has no `file_id`, so the driver
+never sends one. `prompt_cache_breakpoint` is optional and not modeled.
+
+A user message carries a file by URL with `file_url`, or inline with `file_data` as a data URL:
+
+```json
+{
+  "role": "user",
+  "content": [
+    { "type": "input_file", "file_url": "https://example.com/a.pdf" },
+    { "type": "input_file", "filename": "a.pdf", "file_data": "data:application/pdf;base64,AA==" }
+  ]
+}
+```
+
+`file_data` is a `data:<media-type>;base64,<base64>` data URL, as every inline example in the file
+inputs guide writes it. The schema marks `filename` optional (only `type` is required); inline
+examples include it, while `file_url` and `file_id` examples omit it. `filename` comes only from
+`Part::File.name`: the driver must not invent one from `media_type`. `file_id` is not represented by
+`MediaSource` and is never guessed. `detail` is optional (`auto`, `low`, `high`, default `auto`).
+
+A `function_call_output.output` is either a plain string or an array of content blocks:
+
+```json
+{
+  "type": "function_call_output",
+  "call_id": "call_1",
+  "output": "plain text"
+}
+```
+
+```json
+{
+  "type": "function_call_output",
+  "call_id": "call_1",
+  "output": [
+    { "type": "input_text", "text": "see screenshot" },
+    { "type": "input_image", "image_url": "https://example.com/a.png", "detail": "original" },
+    { "type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "original" }
+  ]
+}
+```
+
+The `POST /responses` input item schema allows `input_text`, `input_image` and `input_file` blocks
+in this array; the official SDK type union also names `input_audio`
+(`ResponseFunctionCallOutputItemParam`), which this contract does not map and which stays an
+explicit `Unsupported` shape. Inside the output array, `input_image` has the same `image_url` field
+with the same URL or base64 data URL spelling; its `detail` is optional/nullable
+(`low`, `high`, `auto`, `original`) and `image_url` carries `maxLength: 20971520`. `input_file`
+uses the same field names; its schema describes `file_data` as base64-encoded data.
+
+`include: ["message.input_image.image_url"]` is response-side output data, not a request-side image
+field: the API reference says "Include image urls from the input message" and lists it under
+additional output data to include in the model response. It does not change `input_image`, does not
+trigger a URL download, and is not auto-added. Once a request actually emits an `input_image`, an
+offline body assertion must prove the include is not dangling: assert the body carries the
+`input_image` block and that a caller-set `Include::MessageInputImageImageUrl` appears as exactly
+`"message.input_image.image_url"` in `include`, with the image block unchanged whether the option
+is present or absent.
+
+The message schema does not restrict these blocks by role: `EasyInputMessage` allows `user`,
+`assistant`, `system` and `developer`, and the API reference describes its content list as "Text,
+image, or file input"; the guide examples are all `user`. The SDK replay validator treats omitted or
+null `detail` and null `file_data`/`file_url`/`filename` as `user`-only, so non-user media blocks
+would need those fields absent or non-null.
+
+Even though the schema allows some assistant input media blocks, this driver chooses an explicit
+application-layer contract: when a response carries an `Image`, `Audio`, `Video` or `File` part in
+an assistant message and the caller wants the model to see that media again, the application must
+construct a new `Role::User` message carrying the needed `Part`. The driver never reclassifies
+assistant media as user content and never flattens it into descriptive text. Native assistant
+media replay is not implemented in this milestone; an assistant media part remains an explicit
+`Unsupported` error at its exact `messages[index].content[part]` coordinate.
+
+`Reasoning` replay is a separate vendor-native exception: a part is replayed only when its `source`
+is absent or names this vendor and both `id` and `signature` are present; otherwise it is dropped
+with a `reasoning_not_replayable` warning. A tool returning an image travels in a `Role::Tool`
+message as a `ToolResult` whose `function_call_output` is the block array above; that is not
+assistant media replay either. URLs are never downloaded, and any part or wire shape not covered
+by these verified shapes is refused with an explicit `Unsupported` error at its message coordinate
+rather than dropped or flattened.
+
+## Citations, transcripts and subtitles
+
+Citations and transcript metadata ride on `Part::Text`, and subtitles ride on `Part::Audio`.
+No `Part`, `PartKind` or `StreamEvent` variant is added: `PartKind` stays at nine variants,
+`Part::kind()`, `Capabilities`, the router and the Lua `WireName` spelling are unchanged. The
+types live in `message`: `src/message/citation.rs` holds `TextRange`, `Citation` and
+`CitationLocation`, and `src/message/transcript.rs` holds `TimedSpan` and `TranscriptMeta`.
+
+### Citations
+
+`Part::Text` gains `citations: Vec<Citation>` (serde `default`, skip when empty) and
+`transcript: Option<TranscriptMeta>` (serde `default`, skip `None`). `Citation` carries:
+
+| Field        | Type                | serde                  | Meaning                                                                                                    |
+| ------------ | ------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `span`       | `Option<TextRange>` | `default`, skip `None` | Citation range inside the answer text; only OpenAI Responses `url_citation` provides it, `None` otherwise. |
+| `cited_text` | `Option<String>`    | `default`, skip `None` | Quoted source text; Anthropic requires it, OpenAI does not provide it.                                     |
+| `location`   | `CitationLocation`  | required               | Location inside the source, separate from the answer-side `span`.                                          |
+| `source`     | `Option<String>`    | `default`, skip `None` | Vendor tag for replay; `None` is vendor-neutral.                                                           |
+
+`TextRange { start: u64, end: u64 }` has required fields with no `default` and no skip: offsets
+are 0-based, `start` inclusive and `end` exclusive. For OpenAI Responses they count Unicode code
+points; indices from other providers stay raw `u64` without code-unit conversion or slicing
+assumptions. `TextRange { start: 0, end: 0 }` is a valid empty range and is not `None`.
+`CitationLocation` is tagged `at` with `snake_case` variant names:
+
+| Variant         | Fields                                                                                                                               | Meaning                                                                                                                                                                                                                                                  |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Url`           | `url: String`, `title: Option<String>`, `encrypted_index: Option<String>`                                                            | Web URL source (OpenAI `url_citation`, Anthropic `web_search_result_location`, or a DashScope search result carrying only `url`/`title`); `url` is non-empty; `encrypted_index` is Anthropic's opaque replay handle and `None` for OpenAI and DashScope. |
+| `DocumentChars` | `document_index: u64`, `document_title: Option<String>`, `file_id: Option<String>`, `start_char_index: u64`, `end_char_index: u64`   | Anthropic `char_location`: 0-based document index; character offsets are 0-based, `start` inclusive and `end` exclusive; Anthropic does not specify their encoding, so values stay raw `u64` and are never sliced.                                       |
+| `DocumentPages` | `document_index: u64`, `document_title: Option<String>`, `file_id: Option<String>`, `start_page_number: u64`, `end_page_number: u64` | Anthropic `page_location`: 0-based document index; pages are 1-based and `end` is exclusive.                                                                                                                                                             |
+| `Unknown`       | `wire_type: Option<String>`, `raw: serde_json::Value`                                                                                | Any unrecognized provider citation object, one whose `type` is missing or not a string, or a DashScope search result with fields `Url` cannot hold, preserved whole rather than dropped.                                                                 |
+
+Optional fields in those variants use serde `default` and skip `None`; required fields do not.
+`Unknown.wire_type` is the wire `type` string when it is a string and `None` otherwise, while
+`raw` always keeps the whole object. `Unknown` is a provider-object fallback, not a catch-all for
+purr's own serde shape: a future `at` tag still fails to deserialize.
+
+Parsing validates rather than clamps. OpenAI `url_citation` needs a non-empty `url`,
+non-negative `start_index`/`end_index` and `start <= end <= text.chars().count()`, and otherwise
+fails as `Unusable` at the annotation field; a missing or `null` `title` is `None`. Anthropic
+`char_location` needs `cited_text` and `start_char_index <= end_char_index`; `page_location`
+needs `cited_text`, `start_page_number >= 1` and `end_page_number > start_page_number`;
+`web_search_result_location` needs `cited_text`, a non-empty `url` and `encrypted_index`. An
+unrecognized or untyped object becomes `Unknown { wire_type, raw }` with `span: None`,
+`cited_text: None` and `source: Some(vendor)`. A `Url` citation stores the URL; nothing
+downloads it. Chat Completions is out of scope, and its index units are not inferred from
+Responses.
+
+DashScope returns search sources under `output.search_info.search_results`. Each entry must be an
+object with a non-empty `url` string and an optional string `title`; `search_info` must be an object
+and `search_results` an array, and malformed shapes fail as `Unusable` at their `output.search_info`
+coordinates. An entry carrying only `url` and `title` becomes `CitationLocation::Url`; one carrying
+any other field (the documented `index`, `icon`, `site_name` or an unknown key) is preserved whole
+as `CitationLocation::Unknown { wire_type, raw }`, so no field is dropped and the numeric `index` is
+never put into `encrypted_index`. `span` is `None`, `cited_text` is `None` because the verified
+wire shape names no quoted text, and `source` is the configured vendor. Markers such as `[1]` or
+`[ref_1]` stay verbatim in `Part::Text.text`. Sources are turn-level: they attach to the only
+`Text` part when the turn has exactly one, and otherwise become a separate `text: ""` `Text` part
+with `transcript: None`, rather than choosing prose or fabricating a span. Streaming `result()`
+applies the same rule at its terminal frame without a new `StreamEvent`. `enable_source` asks the
+host for these results; `enable_citation` and `citation_format` only choose the prose marker
+spelling and do not decide whether the raw sources are kept.
+
+### Transcripts, subtitles and extra wire fields
+
+`TranscriptMeta` carries `language: Option<String>`, `emotion: Option<String>`,
+`segments: Option<Vec<TimedSpan>>`, `words: Option<Vec<TimedSpan>>`,
+`additional_annotations: Vec<serde_json::Value>` (serde `default`, skip when empty) and
+`additional_fields: BTreeMap<String, serde_json::Value>` (serde `default`, skip when empty).
+`TimedSpan` carries `text: String`, `start_millis: Option<f64>`, `end_millis: Option<f64>`,
+`text_start: Option<u64>`, `text_end: Option<u64>`, `words: Option<Vec<TimedSpan>>` and
+`additional_fields: BTreeMap<String, serde_json::Value>`; every `Option` and map field has serde
+`default` and skips `None` or an empty map. Units and absence rules:
+
+- `start_millis` and `end_millis` are milliseconds. MiniMax reports milliseconds as-is; OpenAI
+  verbose transcription reports seconds, mapped as `seconds * 1000.0` without rounding. `None`
+  (not reported) is not `Some(0.0)`.
+- `text_start` and `text_end` are character offsets supplied by MiniMax: `text_start` inclusive,
+  `text_end` exclusive. An intermediate streaming entry may carry only `text_start`; it keeps
+  `Some(start)` with `text_end: None` rather than dropping the start. Like `DocumentChars`, the
+  encoding is not specified, so values stay raw `u64` without slicing.
+- `segments`, `words` and `Part::Audio.subtitles` are `Option<Vec<TimedSpan>>`: `None` means not
+  reported, `Some(vec![])` means an explicit empty list, and the two differ in serde and
+  structure. `Part::Audio.subtitles` is `None` when no inline subtitles were returned — including
+  a `subtitle_file` URL-only answer — and `Some(vec![])` only for an explicit empty list; it is
+  serde `default` plus skip `None`. A streaming `Chunk.template` still carries `subtitles: None`;
+  final subtitles appear only on the final `Part::Audio`, with no realtime subtitle
+  `StreamEvent`.
+- `language` and `emotion` keep `Some("")` when the wire explicitly sends an empty string, and
+  are `None` only when unreported.
+
+`additional_fields` and `additional_annotations` record different facts. `additional_fields` is
+an unmodeled key-value set on that span or transcript object itself, keyed by the original wire
+key in a sorted `BTreeMap` — OpenAI `task`/`duration` on the transcript, and
+`id`/`seek`/`tokens`/`temperature`/`avg_logprob`/`compression_ratio`/`no_speech_prob` on segments
+or words. `additional_annotations` is the ordered, heterogeneous list of provider annotation
+objects that were not modeled (DashScope annotations other than `audio_info`), kept in arrival
+order with duplicates. Neither substitutes for the other and neither duplicates the other.
+Drivers write only keys not consumed by typed fields: an OpenAI segment never repeats
+`text`/`start`/`end`, a word never repeats `word`/`start`/`end`, a transcript never repeats
+`text`/`language`/`segments`/`words`/`usage`, and a DashScope `audio_info` annotation is consumed
+into `language`/`emotion` and never also placed in `additional_annotations`, even when a
+higher-priority source already supplied those typed fields. A known key in a caller-built map is
+not an error: typed fields stay authoritative and the map round-trips verbatim. Message types add
+no custom validation or `deny_unknown_fields`. DashScope transcription metadata lives on
+`Part::Text.transcript` without a `Part::Data` sidecar; MiniMax `extra_info` remains in
+`Part::Data` and does not duplicate `subtitles`.
+
+Old JSON stays readable: `{"kind":"text","text":"hi"}` and an old `Part::Audio` deserialize
+with default new fields, and skipped defaults re-serialize to the old shape.
+`Some(TranscriptMeta::default())` serializes as `"transcript":{}` and is not normalized to
+`None`. `Content::text` constructs the defaults, and `Content::as_text()` still joins only
+`Part::Text.text`, so citations, transcript metadata and subtitles never enter the prose. No
+custom `PartialEq` is needed: the derived one agrees with serde because `None`, `Some(empty)` and
+`Some(default)` remain distinct.
+
+### Citation replay
+
+OpenAI Responses `input_text` has no `annotations` field, so a `Part::Text` with non-empty
+`citations` sends prose only and produces one
+`Warning { field: Field::Messages, code: "citations_not_replayable", .. }` per part — even when
+`source` names `openai`, across assistant history, user and system input, instructions and
+tool-result prose. Empty citations produce no warning, and the request is not blocked.
+`transcript` and `subtitles` are response-side metadata and are never sent upstream, without a
+warning. Assistant media replay still follows the user-resent contract above.
+
+Anthropic replays `Part::Text.citations` on the text block's `citations`; `transcript` and `span`
+are not sent and produce no warning. Citations are filtered first by `source`: `None` or the
+current driver's vendor is replayable, while a citation from another vendor is skipped and
+reported as `citations_not_replayable`. `DocumentChars` maps to `char_location` and
+`DocumentPages` to `page_location` when `cited_text: Some` is present; `Url` with
+`encrypted_index: Some` and `cited_text: Some` maps to `web_search_result_location`; a citation
+missing a required replay field is skipped and counted rather than fabricated, and one warning
+per `Part::Text` carries the skipped count. An `Unknown` whose source passes the filter replays
+its `raw` object verbatim. `encrypted_index` round-trips only the citation field: full hosted web
+search replay also needs `web_search_tool_result.encrypted_content` server blocks and hosted-tool
+request options, which the driver still refuses or does not implement, so this is not hosted web
+search support.
+
+Anthropic response `text` block citations map into `Part::Text.citations` (the old
+`citations_dropped` warning is removed), and streamed `citations_delta` objects accumulate into
+the final `GenerateResponse` without adding a `StreamEvent`.
+
+DashScope message content is a string with no citations field, so any `Part::Text` with non-empty
+`citations` sends prose only and produces one
+`Warning { field: Field::Messages, code: "citations_not_replayable", .. }` per part, with the
+coordinate and citation count. That covers instructions, system and user content, assistant prose
+and tool-result prose; the paragraph joining prose and `Data` is unchanged. Empty citations warn
+nothing, and `transcript` is not sent upstream without a warning. Request warnings precede response
+warnings.
+
 ## Streamed answers
 
 A streaming generation emits `StreamEvent` values on one part index space: `Text`, `Reasoning`,
@@ -507,21 +769,21 @@ Always present, and three is the whole list:
 An implementation that needs a crate adds its own row here, behind a feature, and `dep:` keeps an
 implementation that is not enabled out of the dependency graph entirely.
 
-| Feature                                                                                                                                       | Crate                | Why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skill-directory`                                                                                                                             | `yaml_serde`         | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `openai`, `anthropic`, `dashscope`, `minimax`, `mcp`, `sandbox-remote`                                                                        | `reqwest`            | A vendor's HTTP surface, the client under the MCP Streamable HTTP transport, and the client the remote host speaks the sandbox protocol with. Default features are off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision. It is asked for `rustls-no-provider`, so the provider is whoever links one — the next row. `rmcp` names the same crate rather than a second HTTP client, so a build has one of these in it and not two.                                                                                                                                                                                                                                                                                                                         |
-| `openai`, `anthropic`, `dashscope`, `minimax`, `mcp`, `sandbox-remote`                                                                        | `rustls`             | The provider, linked here rather than chosen by `reqwest`. `reqwest` 0.13 has no ring feature: its `rustls` feature expands to aws-lc-rs, a C and CMake build that a library would then require of every machine that compiles it. 0.12 gave exactly one provider — ring — and this keeps it: the manifest asks for `rustls-no-provider`, enables ring, and installs it where it builds a client, because `reqwest` reads the installed default rather than deriving one from crate features. The trust store is the platform's, through `rustls-platform-verifier`, so the bundled-root-list rule is untouched.                                                                                                                                                                                         |
-| `mcp`                                                                                                                                         | `rmcp`               | The MCP protocol, as a client. A source that speaks a wire needs a decoder for that wire, and a hand-written one is a bug per edge case. Default features are off because `server` is in them: a library that reaches servers compiles no server.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `openai`, `anthropic`, `dashscope`, `minimax`                                                                                                 | `eventsource-stream` | Server-sent events are a wire format with edge cases (CRLF, multi-line `data:`, a boundary that spans reads), and parsing them by hand is a bug per edge case.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `openai`, `anthropic`, `dashscope`, `minimax`                                                                                                 | `futures-util`       | `.next()` over the event stream `eventsource-stream` produces.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `openai`, `anthropic`, `dashscope`, `minimax`, `mcp`, `sandbox-remote`, `sandbox-serve`                                                       | `base64`             | Inline media travels as a data URL, an answer's bytes arrive base64-encoded, and a sandbox page carries a chunk's bytes the same way — including an MCP block's payload, which has no other encoding on that wire.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-serve`                                                                                          | `hyper`              | The HTTP/1.1 side of the egress proxy, and of the sandbox endpoint that answers the remote host. Reading a request, framing a body and relaying a `CONNECT` are a bug per edge case written by hand, and the decisions that keep the boundary — a token before a rule, a rule before an allow list, an allow list before a dial — are this crate's own either way. `http1` with the `client` and `server` it needs and nothing else: a sandbox is not spoken to over HTTP/2, and the default set carries machinery no host here runs. Behind `dep:`, so a build with no proxy carries no HTTP stack.                                                                                                                                                                                                     |
-| `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-serve`                                                                                          | `hyper-util`         | `TokioIo`, the adapter between hyper's IO traits and tokio's, which is what lets one proxy speak to the `UnixStream` a `bwrap` bridge forwards from and the `TcpStream` a `seatbelt` loopback or an upstream proxy is. `tokio` is the only part asked for; the client and server helpers `hyper-util` also carries are the ones this crate does not use.                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-serve`                                                                                          | `http-body-util`     | The body adapters: `Limited` bounds the request body before anything is dialled, and `Full` is the page this proxy writes itself.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `openai`, `anthropic`, `dashscope`, `minimax`, `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-remote`, `sandbox-serve`, `mcp` | `tokio`              | For a driver, the `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has. For the remote client, `time` is the backoff `wait` polls with. For the host: `process` and `io-util` for the pipes, `rt` for the tasks that drain them, `sync` for the wakeup a parked read waits on, `macros` for racing the child's exit against a kill, and `net` for the egress proxy that makes `AllowList` and `Proxy` real, over a Unix socket for `bwrap` and a loopback port for `seatbelt`. For the MCP source, `process` starts a server and `sync` is the lock its connection state sits behind. Cargo unifies features, so a build that enables only `openai` compiles the process machinery too — the cost of one crate serving ten features. |
-| `router-lua`                                                                                                                                  | `mlua`               | The Lua 5.4 VM behind `LuaPolicy`. `vendored` builds the bundled Lua so no system Lua is required, `lua54` fixes the language, and `send` makes the VM and its handles `Send + Sync` so a `Router` can be shared across threads. Default features are off so no async or serde bridge arrives with it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `tracing`                                                                                                                                     | `tracing`            | The events this crate emits about its own work. Default features are off and `std` is on: the attribute macro and the `log` bridge are things a library does not need, and a subscriber is the application's. `dep:` keeps it out of a build that did not ask, so the core stays three crates.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Feature                                                                                                                                       | Crate            | Why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`                                                                                                                             | `yaml_serde`     | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `openai`, `anthropic`, `dashscope`, `minimax`, `mcp`, `sandbox-remote`                                                                        | `reqwest`        | A vendor's HTTP surface, the client under the MCP Streamable HTTP transport, and the client the remote host speaks the sandbox protocol with. Default features are off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision. It is asked for `rustls-no-provider`, so the provider is whoever links one — the next row. `rmcp` names the same crate rather than a second HTTP client, so a build has one of these in it and not two.                                                                                                                                                                                                                                                                                                                         |
+| `openai`, `anthropic`, `dashscope`, `minimax`, `mcp`, `sandbox-remote`                                                                        | `rustls`         | The provider, linked here rather than chosen by `reqwest`. `reqwest` 0.13 has no ring feature: its `rustls` feature expands to aws-lc-rs, a C and CMake build that a library would then require of every machine that compiles it. 0.12 gave exactly one provider — ring — and this keeps it: the manifest asks for `rustls-no-provider`, enables ring, and installs it where it builds a client, because `reqwest` reads the installed default rather than deriving one from crate features. The trust store is the platform's, through `rustls-platform-verifier`, so the bundled-root-list rule is untouched.                                                                                                                                                                                         |
+| `mcp`                                                                                                                                         | `rmcp`           | The MCP protocol, as a client. A source that speaks a wire needs a decoder for that wire, and a hand-written one is a bug per edge case. Default features are off because `server` is in them: a library that reaches servers compiles no server.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `openai`, `anthropic`, `dashscope`, `minimax`                                                                                                 | `sse-stream`     | Server-sent events are a wire format with edge cases (CRLF, multi-line `data:`, a boundary that spans reads, a leading BOM split across reads), and parsing them by hand is a bug per edge case. 0.2.6 is the release `rmcp` 3.x's `^0.2.4` already resolves to, so the drivers and the MCP source share one parser in a build; 0.3 would be a second copy until `rmcp` 4. Its parser removes a leading BOM natively on the first line only, and its field parsing is strict: unknown fields, lines without `:`, duplicate `event`/`id`/`retry` lines and unparsable `retry` values are errors rather than ignored. Metadata-only blocks carry no data and are skipped as keep-alives. Its default feature set is empty, so this crate only decodes.                                                     |
+| `openai`, `anthropic`, `dashscope`, `minimax`                                                                                                 | `futures-util`   | `.next()` over the event stream `sse-stream` produces.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `openai`, `anthropic`, `dashscope`, `minimax`, `mcp`, `sandbox-remote`, `sandbox-serve`                                                       | `base64`         | Inline media travels as a data URL, an answer's bytes arrive base64-encoded, and a sandbox page carries a chunk's bytes the same way — including an MCP block's payload, which has no other encoding on that wire.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-serve`                                                                                          | `hyper`          | The HTTP/1.1 side of the egress proxy, and of the sandbox endpoint that answers the remote host. Reading a request, framing a body and relaying a `CONNECT` are a bug per edge case written by hand, and the decisions that keep the boundary — a token before a rule, a rule before an allow list, an allow list before a dial — are this crate's own either way. `http1` with the `client` and `server` it needs and nothing else: a sandbox is not spoken to over HTTP/2, and the default set carries machinery no host here runs. Behind `dep:`, so a build with no proxy carries no HTTP stack.                                                                                                                                                                                                     |
+| `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-serve`                                                                                          | `hyper-util`     | `TokioIo`, the adapter between hyper's IO traits and tokio's, which is what lets one proxy speak to the `UnixStream` a `bwrap` bridge forwards from and the `TcpStream` a `seatbelt` loopback or an upstream proxy is. `tokio` is the only part asked for; the client and server helpers `hyper-util` also carries are the ones this crate does not use.                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-serve`                                                                                          | `http-body-util` | The body adapters: `Limited` bounds the request body before anything is dialled, and `Full` is the page this proxy writes itself.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `openai`, `anthropic`, `dashscope`, `minimax`, `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `sandbox-remote`, `sandbox-serve`, `mcp` | `tokio`          | For a driver, the `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has. For the remote client, `time` is the backoff `wait` polls with. For the host: `process` and `io-util` for the pipes, `rt` for the tasks that drain them, `sync` for the wakeup a parked read waits on, `macros` for racing the child's exit against a kill, and `net` for the egress proxy that makes `AllowList` and `Proxy` real, over a Unix socket for `bwrap` and a loopback port for `seatbelt`. For the MCP source, `process` starts a server and `sync` is the lock its connection state sits behind. Cargo unifies features, so a build that enables only `openai` compiles the process machinery too — the cost of one crate serving ten features. |
+| `router-lua`                                                                                                                                  | `mlua`           | The Lua 5.4 VM behind `LuaPolicy`. `vendored` builds the bundled Lua so no system Lua is required, `lua54` fixes the language, and `send` makes the VM and its handles `Send + Sync` so a `Router` can be shared across threads. Default features are off so no async or serde bridge arrives with it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `tracing`                                                                                                                                     | `tracing`        | The events this crate emits about its own work. Default features are off and `std` is on: the attribute macro and the `log` bridge are things a library does not need, and a subscriber is the application's. `dep:` keeps it out of a build that did not ask, so the core stays three crates.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 `tests/core_dependencies.rs` keeps both halves honest: the required list is exactly the three above,
 and every optional dependency must be named by a feature as `dep:`, so none can sit in the manifest
@@ -584,3 +846,11 @@ changelog; a security fix may still refuse input that should
 never have been accepted. The sandbox protocol has its own explicit version and refuses mismatched
 peers rather than reinterpreting their data. These are compatibility promises, not a claim that the
 crate is frozen: new capabilities and implementations can arrive compatibly in `0.1.x`.
+
+Adding fields to public enum struct variants (`Part::Text` gaining `citations` and `transcript`,
+`Part::Audio` gaining `subtitles`) is a Rust source-breaking change that belongs in `0.2.0`.
+Constructing a variant or destructuring its fields without `..` stops compiling (`E0027` for
+patterns), while `Part::Text { text, .. }`, `Part::Audio { .. }` and exhaustive matches over the
+nine `PartKind` variants still compile. Old JSON remains readable because the new fields default
+and are skipped when default; a `0.1.0` reader of new JSON has no `deny_unknown_fields`, ignores
+the new fields and loses citations, transcript metadata and subtitles if it round-trips them.

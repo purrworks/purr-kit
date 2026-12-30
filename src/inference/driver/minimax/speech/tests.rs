@@ -8,13 +8,12 @@
 
 use std::time::Duration;
 
-use eventsource_stream::Event;
 use serde_json::{Value, json};
 
 use super::stream::Assembler;
-use crate::inference::driver::frames::{List, Never, ResponseStream};
+use crate::inference::driver::frames::{Event, List, Never, ResponseStream};
 use crate::inference::{FinishReason, ModelRef, Stream as _, StreamEvent, WorkKind};
-use crate::message::{MediaSource, Part};
+use crate::message::{MediaSource, Part, TimedSpan};
 
 fn requested() -> ModelRef {
     ModelRef::new("minimax/speech-2.8-hd").unwrap()
@@ -32,7 +31,6 @@ fn stream(frames: Vec<Value>) -> Box<ResponseStream<Assembler, List>> {
                 .into_iter()
                 .map(|value| Event {
                     data: value.to_string(),
-                    ..Event::default()
                 })
                 .collect(),
         ),
@@ -96,6 +94,7 @@ async fn chunks_carry_one_template_and_the_final_payload_replaces_them() {
         Some(Part::Audio {
             source: MediaSource::Inline { media_type, .. },
             format: Some(format),
+            subtitles: None,
             ..
         }) if media_type == "audio/mpeg" && format == "mp3"
     ));
@@ -115,11 +114,28 @@ async fn chunks_carry_one_template_and_the_final_payload_replaces_them() {
             ..
         } if bytes == &[0, 1, 2, 3, 4]
     ));
+    let Part::Audio { subtitles, .. } = &answer.message.content.0[0] else {
+        panic!("expected an audio part");
+    };
+    assert_eq!(
+        subtitles.as_deref(),
+        Some(
+            &[TimedSpan {
+                text: "hi".to_owned(),
+                start_millis: None,
+                end_millis: Some(10.0),
+                text_start: Some(0),
+                text_end: None,
+                words: None,
+                additional_fields: std::collections::BTreeMap::new(),
+            }][..]
+        )
+    );
     assert!(matches!(
         &answer.message.content.0[1],
         Part::Data { value, .. }
-            if value["subtitles"].as_array().is_some_and(|items| items.len() == 1)
-                && value["extra_info"]["usage_characters"] == 5
+            if value["extra_info"]["usage_characters"] == 5
+                && value.get("subtitles").is_none()
     ));
     assert_eq!(answer.outcome.receipt.response_id.as_deref(), Some("t1"));
     assert_eq!(
@@ -193,20 +209,24 @@ async fn word_streaming_updates_replace_a_segment_and_text_begin_starts_the_next
     let mut stream = stream(frames);
     while stream.next().await.is_some() {}
     let answer = stream.result().unwrap();
-    let data = answer
-        .message
-        .content
-        .0
-        .iter()
-        .find_map(|part| match part {
-            Part::Data { value, .. } => Some(value),
-            _ => None,
-        })
-        .unwrap();
-    let subtitles = data["subtitles"].as_array().unwrap();
+    let Part::Audio { subtitles, .. } = &answer.message.content.0[0] else {
+        panic!("expected an audio part");
+    };
+    let subtitles = subtitles.as_ref().unwrap();
     assert_eq!(subtitles.len(), 2, "one entry per segment");
-    assert_eq!(subtitles[0]["text"], "Hello", "the later update replaces");
-    assert_eq!(subtitles[1]["text"], "world");
+    assert_eq!(subtitles[0].text, "Hello", "the later update replaces");
+    assert_eq!(subtitles[0].text_start, Some(0));
+    assert_eq!(subtitles[0].text_end, None);
+    assert_eq!(subtitles[0].end_millis, Some(20.0));
+    assert_eq!(subtitles[1].text, "world");
+    assert_eq!(subtitles[1].text_start, Some(6));
+    assert_eq!(subtitles[1].end_millis, Some(30.0));
+    assert!(
+        answer.message.content.0.iter().all(
+            |part| !matches!(part, Part::Data { value, .. } if value.get("subtitles").is_some())
+        ),
+        "the data part never duplicates subtitles"
+    );
 }
 
 #[tokio::test]
@@ -235,19 +255,215 @@ async fn the_final_summary_replaces_accumulated_segments() {
     let mut stream = stream(frames);
     while stream.next().await.is_some() {}
     let answer = stream.result().unwrap();
-    let data = answer
-        .message
-        .content
-        .0
-        .iter()
-        .find_map(|part| match part {
-            Part::Data { value, .. } => Some(value),
-            _ => None,
-        })
-        .unwrap();
-    let subtitles = data["subtitles"].as_array().unwrap();
+    let Part::Audio { subtitles, .. } = &answer.message.content.0[0] else {
+        panic!("expected an audio part");
+    };
+    let subtitles = subtitles.as_ref().unwrap();
     assert_eq!(subtitles.len(), 1);
-    assert_eq!(subtitles[0]["text"], "final");
+    assert_eq!(subtitles[0].text, "final");
+    assert_eq!(subtitles[0].text_start, Some(0));
+    assert_eq!(subtitles[0].text_end, Some(5));
+    assert!(
+        answer.message.content.0.iter().all(
+            |part| !matches!(part, Part::Data { value, .. } if value.get("subtitles").is_some())
+        ),
+        "the data part never duplicates subtitles"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_without_embedded_subtitles_leaves_subtitles_none() {
+    let frames = vec![
+        json!({
+            "data": {"audio": "0001", "status": 1},
+            "extra_info": {"audio_format": "mp3"},
+            "base_resp": {"status_code": 0, "status_msg": ""}
+        }),
+        json!({
+            "data": {"audio": "000102", "status": 2},
+            "extra_info": {"audio_format": "mp3"},
+            "base_resp": {"status_code": 0, "status_msg": "success"}
+        }),
+    ];
+    let mut stream = stream(frames);
+    while stream.next().await.is_some() {}
+    let answer = stream.result().unwrap();
+    assert!(matches!(
+        &answer.message.content.0[0],
+        Part::Audio {
+            subtitles: None,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn an_explicit_empty_final_subtitle_list_is_some_empty() {
+    let frames = vec![
+        json!({
+            "data": {
+                "audio": "0001",
+                "status": 1,
+                "subtitle": {"text": "partial", "text_begin": 0}
+            },
+            "base_resp": {"status_code": 0, "status_msg": ""}
+        }),
+        json!({
+            "data": {"audio": "000102", "status": 2, "subtitles": []},
+            "base_resp": {"status_code": 0, "status_msg": "success"}
+        }),
+    ];
+    let mut stream = stream(frames);
+    while stream.next().await.is_some() {}
+    let answer = stream.result().unwrap();
+    let Part::Audio { subtitles, .. } = &answer.message.content.0[0] else {
+        panic!("expected an audio part");
+    };
+    assert_eq!(subtitles.as_deref(), Some(&[][..]));
+    assert_eq!(
+        answer.message.content.0.len(),
+        1,
+        "an answer with no extra_info carries no data part"
+    );
+}
+
+#[tokio::test]
+async fn a_start_only_streamed_subtitle_keeps_its_start_and_nested_words() {
+    let frames = vec![
+        json!({
+            "data": {
+                "audio": "0001",
+                "status": 1,
+                "subtitle": {
+                    "text": "Hello",
+                    "text_begin": 0,
+                    "time_begin": 0,
+                    "timestamped_words": [{
+                        "word": "Hello",
+                        "word_begin": 0,
+                        "word_end": 5,
+                        "time_begin": 0,
+                        "time_end": 5
+                    }]
+                }
+            },
+            "base_resp": {"status_code": 0, "status_msg": ""}
+        }),
+        json!({
+            "data": {"audio": "000102", "status": 2},
+            "base_resp": {"status_code": 0, "status_msg": "success"}
+        }),
+    ];
+    let mut stream = stream(frames);
+    while stream.next().await.is_some() {}
+    let answer = stream.result().unwrap();
+    let Part::Audio { subtitles, .. } = &answer.message.content.0[0] else {
+        panic!("expected an audio part");
+    };
+    assert_eq!(
+        subtitles.as_deref(),
+        Some(
+            &[TimedSpan {
+                text: "Hello".to_owned(),
+                start_millis: Some(0.0),
+                end_millis: None,
+                text_start: Some(0),
+                text_end: None,
+                words: Some(vec![TimedSpan {
+                    text: "Hello".to_owned(),
+                    start_millis: Some(0.0),
+                    end_millis: Some(5.0),
+                    text_start: Some(0),
+                    text_end: Some(5),
+                    words: None,
+                    additional_fields: std::collections::BTreeMap::new(),
+                }]),
+                additional_fields: std::collections::BTreeMap::new(),
+            }][..]
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_streamed_subtitle_is_unusable_with_its_coordinate() {
+    for (frame, field) in [
+        (
+            json!({
+                "data": {
+                    "audio": "0001",
+                    "status": 1,
+                    "subtitle": {"text": "hi", "text_begin": 0, "time_end": -1}
+                },
+                "base_resp": {"status_code": 0, "status_msg": ""}
+            }),
+            "event.data.subtitle.time_end",
+        ),
+        (
+            json!({
+                "data": {
+                    "audio": "0001",
+                    "status": 2,
+                    "subtitles": [{"text": "hi", "text_begin": 0, "extra": 1}]
+                },
+                "base_resp": {"status_code": 0, "status_msg": "success"}
+            }),
+            "event.data.subtitles[0].extra",
+        ),
+    ] {
+        let mut stream = stream(vec![frame]);
+        let mut failure = None;
+        while let Some(event) = stream.next().await {
+            if let Err(error) = event {
+                failure = Some(error);
+            }
+        }
+        let error = failure.unwrap();
+        assert_eq!(error.kind, crate::ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some(field));
+    }
+}
+
+#[tokio::test]
+async fn streamed_subtitles_round_trip_through_serde_on_the_audio_part() {
+    let frames = vec![
+        json!({
+            "data": {
+                "audio": "0001",
+                "status": 1,
+                "subtitle": {
+                    "text": "Hello",
+                    "text_begin": 0,
+                    "text_end": 5,
+                    "time_begin": 0,
+                    "time_end": 10,
+                    "timestamped_words": [{
+                        "word": "Hello",
+                        "word_begin": 0,
+                        "word_end": 5,
+                        "time_begin": 0,
+                        "time_end": 10
+                    }]
+                }
+            },
+            "base_resp": {"status_code": 0, "status_msg": ""}
+        }),
+        json!({
+            "data": {"audio": "000102", "status": 2},
+            "base_resp": {"status_code": 0, "status_msg": "success"}
+        }),
+    ];
+    let mut stream = stream(frames);
+    while stream.next().await.is_some() {}
+    let answer = stream.result().unwrap();
+    let audio = answer.message.content.0[0].clone();
+    let json = serde_json::to_value(&audio).unwrap();
+    assert_eq!(json["kind"], "audio");
+    assert_eq!(json["subtitles"][0]["text"], "Hello");
+    assert_eq!(json["subtitles"][0]["text_start"], 0);
+    assert_eq!(json["subtitles"][0]["text_end"], 5);
+    assert_eq!(json["subtitles"][0]["words"][0]["text"], "Hello");
+    assert!(json["subtitles"][0].get("additional_fields").is_none());
+    assert_eq!(serde_json::from_value::<Part>(json).unwrap(), audio);
 }
 
 #[tokio::test]

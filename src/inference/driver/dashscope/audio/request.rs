@@ -96,6 +96,7 @@ fn qwen(model: ModelRef, text: String, options: QwenTtsOptions) -> Result<Prepar
             resource: Resource::Generation,
             body: json!({"model": model.name(), "input": Value::Object(input)}),
             model,
+            warnings: Vec::new(),
         },
         format: None,
         word_timestamps: false,
@@ -200,6 +201,7 @@ fn audio(model: ModelRef, text: String, options: AudioTtsOptions) -> Result<Prep
             resource: Resource::SpeechSynthesizer,
             body: json!({"model": model.name(), "input": Value::Object(input)}),
             model,
+            warnings: Vec::new(),
         },
         format: options.format,
         word_timestamps: options.word_timestamp_enabled == Some(true),
@@ -253,7 +255,7 @@ fn text_of(request: &ModelRequest) -> Result<String> {
         );
     }
     match &message.content.0[0] {
-        Part::Text { text } if !text.is_empty() => Ok(text.clone()),
+        Part::Text { text, .. } if !text.is_empty() => Ok(text.clone()),
         Part::Text { .. } => {
             Err(Error::invalid("speech text cannot be empty").at("messages[0].content[0]"))
         }
@@ -411,6 +413,7 @@ mod tests {
                 },
                 format: None,
                 duration_millis: None,
+                subtitles: None,
             }]),
             metadata: None,
         }]);

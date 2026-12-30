@@ -126,7 +126,7 @@ fn dump(answer: &GenerateResponse) {
                 "part {i}: Reasoning id={id:?} signature={:?} text={text:?}",
                 signature.as_ref().map(|s| s.len())
             ),
-            purr_kit::Part::Text { text } => println!("part {i}: Text {text:?}"),
+            purr_kit::Part::Text { text, .. } => println!("part {i}: Text {text:?}"),
             purr_kit::Part::ToolCall { call } => println!(
                 "part {i}: ToolCall id={:?} name={} args={}",
                 call.id,

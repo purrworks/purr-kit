@@ -15,7 +15,7 @@ use crate::inference::driver::frames::StreamAssembler;
 use crate::inference::driver::minimax::error::{body_error, validate_envelope};
 use crate::inference::driver::minimax::media;
 use crate::inference::{GenerateResponse, ModelRef, StreamEvent};
-use crate::message::{MediaSource, Part};
+use crate::message::{MediaSource, Part, TimedSpan};
 
 use super::response::{self, SpeechAnswer};
 
@@ -28,8 +28,8 @@ pub(crate) struct Assembler {
     trace_id: Option<String>,
     bytes: Vec<u8>,
     extra_info: Value,
-    subtitles: BTreeMap<i64, Value>,
-    final_subtitles: Option<Vec<Value>>,
+    subtitles: BTreeMap<u64, TimedSpan>,
+    final_subtitles: Option<Vec<TimedSpan>>,
     duration_millis: Option<u64>,
     pending: VecDeque<StreamEvent>,
     answer: Option<Result<GenerateResponse>>,
@@ -195,8 +195,8 @@ impl Assembler {
             }
         };
         if let Some(subtitle) = data.get("subtitle").filter(|value| !value.is_null()) {
-            let (begin, value) = response::read_subtitle(subtitle, "event.data.subtitle")?;
-            self.subtitles.insert(begin, value);
+            let (begin, span) = response::read_subtitle(subtitle, "event.data.subtitle")?;
+            self.subtitles.insert(begin, span);
         }
         if let Some(subtitles) = data.get("subtitles").filter(|value| !value.is_null()) {
             if status != 2 {
@@ -215,9 +215,9 @@ impl Assembler {
             })?;
             let mut checked = Vec::with_capacity(subtitles.len());
             for (index, subtitle) in subtitles.iter().enumerate() {
-                let (_, value) =
+                let (_, span) =
                     response::read_subtitle(subtitle, &format!("event.data.subtitles[{index}]"))?;
-                checked.push(value);
+                checked.push(span);
             }
             self.final_subtitles = Some(checked);
         }
@@ -242,6 +242,7 @@ impl Assembler {
                             },
                             format: Some(format),
                             duration_millis: None,
+                            subtitles: None,
                         }),
                     });
                 }
@@ -279,8 +280,12 @@ impl Assembler {
         }
         let format = response::audio_format(&self.extra_info, self.format_hint.as_deref())?;
         let subtitles = match self.final_subtitles.take() {
-            Some(subtitles) => subtitles,
-            None => std::mem::take(&mut self.subtitles).into_values().collect(),
+            Some(subtitles) => Some(subtitles),
+            None => {
+                let collected: Vec<TimedSpan> =
+                    std::mem::take(&mut self.subtitles).into_values().collect();
+                (!collected.is_empty()).then_some(collected)
+            }
         };
         let answer = response::assemble(
             SpeechAnswer {

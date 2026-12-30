@@ -6,7 +6,7 @@
 //! | Module | What it covers |
 //! | --- | --- |
 //! | [`error`] | One failure shape, with a coordinate in the request. |
-//! | [`message`] | Messages, their parts, and the tool definitions that ride beside them. |
+//! | [`message`] | Messages, their parts, the citations, transcripts and subtitles those parts carry, and the tool definitions that ride beside them. |
 //! | [`inference`] | Model identity, capabilities, limits and lifecycle, the call shapes and their measurements, the driver traits, and what a call cost. |
 //! | [`inference::router`] | Per-call routing: registered targets ranked by BM25, an optional classifier and policy, and dispatch through the chosen provider. Behind `router-lua`, the Lua policy runs in a sandboxed Lua 5.4 VM. |
 //! | [`inference::driver`] | Vendors, over a network, with one credential shape, one configuration shape, one model-reference rule, one URL-joining rule and one transport rule shared above them. Four ship: `openai`, `anthropic`, `dashscope` and `minimax`, each behind its own feature. |
@@ -57,6 +57,7 @@ pub use inference::{
 #[cfg(feature = "router-lua")]
 pub use inference::{LuaLimits, LuaPolicy};
 pub use message::{
-    Content, MediaSource, Message, Metadata, Part, PartKind, Role, ToolArguments, ToolCall,
-    ToolDefinition, ToolName, ToolResult,
+    Citation, CitationLocation, Content, MediaSource, Message, Metadata, Part, PartKind, Role,
+    TextRange, TimedSpan, ToolArguments, ToolCall, ToolDefinition, ToolName, ToolResult,
+    TranscriptMeta,
 };

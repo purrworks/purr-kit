@@ -7,6 +7,9 @@
 //!
 //! One parser serves a whole call and the terminal state of a streamed one, so the two paths cannot
 //! spell the same wire two ways.
+//!
+//! Search sources in `output.search_info.search_results` become turn-level citations on the answer;
+//! a source carrying any field the typed URL variant cannot hold is preserved whole as `Unknown`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -17,7 +20,10 @@ use crate::inference::{
     Details, Field, FinishReason, GenerateResponse, InputTokenUsage, ModelRef, Outcome,
     OutputTokenUsage, ReasoningAccounting, Receipt, Usage, Warning,
 };
-use crate::message::{Content, Message, Part, PartKind, Role, ToolArguments, ToolCall, ToolName};
+use crate::message::{
+    Citation, CitationLocation, Content, Message, Part, PartKind, Role, ToolArguments, ToolCall,
+    ToolName,
+};
 
 /// One choice of a native generation answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,6 +108,7 @@ pub(crate) fn parse(
         );
     }
 
+    let search = search_citations(&body["output"], vendor)?;
     let mut warnings = Vec::new();
     let mut parsed = Vec::with_capacity(choices.len());
     for (position, choice) in choices.iter().enumerate() {
@@ -116,7 +123,8 @@ pub(crate) fn parse(
                 })?,
             None => u32::try_from(position).unwrap_or(u32::MAX),
         };
-        let message = message(&choice["message"], vendor, &at, &mut warnings)?;
+        let mut message = message(&choice["message"], vendor, &at, &mut warnings)?;
+        attach_turn_citations(&mut message, search.clone());
         let finish = finish_reason(&choice["finish_reason"], &message, &at)?;
         parsed.push(NativeChoice {
             index,
@@ -168,6 +176,129 @@ pub(crate) fn parse(
     })
 }
 
+/// The search sources the wire reports under `output.search_info.search_results`.
+///
+/// The documented shapes are `url`, `title` and a numeric `index` (plus `icon` and `site_name` in
+/// the Chinese guide). A source carrying any field the typed `Url` variant cannot hold is preserved
+/// whole as `Unknown`, because dropping its index or metadata would state less than the wire did.
+pub(crate) fn search_citations(output: &Value, vendor: &str) -> Result<Vec<Citation>> {
+    let Some(search_info) = output.get("search_info") else {
+        return Ok(Vec::new());
+    };
+    let info = search_info.as_object().ok_or_else(|| {
+        Error::new(ErrorKind::Unusable, "output.search_info is not an object")
+            .at("output.search_info")
+    })?;
+    let results = info.get("search_results").ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            "output.search_info carries no search_results array",
+        )
+        .at("output.search_info.search_results")
+    })?;
+    let results = results.as_array().ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            "output.search_info.search_results is not an array",
+        )
+        .at("output.search_info.search_results")
+    })?;
+    results
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            read_search_result(
+                value,
+                vendor,
+                &format!("output.search_info.search_results[{index}]"),
+            )
+        })
+        .collect()
+}
+
+/// One search result, typed only when its keys fit the `Url` variant without losing any.
+fn read_search_result(value: &Value, vendor: &str, at: &str) -> Result<Citation> {
+    let object = value.as_object().ok_or_else(|| {
+        Error::new(ErrorKind::Unusable, "a search result is not an object").at(at)
+    })?;
+    let url = object.get("url").and_then(Value::as_str).ok_or_else(|| {
+        Error::new(ErrorKind::Unusable, "a search result carries no url string")
+            .at(format!("{at}.url"))
+    })?;
+    if url.is_empty() {
+        return Err(
+            Error::new(ErrorKind::Unusable, "a search result URL is empty").at(format!("{at}.url")),
+        );
+    }
+    let title = match object.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(title)) => Some(title.clone()),
+        Some(_) => {
+            return Err(
+                Error::new(ErrorKind::Unusable, "a search result title is not a string")
+                    .at(format!("{at}.title")),
+            );
+        }
+    };
+    let has_unmodeled_fields = object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "url" | "title"));
+    let location = if has_unmodeled_fields {
+        CitationLocation::Unknown {
+            wire_type: object
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            raw: value.clone(),
+        }
+    } else {
+        CitationLocation::Url {
+            url: url.to_owned(),
+            title,
+            encrypted_index: None,
+        }
+    };
+    Ok(Citation {
+        span: None,
+        cited_text: None,
+        location,
+        source: Some(vendor.to_owned()),
+    })
+}
+
+/// Attach turn-level search sources without guessing which prose they belong to.
+///
+/// A turn with exactly one text part receives them; several or none get a separate empty text part,
+/// because choosing one prose run or inventing a span would assert an attribution the wire never
+/// made.
+pub(crate) fn attach_turn_citations(message: &mut Message, citations: Vec<Citation>) {
+    if citations.is_empty() {
+        return;
+    }
+    let mut text_parts = message
+        .content
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| matches!(part, Part::Text { .. }));
+    match (text_parts.next(), text_parts.next()) {
+        (Some((index, _)), None) => {
+            if let Part::Text {
+                citations: existing,
+                ..
+            } = &mut message.content.0[index]
+            {
+                existing.extend(citations);
+            }
+        }
+        _ => message.content.0.push(Part::Text {
+            text: String::new(),
+            citations,
+            transcript: None,
+        }),
+    }
+}
+
 /// One message object.
 fn message(
     value: &Value,
@@ -201,7 +332,11 @@ fn message(
     match value.get("content") {
         None | Some(Value::Null) => {}
         Some(Value::String(text)) if text.is_empty() => {}
-        Some(Value::String(text)) => parts.push(Part::Text { text: text.clone() }),
+        Some(Value::String(text)) => parts.push(Part::Text {
+            text: text.clone(),
+            citations: Vec::new(),
+            transcript: None,
+        }),
         Some(Value::Array(items)) => {
             for (index, item) in items.iter().enumerate() {
                 parts.push(content_part(
@@ -270,6 +405,8 @@ pub(crate) fn content_part(value: &Value, at: &str, warnings: &mut Vec<Warning>)
                 })?;
                 Part::Text {
                     text: text.to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 }
             }
             "image" => media_part(object, "image", MediaKind::Image, at, warnings)?,
@@ -310,6 +447,7 @@ fn media_part(
             source: media.source,
             format: media.format,
             duration_millis: None,
+            subtitles: None,
         },
         MediaKind::Video => Part::Video {
             source: media.source,
@@ -623,7 +761,7 @@ mod tests {
         let parts = &answer.choices[0].message.content.0;
         assert!(matches!(&parts[0], Part::Reasoning { text, source, .. }
             if text == "weighing" && source.as_deref() == Some("dashscope")));
-        assert!(matches!(&parts[1], Part::Text { text } if text == "hello"));
+        assert!(matches!(&parts[1], Part::Text { text, .. } if text == "hello"));
     }
 
     #[test]
@@ -835,5 +973,210 @@ mod tests {
         body["output"]["choices"][0]["message"] = json!({"role": "assistant", "content": ""});
         let error = parse_body(body).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unusable);
+    }
+
+    fn official_search_results() -> Value {
+        json!([{
+            "url": "https://www.sina.cn/news/detail/5366647989994682.html",
+            "title": "杭州11 月18 日16 时三小时天气预报",
+            "index": 1,
+            "icon": "https://img.alicdn.com/imgextra/i2/O1CN01mvEkNg1mbgbrppM5C_!!6000000004973-55-tps-32-32.svg",
+            "site_name": "新浪网"
+        }])
+    }
+
+    #[test]
+    fn official_search_results_become_citations_with_every_field_preserved() {
+        let results = official_search_results();
+        let mut body = text_body();
+        body["output"]["choices"][0]["message"]["content"] = json!([{"text": "杭州今天有雨 [1]"}]);
+        body["output"]["search_info"] = json!({"search_results": results.clone()});
+        let answer = parse_body(body).unwrap();
+        let parts = &answer.choices[0].message.content.0;
+        assert_eq!(parts.len(), 1);
+        let Part::Text {
+            text,
+            citations,
+            transcript,
+        } = &parts[0]
+        else {
+            panic!("the answer should carry one text part");
+        };
+        assert_eq!(
+            text, "杭州今天有雨 [1]",
+            "the marker stays in prose verbatim"
+        );
+        assert_eq!(transcript, &None);
+        assert_eq!(citations.len(), 1);
+        let citation = &citations[0];
+        assert_eq!(citation.span, None);
+        assert_eq!(citation.cited_text, None);
+        assert_eq!(citation.source.as_deref(), Some("dashscope"));
+        assert_eq!(
+            citation.location,
+            CitationLocation::Unknown {
+                wire_type: None,
+                raw: results[0].clone(),
+            },
+            "index, icon and site_name stay in the raw object"
+        );
+        assert!(
+            !matches!(citation.location, CitationLocation::Url { .. }),
+            "a result with fields Url cannot hold is not truncated to Url"
+        );
+    }
+
+    #[test]
+    fn a_search_result_with_only_url_and_title_maps_to_a_typed_url_citation() {
+        for (entry, expected_title) in [
+            (
+                json!({"url": "https://example.com/a", "title": "A"}),
+                Some("A"),
+            ),
+            (json!({"url": "https://example.com/b"}), None),
+            (json!({"url": "https://example.com/c", "title": null}), None),
+        ] {
+            let mut body = text_body();
+            body["output"]["search_info"] = json!({"search_results": [entry.clone()]});
+            let answer = parse(&body, "acme", &requested(), None).unwrap();
+            let citations = &answer.choices[0].message.content.0;
+            let Part::Text { citations, .. } = &citations[0] else {
+                panic!("expected a text part");
+            };
+            assert_eq!(
+                citations,
+                &vec![Citation {
+                    span: None,
+                    cited_text: None,
+                    location: CitationLocation::Url {
+                        url: entry["url"].as_str().unwrap().to_owned(),
+                        title: expected_title.map(str::to_owned),
+                        encrypted_index: None,
+                    },
+                    source: Some("acme".to_owned()),
+                }],
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_search_info_shapes_are_refused_at_their_output_coordinates() {
+        let cases = [
+            (json!("not an object"), "output.search_info"),
+            (json!([]), "output.search_info"),
+            (Value::Null, "output.search_info"),
+            (json!({}), "output.search_info.search_results"),
+            (
+                json!({"search_results": "not an array"}),
+                "output.search_info.search_results",
+            ),
+            (
+                json!({"search_results": null}),
+                "output.search_info.search_results",
+            ),
+            (
+                json!({"search_results": {"url": "https://example.com"}}),
+                "output.search_info.search_results",
+            ),
+            (
+                json!({"search_results": ["not an object"]}),
+                "output.search_info.search_results[0]",
+            ),
+            (
+                json!({"search_results": [{"title": "no url"}]}),
+                "output.search_info.search_results[0].url",
+            ),
+            (
+                json!({"search_results": [{"url": ""}]}),
+                "output.search_info.search_results[0].url",
+            ),
+            (
+                json!({"search_results": [{"url": 7}]}),
+                "output.search_info.search_results[0].url",
+            ),
+            (
+                json!({"search_results": [{"url": "https://example.com", "title": 5}]}),
+                "output.search_info.search_results[0].title",
+            ),
+        ];
+        for (search_info, field) in cases {
+            let mut body = text_body();
+            body["output"]["search_info"] = search_info;
+            let error = parse_body(body).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{field}");
+            assert_eq!(error.field.as_deref(), Some(field), "{field}");
+        }
+    }
+
+    #[test]
+    fn search_sources_attach_to_the_only_text_part() {
+        let results = official_search_results();
+        let mut body = text_body();
+        body["output"]["search_info"] = json!({"search_results": results.clone()});
+        let answer = parse_body(body).unwrap();
+        let parts = &answer.choices[0].message.content.0;
+        assert_eq!(parts.len(), 1);
+        assert!(matches!(
+            &parts[0],
+            Part::Text { text, citations, transcript }
+                if text == "hello" && citations.len() == 1 && transcript.is_none()
+        ));
+    }
+
+    #[test]
+    fn search_sources_with_several_or_no_text_parts_use_a_separate_empty_text_part() {
+        let results = official_search_results();
+        let mut body = text_body();
+        body["output"]["choices"][0]["message"]["content"] =
+            json!([{"text": "one [1]"}, {"text": "two [ref_1]"}]);
+        body["output"]["search_info"] = json!({"search_results": results.clone()});
+        let answer = parse_body(body).unwrap();
+        let parts = &answer.choices[0].message.content.0;
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(
+            &parts[0],
+            Part::Text { text, citations, .. } if text == "one [1]" && citations.is_empty()
+        ));
+        assert!(matches!(
+            &parts[1],
+            Part::Text { text, citations, .. } if text == "two [ref_1]" && citations.is_empty()
+        ));
+        assert!(matches!(
+            &parts[2],
+            Part::Text { text, citations, transcript }
+                if text.is_empty() && citations.len() == 1 && transcript.is_none()
+        ));
+
+        let mut body = text_body();
+        body["output"]["choices"][0]["message"] =
+            json!({"role": "assistant", "content": "", "reasoning_content": "why"});
+        body["output"]["search_info"] = json!({"search_results": results});
+        let answer = parse_body(body).unwrap();
+        let parts = &answer.choices[0].message.content.0;
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(&parts[0], Part::Reasoning { .. }));
+        assert!(matches!(
+            &parts[1],
+            Part::Text { text, citations, transcript }
+                if text.is_empty() && citations.len() == 1 && transcript.is_none()
+        ));
+    }
+
+    #[test]
+    fn empty_or_absent_search_results_add_no_citations() {
+        for search_info in [None, Some(json!({"search_results": []}))] {
+            let mut body = text_body();
+            if let Some(search_info) = search_info {
+                body["output"]["search_info"] = search_info;
+            }
+            let answer = parse_body(body).unwrap();
+            let parts = &answer.choices[0].message.content.0;
+            assert_eq!(parts.len(), 1);
+            assert!(matches!(
+                &parts[0],
+                Part::Text { text, citations, .. } if text == "hello" && citations.is_empty()
+            ));
+        }
     }
 }

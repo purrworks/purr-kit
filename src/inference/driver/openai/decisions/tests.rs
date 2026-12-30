@@ -135,6 +135,8 @@ fn a_non_text_input_part_is_refused_at_its_coordinate() {
     request.input = Content::new([
         Part::Text {
             text: "some text".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         },
         Part::Image {
             source: MediaSource::Inline {

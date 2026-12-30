@@ -112,6 +112,8 @@ fn tool_round_trip() -> Arc<[Message]> {
             content: Content::new([
                 Part::Text {
                     text: "reading both".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
                 Part::ToolCall {
                     call: calls[0].clone(),

@@ -173,7 +173,7 @@ fn dump(answer: &GenerateResponse) {
                 "part {i}: Reasoning id={id:?} source={source:?} signature_bytes={:?} text={text:?}",
                 signature.as_ref().map(String::len)
             ),
-            Part::Text { text } => println!("part {i}: Text {text:?}"),
+            Part::Text { text, .. } => println!("part {i}: Text {text:?}"),
             Part::ToolCall { call } => println!(
                 "part {i}: ToolCall id={:?} name={} args={}",
                 call.id,

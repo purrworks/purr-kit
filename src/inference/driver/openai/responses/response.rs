@@ -8,7 +8,7 @@
 //! Nothing is invented. A status this vocabulary has no word for is `Unusable`, not `Stop`; a finish
 //! reason the wire does not state is derived from what came back, and never guessed.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::openai::http;
@@ -16,7 +16,10 @@ use crate::inference::{
     Details, FinishReason, GenerateResponse, InputTokenUsage, ModelRef, Outcome, OutputTokenUsage,
     ReasoningAccounting, Receipt, Usage, Warning,
 };
-use crate::message::{Content, Message, Part, Role, ToolArguments, ToolCall, ToolName};
+use crate::message::{
+    Citation, CitationLocation, Content, Message, Part, Role, TextRange, ToolArguments, ToolCall,
+    ToolName,
+};
 
 /// The parser a bench measures, without the transport.
 #[doc(hidden)]
@@ -56,7 +59,7 @@ pub(crate) fn parse(
     for (index, item) in output.iter().enumerate() {
         let kind = item["type"].as_str().unwrap_or_default();
         match kind {
-            "message" => read_message(item, index, &mut parts, &mut warnings)?,
+            "message" => read_message(item, index, vendor, &mut parts, &mut warnings)?,
             "reasoning" => parts.push(read_reasoning(item, vendor)),
             "function_call" => {
                 parts.push(Part::ToolCall {
@@ -120,6 +123,7 @@ pub(crate) fn parse(
 fn read_message(
     item: &Value,
     index: usize,
+    vendor: &str,
     parts: &mut Vec<Part>,
     warnings: &mut Vec<Warning>,
 ) -> Result<()> {
@@ -138,8 +142,11 @@ fn read_message(
                     )
                     .at(&at)
                 })?;
+                let citations = read_citations(part, text, &at, vendor)?;
                 parts.push(Part::Text {
                     text: text.to_owned(),
+                    citations,
+                    transcript: None,
                 });
             }
             "refusal" => {
@@ -154,6 +161,8 @@ fn read_message(
                 })?;
                 parts.push(Part::Text {
                     text: refusal.to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 });
                 warnings.push(Warning {
                     field: crate::inference::Field::Output,
@@ -171,6 +180,124 @@ fn read_message(
         }
     }
     Ok(())
+}
+
+/// The citations an `output_text` part reports, or an empty list when it carries no annotations.
+fn read_citations(part: &Value, text: &str, at: &str, vendor: &str) -> Result<Vec<Citation>> {
+    let Some(value) = part.get("annotations") else {
+        return Ok(Vec::new());
+    };
+    let entries = value.as_array().ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            "an output_text part's annotations is not an array",
+        )
+        .at(format!("{at}.annotations"))
+    })?;
+    // The wire defines `start_index` and `end_index` in Unicode code points, so a byte or UTF-16
+    // offset would accept an out-of-bounds citation or reject a valid one.
+    let text_length = u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            read_citation(
+                entry,
+                text_length,
+                &format!("{at}.annotations[{index}]"),
+                vendor,
+            )
+        })
+        .collect()
+}
+
+/// One annotation, with `url_citation` mapped and every other object preserved whole.
+fn read_citation(value: &Value, text_length: u64, at: &str, vendor: &str) -> Result<Citation> {
+    let object = value.as_object().ok_or_else(|| {
+        Error::new(ErrorKind::Unusable, "an annotation is not a JSON object").at(at)
+    })?;
+    let wire_type = object.get("type").and_then(Value::as_str);
+    match wire_type {
+        Some("url_citation") => {
+            let url = required_string(object, "url", at)?;
+            if url.is_empty() {
+                return Err(Error::new(ErrorKind::Unusable, "a url_citation URL is empty").at(at));
+            }
+            let title = optional_string(object, "title", at)?;
+            let start = required_index(object, "start_index", at)?;
+            let end = required_index(object, "end_index", at)?;
+            if start > end {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    "a url_citation ends before it starts",
+                )
+                .at(at));
+            }
+            if end > text_length {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    format!(
+                        "a url_citation ends at {end}, past the {text_length} code points of its text"
+                    ),
+                )
+                .at(at));
+            }
+            Ok(Citation {
+                span: Some(TextRange { start, end }),
+                cited_text: None,
+                location: CitationLocation::Url {
+                    url: url.to_owned(),
+                    title,
+                    encrypted_index: None,
+                },
+                source: Some(vendor.to_owned()),
+            })
+        }
+        unknown => Ok(Citation {
+            span: None,
+            cited_text: None,
+            location: CitationLocation::Unknown {
+                wire_type: unknown.map(str::to_owned),
+                raw: value.clone(),
+            },
+            source: Some(vendor.to_owned()),
+        }),
+    }
+}
+
+/// A required string field, refusing a missing or non-string value.
+fn required_string<'a>(object: &'a Map<String, Value>, key: &str, at: &str) -> Result<&'a str> {
+    object.get(key).and_then(Value::as_str).ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            format!("a citation carries no {key} string"),
+        )
+        .at(at)
+    })
+}
+
+/// An optional string field: absent or `null` is `None`, anything else non-string is refused.
+fn optional_string(object: &Map<String, Value>, key: &str, at: &str) -> Result<Option<String>> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(Error::new(
+            ErrorKind::Unusable,
+            format!("a citation's {key} is not a string"),
+        )
+        .at(at)),
+    }
+}
+
+/// A required non-negative integer field.
+fn required_index(object: &Map<String, Value>, key: &str, at: &str) -> Result<u64> {
+    object.get(key).and_then(Value::as_u64).ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unusable,
+            format!("a citation's {key} is not a non-negative integer"),
+        )
+        .at(at)
+    })
 }
 
 /// A `reasoning` item: its summary and raw content are the prose, its encrypted content is the
@@ -709,6 +836,272 @@ mod tests {
                 assert_eq!(source.as_deref(), Some("azure"));
             }
             other => panic!("{other:?}"),
+        }
+        assert_eq!(answer.model.vendor(), "azure");
+    }
+
+    fn message_body(content: Value) -> Value {
+        let mut body = text_body();
+        body["output"] = json!([{
+            "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+            "content": content
+        }]);
+        body
+    }
+
+    fn output_text_body(text: &str, annotations: Value) -> Value {
+        message_body(json!([{
+            "type": "output_text",
+            "text": text,
+            "annotations": annotations
+        }]))
+    }
+
+    fn only_text(answer: &GenerateResponse) -> (&str, &[Citation]) {
+        match &answer.message.content.0[0] {
+            Part::Text {
+                text,
+                citations,
+                transcript,
+            } => {
+                assert!(transcript.is_none(), "prose carries no transcript");
+                (text, citations)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn url_citations_map_code_point_spans_for_chinese_and_emoji() {
+        // "你好🙂world" is 8 code points, 15 bytes and 9 UTF-16 units: only the code point count
+        // makes `end_index` 3 and 8 valid.
+        let text = "你好🙂world";
+        assert_eq!(text.chars().count(), 8);
+        assert_eq!(text.len(), 15);
+        assert_eq!(text.encode_utf16().count(), 9);
+        let body = output_text_body(
+            text,
+            json!([
+                {
+                    "type": "url_citation",
+                    "url": "https://example.com/a",
+                    "title": "A",
+                    "start_index": 1,
+                    "end_index": 3
+                },
+                {
+                    "type": "url_citation",
+                    "url": "https://example.com/b",
+                    "start_index": 0,
+                    "end_index": 8
+                },
+                {
+                    "type": "url_citation",
+                    "url": "https://example.com/c",
+                    "title": null,
+                    "start_index": 2,
+                    "end_index": 2
+                }
+            ]),
+        );
+        let answer = parse_body(body).unwrap();
+        let (parsed_text, citations) = only_text(&answer);
+        assert_eq!(parsed_text, text);
+        assert_eq!(
+            citations,
+            &[
+                Citation {
+                    span: Some(TextRange { start: 1, end: 3 }),
+                    cited_text: None,
+                    location: CitationLocation::Url {
+                        url: "https://example.com/a".to_owned(),
+                        title: Some("A".to_owned()),
+                        encrypted_index: None,
+                    },
+                    source: Some("openai".to_owned()),
+                },
+                Citation {
+                    span: Some(TextRange { start: 0, end: 8 }),
+                    cited_text: None,
+                    location: CitationLocation::Url {
+                        url: "https://example.com/b".to_owned(),
+                        title: None,
+                        encrypted_index: None,
+                    },
+                    source: Some("openai".to_owned()),
+                },
+                Citation {
+                    span: Some(TextRange { start: 2, end: 2 }),
+                    cited_text: None,
+                    location: CitationLocation::Url {
+                        url: "https://example.com/c".to_owned(),
+                        title: None,
+                        encrypted_index: None,
+                    },
+                    source: Some("openai".to_owned()),
+                },
+            ]
+        );
+        assert!(answer.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_url_citation_bounds_check_uses_code_points_not_bytes_or_utf16() {
+        // One emoji is 4 bytes and 2 UTF-16 units but one code point, so `end_index` 2 is out of
+        // bounds; "你好🙂" is 9 bytes and 4 UTF-16 units but 3 code points.
+        for (text, end) in [("🙂", 2), ("你好🙂", 4)] {
+            let body = output_text_body(
+                text,
+                json!([{
+                    "type": "url_citation",
+                    "url": "https://example.com/a",
+                    "start_index": 0,
+                    "end_index": end
+                }]),
+            );
+            let error = parse_body(body).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{text:?} end {end}");
+            assert_eq!(
+                error.field.as_deref(),
+                Some("output[0].content[0].annotations[0]"),
+                "{text:?} end {end}"
+            );
+            assert!(!error.message.is_empty(), "the refusal says why: {error:?}");
+        }
+        let legal = output_text_body(
+            "🙂",
+            json!([{
+                "type": "url_citation",
+                "url": "https://example.com/a",
+                "start_index": 0,
+                "end_index": 1
+            }]),
+        );
+        let answer = parse_body(legal).unwrap();
+        let (_, citations) = only_text(&answer);
+        assert_eq!(citations[0].span, Some(TextRange { start: 0, end: 1 }));
+    }
+
+    #[test]
+    fn invalid_url_citation_fields_are_unusable_at_the_annotation_coordinate() {
+        for annotation in [
+            json!({"type": "url_citation", "start_index": 0, "end_index": 1}),
+            json!({"type": "url_citation", "url": "", "start_index": 0, "end_index": 1}),
+            json!({"type": "url_citation", "url": 7, "start_index": 0, "end_index": 1}),
+            json!({"type": "url_citation", "url": "https://e.com", "title": 7, "start_index": 0, "end_index": 1}),
+            json!({"type": "url_citation", "url": "https://e.com", "end_index": 1}),
+            json!({"type": "url_citation", "url": "https://e.com", "start_index": -1, "end_index": 1}),
+            json!({"type": "url_citation", "url": "https://e.com", "start_index": 1.5, "end_index": 2}),
+            json!({"type": "url_citation", "url": "https://e.com", "start_index": "0", "end_index": 1}),
+            json!({"type": "url_citation", "url": "https://e.com", "start_index": 0}),
+            json!({"type": "url_citation", "url": "https://e.com", "start_index": 0, "end_index": -1}),
+            json!({"type": "url_citation", "url": "https://e.com", "start_index": 0, "end_index": 0.5}),
+            json!({"type": "url_citation", "url": "https://e.com", "start_index": 0, "end_index": "1"}),
+            json!({"type": "url_citation", "url": "https://e.com", "start_index": 2, "end_index": 1}),
+            json!({"type": "url_citation", "url": "https://e.com", "start_index": 0, "end_index": 4}),
+            json!({"type": "url_citation", "url": "https://e.com", "start_index": 4, "end_index": 4}),
+        ] {
+            let body = output_text_body("abc", json!([annotation]));
+            let error = parse_body(body).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{annotation}");
+            assert_eq!(
+                error.field.as_deref(),
+                Some("output[0].content[0].annotations[0]"),
+                "{annotation}"
+            );
+        }
+
+        for annotations in [json!({}), json!("nope"), json!(null)] {
+            let body = output_text_body("abc", annotations.clone());
+            let error = parse_body(body).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{annotations}");
+            assert_eq!(
+                error.field.as_deref(),
+                Some("output[0].content[0].annotations"),
+                "{annotations}"
+            );
+        }
+
+        for annotation in [json!("nope"), json!(7), json!([1])] {
+            let body = output_text_body("abc", json!([annotation]));
+            let error = parse_body(body).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unusable, "{annotation}");
+            assert_eq!(
+                error.field.as_deref(),
+                Some("output[0].content[0].annotations[0]"),
+                "{annotation}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_or_untyped_annotations_are_preserved_whole_as_unknown() {
+        let annotations = json!([
+            {"type": "file_citation", "file_id": "f1", "quote": "q"},
+            {"type": "container_file_citation", "container_id": "c1"},
+            {"type": "file_path", "file_id": "f1", "index": 0},
+            {"type": "brand_new", "x": 1},
+            {"no_type": true},
+            {"type": 42, "x": 1}
+        ]);
+        let body = output_text_body("abc", annotations.clone());
+        let answer = parse_body(body).unwrap();
+        let (_, citations) = only_text(&answer);
+        assert_eq!(citations.len(), 6);
+        let expected_types = [
+            Some("file_citation"),
+            Some("container_file_citation"),
+            Some("file_path"),
+            Some("brand_new"),
+            None,
+            None,
+        ];
+        for (citation, (raw, expected_type)) in citations
+            .iter()
+            .zip(annotations.as_array().unwrap().iter().zip(expected_types))
+        {
+            assert_eq!(citation.span, None, "{raw}");
+            assert_eq!(citation.cited_text, None, "{raw}");
+            assert_eq!(
+                citation.location,
+                CitationLocation::Unknown {
+                    wire_type: expected_type.map(str::to_owned),
+                    raw: raw.clone(),
+                },
+                "{raw}"
+            );
+            assert_eq!(citation.source.as_deref(), Some("openai"), "{raw}");
+        }
+    }
+
+    #[test]
+    fn output_text_without_annotations_has_no_citations() {
+        let body = message_body(json!([{"type": "output_text", "text": "hello"}]));
+        let answer = parse_body(body).unwrap();
+        let (_, citations) = only_text(&answer);
+        assert!(citations.is_empty());
+        assert!(answer.warnings.is_empty());
+    }
+
+    #[test]
+    fn citations_are_attributed_to_the_configured_vendor_not_a_hardcoded_one() {
+        let body = output_text_body(
+            "abc",
+            json!([
+                {
+                    "type": "url_citation",
+                    "url": "https://example.com/a",
+                    "start_index": 0,
+                    "end_index": 1
+                },
+                {"type": "file_citation", "file_id": "f1"}
+            ]),
+        );
+        let answer = parse(&body, "azure", &ModelRef::new("azure/gpt-5").unwrap(), None).unwrap();
+        let (_, citations) = only_text(&answer);
+        assert_eq!(citations.len(), 2);
+        for citation in citations {
+            assert_eq!(citation.source.as_deref(), Some("azure"));
         }
         assert_eq!(answer.model.vendor(), "azure");
     }

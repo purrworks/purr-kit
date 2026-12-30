@@ -3,11 +3,13 @@
     reason = "a test asserts, so a panic is how it reports the failure"
 )]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
+use super::response::ResponseCheck;
 use super::*;
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{
@@ -18,8 +20,8 @@ use crate::inference::{
     Usage, Verdict,
 };
 use crate::message::{
-    Content, MediaSource, Message, Part, PartKind, Role, ToolArguments, ToolCall, ToolDefinition,
-    ToolName, ToolResult,
+    Content, MediaSource, Message, Part, PartKind, Role, TimedSpan, ToolArguments, ToolCall,
+    ToolDefinition, ToolName, ToolResult, TranscriptMeta,
 };
 
 /// One provider call the fake observed.
@@ -2871,6 +2873,7 @@ fn media_part(kind: PartKind, source: MediaSource) -> Part {
             source,
             format: None,
             duration_millis: None,
+            subtitles: None,
         },
         PartKind::Video => Part::Video { source },
         PartKind::File => Part::File { source, name: None },
@@ -3510,6 +3513,8 @@ async fn input_kinds_are_checked_across_instructions_messages_and_tool_results()
                 Content::new([
                     Part::Text {
                         text: "ok".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
                     },
                     media_part(PartKind::Image, inline_source(1)),
                 ]),
@@ -4896,6 +4901,106 @@ async fn a_non_assistant_generation_response_is_unusable_at_message_role() {
     assert_eq!(error.field.as_deref(), Some("message.role"));
 }
 
+fn response_with_content(content: Content) -> GenerateResponse {
+    GenerateResponse {
+        message: Message {
+            role: Role::Assistant,
+            content,
+            metadata: None,
+        },
+        ..valid_generate_response("vendor/model")
+    }
+}
+
+#[test]
+fn response_check_classifies_transcript_text_and_subtitled_audio_by_part_kind() {
+    let model = ModelRef::new("vendor/model").unwrap();
+    let text_response = response_with_content(Content::new([Part::Text {
+        text: "transcribed".to_owned(),
+        citations: Vec::new(),
+        transcript: Some(TranscriptMeta {
+            language: Some("en".to_owned()),
+            emotion: Some("calm".to_owned()),
+            segments: Some(vec![TimedSpan {
+                text: "segment".to_owned(),
+                start_millis: Some(0.0),
+                end_millis: Some(10.0),
+                text_start: Some(0),
+                text_end: Some(7),
+                words: None,
+                additional_fields: BTreeMap::new(),
+            }]),
+            words: None,
+            additional_annotations: Vec::new(),
+            additional_fields: BTreeMap::from([(
+                "task".to_owned(),
+                serde_json::json!("transcribe"),
+            )]),
+        }),
+    }]));
+    ResponseCheck::new(model.clone(), Limits::default(), vec![PartKind::Text])
+        .generation(&text_response)
+        .unwrap();
+
+    let audio_response = response_with_content(Content::new([Part::Audio {
+        source: MediaSource::Url {
+            media_type: "audio/wav".to_owned(),
+            url: "https://example.com/a.wav".to_owned(),
+        },
+        format: None,
+        duration_millis: None,
+        subtitles: Some(vec![TimedSpan {
+            text: "hello".to_owned(),
+            start_millis: Some(0.0),
+            end_millis: Some(250.0),
+            text_start: Some(0),
+            text_end: Some(5),
+            words: None,
+            additional_fields: BTreeMap::new(),
+        }]),
+    }]));
+    ResponseCheck::new(model, Limits::default(), vec![PartKind::Audio])
+        .generation(&audio_response)
+        .unwrap();
+}
+
+#[test]
+fn response_check_refuses_an_external_subtitle_file_until_file_output_is_declared() {
+    let model = ModelRef::new("vendor/model").unwrap();
+    let response = response_with_content(Content::new([
+        Part::Audio {
+            source: MediaSource::Url {
+                media_type: "audio/mpeg".to_owned(),
+                url: "https://example.com/a.mp3".to_owned(),
+            },
+            format: Some("mp3".to_owned()),
+            duration_millis: None,
+            subtitles: None,
+        },
+        Part::File {
+            source: MediaSource::Url {
+                media_type: "application/json".to_owned(),
+                url: "https://example.com/subtitles.json".to_owned(),
+            },
+            name: None,
+        },
+    ]));
+    let error = ResponseCheck::new(model.clone(), Limits::default(), vec![PartKind::Audio])
+        .generation(&response)
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("message.content[1]"));
+    assert!(error.message.contains("File"), "{error:?}");
+
+    ResponseCheck::new(
+        model,
+        Limits::default(),
+        vec![PartKind::Audio, PartKind::File],
+    )
+    .generation(&response)
+    .unwrap();
+}
+
 #[tokio::test]
 async fn an_undeclared_whole_output_part_is_unusable_at_the_response_part() {
     let generate = GenerateResponse {
@@ -4904,6 +5009,8 @@ async fn an_undeclared_whole_output_part_is_unusable_at_the_response_part() {
             content: Content::new([
                 Part::Text {
                     text: "ok".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
                 media_part(PartKind::Image, inline_source(1)),
             ]),
@@ -5040,6 +5147,8 @@ async fn a_valid_whole_response_passes_declared_parts_and_ignores_undeclared_lim
             content: Content::new([
                 Part::Text {
                     text: "calling a tool".to_owned(),
+                    citations: Vec::new(),
+                    transcript: None,
                 },
                 Part::ToolCall {
                     call: ToolCall {

@@ -171,14 +171,36 @@ Model Context Protocol 是一套线协议：问一个服务器它有哪些工具
 脱敏，而 JSON-RPC 错误保留服务器自己的话。
 
 **内容要么被映射，要么这次调用被拒绝。** 结果里的每一块变成 `Part`——文本变 `Text`，内联的图片或录音
-变带 `MediaSource::Inline` 的 `Image`/`Audio`，资源的文本变 `Text`，二进制资源的字节变 `File`，链接的
-URI 变按 `MediaSource::Url` 走的 `File`——而结果里的 `structuredContent` 会以 `Part::Data` 追加在后面，
-因为只带这一项的服务器否则会表现为一个空结果。这一串背后的规则是覆盖面而不是口味：这个适配器不认识的
-块是一个指名它的错误，绝不是被丢掉的一块，因为被丢掉的一块在模型看来是"工具什么都没返回"，而"什么都没
-返回"是一个服务器没有给出的答案。协议还没定义的块类型在适配器看到它之前就已经让结果的解码失败，所以
-在那条路上调用方读到的是 `Unusable` 而不是 `Unsupported`；适配器自己那个未知分支是 `non_exhaustive`
-枚举要付给编译器的价钱，也是将来新增的块类型落在一个有答案的地方。失败调用的摘要被限制在 1 KiB 以内，在
-UTF-8 边界截断并加省略标记，媒体仍然只保留元数据而不是内联字节。
+变带 `MediaSource::Inline` 的 `Image`/`Audio`，资源的文本变 `Text`，`BlobResourceContents` 按其媒体
+类型变 `Image`/`Audio`/`Video`/`File`，链接的 URI 变按 `MediaSource::Url` 走的 `File`——而结果里的
+`structuredContent` 会以 `Part::Data` 追加在后面，因为只带这一项的服务器否则会表现为一个空结果。这一串
+背后的规则是覆盖面而不是口味：这个适配器不认识的块是一个指名它的错误，绝不是被丢掉的一块，因为被丢掉的
+一块在模型看来是"工具什么都没返回"，而"什么都没返回"是一个服务器没有给出的答案。协议还没定义的块类型
+在适配器看到它之前就已经让结果的解码失败，所以在那条路上调用方读到的是 `Unusable` 而不是
+`Unsupported`；适配器自己那个未知分支是 `non_exhaustive` 枚举要付给编译器的价钱，也是将来新增的块类型
+落在一个有答案的地方。失败调用的摘要被限制在 1 KiB 以内，在 UTF-8 边界截断并加省略标记，媒体仍然只保留
+元数据而不是内联字节。
+
+**只有 `ResourceContents::BlobResourceContents` 按媒体类型分类。** 取出它的 MIME essence——分号 `;`
+之前的子串，去除首尾空白并按 ASCII 小写比较——具体的 `image/*` 变成 `Part::Image`，具体的 `audio/*`
+变成带 `format: None` 与 `duration_millis: None` 的 `Part::Audio`，具体的 `video/*` 变成 `Part::Video`；
+`MediaSource` 原样保留服务器给出的 `media_type`，而不是比较时用过的小写或去参数后的 essence。其余全部
+留在 `Part::File`：`application/pdf`、文本字节（包括 `text/*`）、未知或缺失的媒体类型，以及 `image/*`
+这样的通配类型或不完整的类型。缺失 MIME 仍记为 `application/octet-stream`，文本 Blob 不猜 UTF-8、绝不
+变成 `Part::Text`，非法 base64 仍然是显式的 `Unusable` 错误，而不是退化成空 `File`。
+
+**媒体 Part 不保留资源 URI。** `Part::Image`、`Part::Audio` 和 `Part::Video` 没有 `name` 字段，所以
+映射到它们的 Blob 不会把资源 URI 作为内容字段带上；URI 是来源信息，`TextResourceContents` 已经出于同一
+理由丢掉了自己的 URI。留在 `Part::File` 的非媒体 Blob 仍以 URI 作为 `name`。若以后要求媒体保留 URI，
+需要另行走一次公开 `Part` 或 `MediaSource` 类型的变更，不能靠这次映射偷偷加字段。`TextResourceContents`
+仍变成 `Part::Text`，`ResourceLink` 仍变成带 `MediaSource::Url` 的 `Part::File`，直接给出的
+`ContentBlock::Image`/`ContentBlock::Audio` 和 `structuredContent` 行为不变。
+
+**这个形状只接到能承载图片的工具结果上。** 具体的 `image/*` Blob 变成 `Part::Image` 之后，MCP 工具
+结果已经能对上 OpenAI Responses 工具 output 里的 `input_image` 块，以及 Anthropic `tool_result` 内容里
+的 `image` 块，MCP 边界不需要再做一次转换。这不代表其余映射出来的类型也都能通行：每个驱动仍自行携带它
+支持的 part，DashScope 的工具结果依旧把图片 part 拒为 `Unsupported`。这份契约只确定映射出来的结果形状，
+不宣称所有驱动都已经打通。
 
 一个来源列举的工具不声明任何能力，这个来源也不例外：能力是通向本进程的把手，而一个从别的进程回答的
 工具拿不到它。

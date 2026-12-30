@@ -68,6 +68,7 @@ pub(crate) fn build(
             "parameters": Value::Object(parameters),
         }),
         model: model.clone(),
+        warnings: Vec::new(),
     })
 }
 
@@ -107,7 +108,7 @@ fn messages(request: &ModelRequest) -> Result<Vec<Value>> {
         let mut content = Vec::with_capacity(context.content.0.len());
         for (index, part) in context.content.0.iter().enumerate() {
             match part {
-                Part::Text { text } => content.push(json!({"text": text})),
+                Part::Text { text, .. } => content.push(json!({"text": text})),
                 other => {
                     return Err(Error::unsupported(format!(
                         "the transcription context is text, not a {:?} part",
@@ -171,6 +172,7 @@ mod tests {
             },
             format: None,
             duration_millis: None,
+            subtitles: None,
         }
     }
 
@@ -260,6 +262,8 @@ mod tests {
                     audio(),
                     Part::Text {
                         text: "extra".to_owned(),
+                        citations: Vec::new(),
+                        transcript: None,
                     },
                 ]),
                 metadata: None,

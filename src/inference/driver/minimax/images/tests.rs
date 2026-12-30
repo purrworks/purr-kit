@@ -10,11 +10,10 @@
 
 use std::time::Duration;
 
-use eventsource_stream::Event;
 use serde_json::{Value, json};
 
 use super::stream::Assembler;
-use crate::inference::driver::frames::{List, Never, ResponseStream};
+use crate::inference::driver::frames::{Event, List, Never, ResponseStream};
 use crate::inference::{FinishReason, ModelRef, Stream as _, StreamEvent, WorkKind};
 use crate::message::{MediaSource, Part};
 
@@ -37,7 +36,6 @@ fn assembler(expected: Option<u32>, edit: bool) -> Assembler {
 fn frame(value: Value) -> Event {
     Event {
         data: value.to_string(),
-        ..Event::default()
     }
 }
 

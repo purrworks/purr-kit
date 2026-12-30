@@ -49,6 +49,8 @@ fn as_text_concatenates_only_prose() {
     let content = Content::new([
         Part::Text {
             text: "hello ".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         },
         Part::Reasoning {
             text: "thinking".to_owned(),
@@ -58,6 +60,8 @@ fn as_text_concatenates_only_prose() {
         },
         Part::Text {
             text: "world".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         },
     ]);
     assert_eq!(content.as_text(), "hello world");
@@ -68,6 +72,8 @@ fn as_text_excludes_media_data_and_tool_parts() {
     let content = Content::new([
         Part::Text {
             text: "before".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         },
         Part::Image {
             source: crate::MediaSource::Url {
@@ -82,6 +88,7 @@ fn as_text_excludes_media_data_and_tool_parts() {
             },
             format: None,
             duration_millis: None,
+            subtitles: None,
         },
         Part::Data {
             media_type: Some("application/json".to_owned()),
@@ -91,6 +98,8 @@ fn as_text_excludes_media_data_and_tool_parts() {
         result("c1"),
         Part::Text {
             text: "after".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         },
     ]);
     assert_eq!(content.as_text(), "beforeafter");
@@ -362,6 +371,8 @@ fn a_tool_message_carries_results_and_not_prose() {
             },
             Part::Text {
                 text: "extra prose".to_owned(),
+                citations: Vec::new(),
+                transcript: None,
             },
         ]),
         metadata: None,
@@ -839,6 +850,8 @@ fn content_reports_its_tool_calls_in_order_and_whether_it_is_empty() {
     let content = Content::new([
         Part::Text {
             text: "first".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
         },
         call("c1", "read"),
         call("c2", "write"),
@@ -850,4 +863,333 @@ fn content_reports_its_tool_calls_in_order_and_whether_it_is_empty() {
         .map(|call| call.id.as_str())
         .collect();
     assert_eq!(ids, ["c1", "c2"]);
+}
+
+#[test]
+fn old_text_and_audio_json_deserialize_to_defaults_and_reserialize_unchanged() {
+    let old_text = r#"{"kind":"text","text":"hi"}"#;
+    let text: Part = serde_json::from_str(old_text).unwrap();
+    assert_eq!(
+        text,
+        Part::Text {
+            text: "hi".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
+        }
+    );
+    assert_eq!(serde_json::to_string(&text).unwrap(), old_text);
+
+    let old_audio = r#"{"kind":"audio","source":{"at":"url","media_type":"audio/wav","url":"https://example.com/a.wav"},"format":"wav","duration_millis":300}"#;
+    let audio: Part = serde_json::from_str(old_audio).unwrap();
+    assert_eq!(
+        audio,
+        Part::Audio {
+            source: MediaSource::Url {
+                media_type: "audio/wav".to_owned(),
+                url: "https://example.com/a.wav".to_owned(),
+            },
+            format: Some("wav".to_owned()),
+            duration_millis: Some(300),
+            subtitles: None,
+        }
+    );
+    assert_eq!(serde_json::to_string(&audio).unwrap(), old_audio);
+
+    let old_minimal_audio = r#"{"kind":"audio","source":{"at":"url","media_type":"audio/wav","url":"https://example.com/b.wav"}}"#;
+    let minimal: Part = serde_json::from_str(old_minimal_audio).unwrap();
+    assert_eq!(
+        minimal,
+        Part::Audio {
+            source: MediaSource::Url {
+                media_type: "audio/wav".to_owned(),
+                url: "https://example.com/b.wav".to_owned(),
+            },
+            format: None,
+            duration_millis: None,
+            subtitles: None,
+        }
+    );
+    assert_eq!(serde_json::to_string(&minimal).unwrap(), old_minimal_audio);
+}
+
+#[test]
+fn part_kind_all_keeps_nine_kinds_in_declaration_order() {
+    let expected = [
+        PartKind::Text,
+        PartKind::Image,
+        PartKind::Audio,
+        PartKind::Video,
+        PartKind::File,
+        PartKind::Data,
+        PartKind::ToolCall,
+        PartKind::ToolResult,
+        PartKind::Reasoning,
+    ];
+    assert_eq!(PartKind::all(), expected.as_slice());
+    assert_eq!(PartKind::all().len(), 9);
+
+    let names: Vec<String> = PartKind::all()
+        .iter()
+        .map(|kind| {
+            serde_json::to_value(kind)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "text",
+            "image",
+            "audio",
+            "video",
+            "file",
+            "data",
+            "tool_call",
+            "tool_result",
+            "reasoning",
+        ]
+    );
+}
+
+#[test]
+fn audio_subtitles_distinguish_none_from_an_explicit_empty_list() {
+    let source = MediaSource::Url {
+        media_type: "audio/wav".to_owned(),
+        url: "https://example.com/a.wav".to_owned(),
+    };
+    let audio = |subtitles| Part::Audio {
+        source: source.clone(),
+        format: None,
+        duration_millis: None,
+        subtitles,
+    };
+    let span = TimedSpan {
+        text: "hello".to_owned(),
+        start_millis: Some(0.0),
+        end_millis: Some(250.5),
+        text_start: Some(0),
+        text_end: Some(5),
+        words: None,
+        additional_fields: std::collections::BTreeMap::new(),
+    };
+    let absent = audio(None);
+    let empty = audio(Some(Vec::new()));
+    let populated = audio(Some(vec![span]));
+
+    assert_ne!(absent, empty);
+    let absent_json = serde_json::to_value(&absent).unwrap();
+    assert!(absent_json.get("subtitles").is_none(), "{absent_json}");
+    let empty_json = serde_json::to_value(&empty).unwrap();
+    assert_eq!(empty_json["subtitles"], serde_json::json!([]));
+    assert_eq!(serde_json::from_value::<Part>(absent_json).unwrap(), absent);
+    assert_eq!(serde_json::from_value::<Part>(empty_json).unwrap(), empty);
+    let populated_json = serde_json::to_value(&populated).unwrap();
+    assert_eq!(populated_json["subtitles"][0]["text"], "hello");
+    assert_eq!(
+        serde_json::from_value::<Part>(populated_json).unwrap(),
+        populated
+    );
+}
+
+#[test]
+fn some_default_transcript_is_preserved_distinct_from_none() {
+    let absent = Part::Text {
+        text: "hi".to_owned(),
+        citations: Vec::new(),
+        transcript: None,
+    };
+    let empty = Part::Text {
+        text: "hi".to_owned(),
+        citations: Vec::new(),
+        transcript: Some(TranscriptMeta::default()),
+    };
+    assert_ne!(absent, empty);
+    assert_eq!(
+        serde_json::to_value(&absent).unwrap(),
+        serde_json::json!({"kind": "text", "text": "hi"})
+    );
+    let json = serde_json::to_value(&empty).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"kind": "text", "text": "hi", "transcript": {}})
+    );
+    assert_eq!(serde_json::from_value::<Part>(json).unwrap(), empty);
+}
+
+#[test]
+fn an_annotated_text_part_round_trips_and_keeps_its_kind() {
+    let part = Part::Text {
+        text: "answer".to_owned(),
+        citations: vec![Citation {
+            span: Some(TextRange { start: 0, end: 6 }),
+            cited_text: Some("source text".to_owned()),
+            location: CitationLocation::Url {
+                url: "https://example.com/source".to_owned(),
+                title: Some("Source".to_owned()),
+                encrypted_index: None,
+            },
+            source: Some("openai".to_owned()),
+        }],
+        transcript: Some(TranscriptMeta {
+            language: Some("en".to_owned()),
+            emotion: Some("calm".to_owned()),
+            segments: Some(vec![TimedSpan {
+                text: "answer".to_owned(),
+                start_millis: Some(0.0),
+                end_millis: Some(100.0),
+                text_start: Some(0),
+                text_end: Some(6),
+                words: Some(Vec::new()),
+                additional_fields: std::collections::BTreeMap::from([(
+                    "id".to_owned(),
+                    serde_json::json!(1),
+                )]),
+            }]),
+            words: None,
+            additional_annotations: vec![serde_json::json!({"type": "custom"})],
+            additional_fields: std::collections::BTreeMap::from([(
+                "task".to_owned(),
+                serde_json::json!("transcribe"),
+            )]),
+        }),
+    };
+    assert_eq!(part.kind(), PartKind::Text);
+    let json = serde_json::to_value(&part).unwrap();
+    assert_eq!(json["kind"], "text");
+    assert_eq!(json["citations"][0]["location"]["at"], "url");
+    assert_eq!(json["transcript"]["language"], "en");
+    assert_eq!(serde_json::from_value::<Part>(json).unwrap(), part);
+}
+
+#[test]
+fn content_text_defaults_and_as_text_excludes_annotations() {
+    let plain = Content::text("plain");
+    assert_eq!(
+        plain.0,
+        [Part::Text {
+            text: "plain".to_owned(),
+            citations: Vec::new(),
+            transcript: None,
+        }]
+    );
+    assert_eq!(
+        serde_json::to_value(&plain).unwrap(),
+        serde_json::json!([{"kind": "text", "text": "plain"}])
+    );
+
+    let annotated = Part::Text {
+        text: "visible".to_owned(),
+        citations: vec![Citation {
+            span: None,
+            cited_text: Some("cited".to_owned()),
+            location: CitationLocation::DocumentChars {
+                document_index: 0,
+                document_title: None,
+                file_id: None,
+                start_char_index: 0,
+                end_char_index: 5,
+            },
+            source: None,
+        }],
+        transcript: Some(TranscriptMeta {
+            language: Some("zh".to_owned()),
+            ..TranscriptMeta::default()
+        }),
+    };
+    let audio = Part::Audio {
+        source: MediaSource::Url {
+            media_type: "audio/wav".to_owned(),
+            url: "https://example.com/a.wav".to_owned(),
+        },
+        format: None,
+        duration_millis: None,
+        subtitles: Some(vec![TimedSpan {
+            text: "subtitle text".to_owned(),
+            start_millis: None,
+            end_millis: None,
+            text_start: None,
+            text_end: None,
+            words: None,
+            additional_fields: std::collections::BTreeMap::new(),
+        }]),
+    };
+    let content = Content::new([annotated, audio]);
+    assert_eq!(content.as_text(), "visible");
+    assert!(!content.as_text().contains("subtitle text"));
+    assert_eq!(content.0[0].kind(), PartKind::Text);
+    assert_eq!(content.0[1].kind(), PartKind::Audio);
+}
+
+#[test]
+fn text_and_audio_parts_destructure_with_explicit_fields_or_rest() {
+    let span = TimedSpan {
+        text: "hi".to_owned(),
+        start_millis: Some(0.0),
+        end_millis: Some(10.0),
+        text_start: Some(0),
+        text_end: Some(2),
+        words: None,
+        additional_fields: std::collections::BTreeMap::new(),
+    };
+    let text_part = Part::Text {
+        text: "hi".to_owned(),
+        citations: vec![Citation {
+            span: Some(TextRange { start: 0, end: 2 }),
+            cited_text: None,
+            location: CitationLocation::Unknown {
+                wire_type: None,
+                raw: serde_json::json!({"mystery": true}),
+            },
+            source: None,
+        }],
+        transcript: Some(TranscriptMeta {
+            segments: Some(vec![span.clone()]),
+            ..TranscriptMeta::default()
+        }),
+    };
+    let Part::Text {
+        text,
+        citations,
+        transcript,
+    } = &text_part
+    else {
+        panic!("expected a text part");
+    };
+    assert_eq!(text, "hi");
+    assert_eq!(citations.len(), 1);
+    assert!(transcript.is_some());
+    let Part::Text { text, .. } = &text_part else {
+        panic!("expected a text part");
+    };
+    assert_eq!(text, "hi");
+
+    let audio_part = Part::Audio {
+        source: MediaSource::Url {
+            media_type: "audio/wav".to_owned(),
+            url: "https://example.com/a.wav".to_owned(),
+        },
+        format: Some("wav".to_owned()),
+        duration_millis: Some(10),
+        subtitles: Some(vec![span]),
+    };
+    let Part::Audio {
+        source,
+        format,
+        duration_millis,
+        subtitles,
+    } = &audio_part
+    else {
+        panic!("expected an audio part");
+    };
+    assert_eq!(source.media_type(), "audio/wav");
+    assert_eq!(format.as_deref(), Some("wav"));
+    assert_eq!(*duration_millis, Some(10));
+    assert_eq!(subtitles.as_ref().map(Vec::len), Some(1));
+    let Part::Audio { subtitles, .. } = &audio_part else {
+        panic!("expected an audio part");
+    };
+    assert_eq!(subtitles.as_ref().map(Vec::len), Some(1));
 }

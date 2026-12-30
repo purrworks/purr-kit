@@ -39,14 +39,14 @@ sandbox-remote = ["dep:base64", "dep:reqwest", "dep:rustls", "dep:tokio"]
 sandbox-serve = ["dep:base64", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
 router-lua = ["dep:mlua"]
-openai = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
+openai = ["dep:base64", "dep:sse-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 # 第二个驱动指名的是同一批 crate：它们是任何走 HTTP 的驱动都需要的，不属于某一家供应商。
-anthropic = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
+anthropic = ["dep:base64", "dep:sse-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 # 第三个驱动指名的是同一批 crate，理由也一样：走 HTTP 的驱动需要它们，不是某一家供应商需要它们。
-dashscope = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
+dashscope = ["dep:base64", "dep:sse-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 # 第四个驱动出于同样的理由指名同一批 crate，加的是这家供应商的媒体面：
 # H3 图像生成与编辑，以及 T2A 语音，整段或流式。
-minimax = ["dep:base64", "dep:eventsource-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
+minimax = ["dep:base64", "dep:sse-stream", "dep:futures-util", "dep:reqwest", "dep:rustls", "dep:tokio"]
 mcp = ["dep:base64", "dep:reqwest", "dep:rmcp", "dep:rustls", "dep:tokio", "rmcp/client", "rmcp/reqwest-tls-no-provider", "rmcp/transport-child-process", "rmcp/transport-streamable-http-client-reqwest"]
 tracing = ["dep:tracing"]
 ```
@@ -105,6 +105,7 @@ crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协�
 error        一种错误形状，带一个指向请求具体位置的坐标
 message      Message · Content · Part · PartKind · ToolCall · ToolResult
              ToolArguments · ToolName · ToolDefinition
+             Citation · CitationLocation · TextRange · TimedSpan · TranscriptMeta
 inference    ModelRef · Capabilities · Limits · Lifecycle · Operation · RequestMeasurement
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
@@ -355,6 +356,238 @@ token，也不解析或下载 URL 来测量字节数；`max_input_bytes` 是调�
 `Details` 用消息那套 `PartKind` 来拆分一次调用的账目。它曾经有一个更窄的 `Modality` 枚举——同样
 五个变体，两者之间没有任何联系——往一边加一个类型，另一边会静默地少统计一项。
 
+## OpenAI Responses 媒体 wire 契约
+
+`openai/responses` 只在官方 Responses wire 明确给出的形状里承载媒体；以下内容没有从其他供应商
+推断。核对来源：[Responses create API 参考](https://developers.openai.com/api/reference/resources/responses/methods/create)、
+[Images and vision 指南](https://developers.openai.com/api/docs/guides/images-vision)、
+[File inputs 指南](https://developers.openai.com/api/docs/guides/file-inputs)、
+[OpenAPI 规范](https://raw.githubusercontent.com/openai/openai-openapi/master/openapi.yaml)，
+以及官方 SDK 的 [`src/openai/types/responses`](https://github.com/openai/openai-python/tree/main/src/openai/types/responses)。
+
+用户消息里的图片无论 URL 还是内联字节都用 `image_url`：
+
+```json
+{
+  "role": "user",
+  "content": [
+    { "type": "input_image", "image_url": "https://example.com/a.png", "detail": "auto" },
+    { "type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "auto" }
+  ]
+}
+```
+
+`image_url` 是 `format: uri`；内联字节是 `data:<media-type>;base64,<base64>` 形式的 data URL，
+不是单独的裸 base64 字段。`type` 固定为 `input_image`。消息 schema 把 `detail` 标为必填，默认
+`auto`（取值 `low`、`high`、`auto`、`original`）；官方 Python 与 curl 指南示例省略它，SDK 回放
+校验只允许 `user` 角色省略或传 null。`file_id` 是可选来源，但 `MediaSource` 没有 `file_id`，
+驱动不得猜测或发送。`prompt_cache_breakpoint` 可选，本驱动不建模。
+
+用户消息里的文件：URL 用 `file_url`，内联用 `file_data`，后者是 data URL：
+
+```json
+{
+  "role": "user",
+  "content": [
+    { "type": "input_file", "file_url": "https://example.com/a.pdf" },
+    { "type": "input_file", "filename": "a.pdf", "file_data": "data:application/pdf;base64,AA==" }
+  ]
+}
+```
+
+`file_data` 是 `data:<media-type>;base64,<base64>` 形式的 data URL，File inputs 指南所有内联
+示例都这样写。schema 把 `filename` 标为可选（只有 `type` 必填）；内联示例带它，`file_url` 与
+`file_id` 示例不带。`filename` 只来自 `Part::File.name`，驱动不得从 `media_type` 编造。
+`MediaSource` 无法表达 `file_id`，不得猜。`detail` 可选（`auto`、`low`、`high`，默认 `auto`）。
+
+`function_call_output.output` 是纯字符串或内容块数组：
+
+```json
+{
+  "type": "function_call_output",
+  "call_id": "call_1",
+  "output": "plain text"
+}
+```
+
+```json
+{
+  "type": "function_call_output",
+  "call_id": "call_1",
+  "output": [
+    { "type": "input_text", "text": "see screenshot" },
+    { "type": "input_image", "image_url": "https://example.com/a.png", "detail": "original" },
+    { "type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "original" }
+  ]
+}
+```
+
+`POST /responses` 的 input item schema 在该数组里允许 `input_text`、`input_image`、`input_file`；
+官方 SDK 的联合类型还列出 `input_audio`（`ResponseFunctionCallOutputItemParam`），本契约不映射
+它，遇到时保持显式 `Unsupported`。数组里的 `input_image` 与用户消息共用 `image_url` 字段，
+同样可以是 URL 或 base64 data URL；其 `detail` 可选或可为 null（`low`、`high`、`auto`、
+`original`），`image_url` 带 `maxLength: 20971520`。`input_file` 字段名相同；其 schema 把
+`file_data` 描述为 base64 编码数据。
+
+`include: ["message.input_image.image_url"]` 属于响应侧附加输出数据，不是请求侧图片字段：官方
+说明是 "Include image urls from the input message"，列在 model response 的 additional output
+data 下。它不改变 `input_image`，不触发 URL 下载，也不会被自动加入。一旦请求真的发出
+`input_image`，离线 body 断言必须证明它不再悬空：断言 body 带有该 `input_image` 块，并且调用方
+设置 `Include::MessageInputImageImageUrl` 时 `include` 恰好包含
+`"message.input_image.image_url"`，选项缺席或存在都不改变图片块。
+
+消息 schema 没有按 role 限制这些块：`EasyInputMessage` 允许 `user`、`assistant`、`system`、
+`developer`，API 参考把它的 content 描述为 "Text, image, or file input"；官方指南示例都是
+`user`。SDK 回放校验把省略/null 的 `detail` 与 null 的 `file_data`/`file_url`/`filename` 视为
+`user` 专用，非 user 携带这些块时需要这些字段缺席或非 null。
+
+即使 schema 允许某些 assistant 输入媒体块，本驱动仍选择显式的应用层契约：响应把 `Image`、
+`Audio`、`Video` 或 `File` part 放在 assistant 消息中，而调用方希望模型再次看到这些媒体时，
+应用必须构造一条新的 `Role::User` 消息并携带需要的 `Part`。驱动不会擅自把 assistant 媒体改成
+user 内容，也不会把它拼成描述文本。本里程碑不支持原生 assistant 媒体回放；assistant 媒体 part
+仍以显式 `Unsupported` 在其精确的 `messages[index].content[part]` 坐标上拒绝。
+
+`Reasoning` 的厂商原生回放是独立例外：只有 `source` 缺席或指向当前供应商、且 `id` 与
+`signature` 都在时才回放，否则丢弃并给出 `reasoning_not_replayable` 警告。工具返回图片走
+`Role::Tool` 消息，其 `ToolResult` 经上文的 `function_call_output` 块数组承载，同样不属于
+assistant 媒体回放。URL 从不下载，未覆盖的 part 或 wire 形状都在其消息坐标上以显式
+`Unsupported` 拒绝，不静默丢弃、不扁平化。
+
+## 引用、转写与字幕
+
+引用与转写元数据挂在 `Part::Text` 上，字幕挂在 `Part::Audio` 上。不新增 `Part`、`PartKind`
+或 `StreamEvent` 变体：`PartKind` 仍是 9 个，`Part::kind()`、`Capabilities`、Router 与 Lua
+`WireName` 都不变。这些类型位于 `message` 模块：`src/message/citation.rs` 放 `TextRange`、
+`Citation` 与 `CitationLocation`，`src/message/transcript.rs` 放 `TimedSpan` 与 `TranscriptMeta`。
+
+### 引用
+
+`Part::Text` 新增 `citations: Vec<Citation>`（serde `default`，空则跳过）与
+`transcript: Option<TranscriptMeta>`（serde `default`，`None` 则跳过）。`Citation` 携带：
+
+| 字段         | 类型                | serde                    | 含义                                                                                      |
+| ------------ | ------------------- | ------------------------ | ----------------------------------------------------------------------------------------- |
+| `span`       | `Option<TextRange>` | `default`，`None` 则跳过 | 引用在回答文本内的区间；只有 OpenAI Responses 的 `url_citation` 提供，其他情况为 `None`。 |
+| `cited_text` | `Option<String>`    | `default`，`None` 则跳过 | 来源侧被引用的文字；Anthropic 必填，OpenAI 不提供。                                       |
+| `location`   | `CitationLocation`  | 必填                     | 来源内部的定位，与回答内的 `span` 分开。                                                  |
+| `source`     | `Option<String>`    | `default`，`None` 则跳过 | 用于回放的供应商标签；`None` 表示厂商中立。                                               |
+
+`TextRange { start: u64, end: u64 }` 的字段必填，没有 `default` 也不跳过：偏移从 0 起始，
+`start` 含端点、`end` 不含端点。OpenAI Responses 按 Unicode 码点计数；其他供应商的索引按原始
+`u64` 携带，不做编码单位转换，也不假设可以据此切片。`TextRange { start: 0, end: 0 }` 是合法的
+空区间，不等同于 `None`。`CitationLocation` 以 `at` 为 tag，变体名用 `snake_case`：
+
+| 变体            | 字段                                                                                                                                 | 含义                                                                                                                                                                                                                        |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Url`           | `url: String`、`title: Option<String>`、`encrypted_index: Option<String>`                                                            | Web URL 来源（OpenAI `url_citation`、Anthropic `web_search_result_location`，或只带 `url`/`title` 的 DashScope 搜索结果）；`url` 必须非空；`encrypted_index` 是 Anthropic 的不透明回放句柄，OpenAI 与 DashScope 为 `None`。 |
+| `DocumentChars` | `document_index: u64`、`document_title: Option<String>`、`file_id: Option<String>`、`start_char_index: u64`、`end_char_index: u64`   | Anthropic `char_location`：文档索引从 0 起始；字符偏移从 0 起始，`start` 含端点、`end` 不含端点；Anthropic 未规定其编码，所以只按原始 `u64` 携带，从不切片。                                                                |
+| `DocumentPages` | `document_index: u64`、`document_title: Option<String>`、`file_id: Option<String>`、`start_page_number: u64`、`end_page_number: u64` | Anthropic `page_location`：文档索引从 0 起始；页码从 1 起始，`end` 不含端点。                                                                                                                                               |
+| `Unknown`       | `wire_type: Option<String>`、`raw: serde_json::Value`                                                                                | 无法识别的供应商 citation 对象、`type` 缺失/非字符串的对象，或带 `Url` 无法承载字段的 DashScope 搜索结果，整对象保留而不是丢弃。                                                                                            |
+
+这些变体中的可选字段用 serde `default` 并在 `None` 时跳过；必填字段不跳过。
+`Unknown.wire_type` 在 wire 的 `type` 是字符串时为该字符串，否则为 `None`，而 `raw` 始终保留
+整个对象。`Unknown` 是供应商对象的回退，不是 purr 自身 serde 形状的 catch-all：未来新增的
+`at` 标签仍会反序列化失败。
+
+解析做校验而不是截断（clamp）。OpenAI `url_citation` 要求非空 `url`、非负整数
+`start_index`/`end_index` 且 `start <= end <= text.chars().count()`，否则在对应注解字段上报
+`Unusable`；`title` 缺失或为 `null` 时是 `None`。Anthropic `char_location` 要求 `cited_text`
+且 `start_char_index <= end_char_index`；`page_location` 要求 `cited_text`、
+`start_page_number >= 1` 且 `end_page_number > start_page_number`；
+`web_search_result_location` 要求 `cited_text`、非空 `url` 与 `encrypted_index`。无法识别或
+缺少 `type` 的对象变成 `Unknown { wire_type, raw }`，其 `span: None`、`cited_text: None`、
+`source: Some(vendor)`。`Url` 引用只保存 URL，不下载它。Chat Completions 不在范围内，也不从
+Responses 推断其索引单位。
+
+DashScope 把搜索来源放在 `output.search_info.search_results`。每个条目必须是对象，带非空
+`url` 字符串和可选字符串 `title`；`search_info` 必须是对象、`search_results` 必须是数组，形状
+非法时在其 `output.search_info` 坐标上报 `Unusable`。只含 `url` 与 `title` 的条目映射为
+`CitationLocation::Url`；带任何其他字段的条目（文档示例中的 `index`、`icon`、`site_name` 或未
+识别键）整对象保留为 `CitationLocation::Unknown { wire_type, raw }`，绝不丢字段，也不会把数字
+`index` 塞进 `encrypted_index`。`span` 为 `None`，`cited_text` 为 `None`（已核实的 wire 形状没有
+引文文本），`source` 为配置的 vendor。`[1]`、`[ref_1]` 等引用角标原样留在 `Part::Text.text`
+中。来源是 turn 级的：回合恰有一个 `Text` part 时附到它上，否则新建一个 `text: ""`、
+`transcript: None` 的独立 `Text` part 承载，不任意选择正文也不伪造区间。流式 `result()` 在终帧
+采用同一规则，不新增 `StreamEvent`。`enable_source` 才向宿主请求这些来源；`enable_citation` 与
+`citation_format` 只选择正文角标的拼写，不决定原始来源是否保留。
+
+### 转写、字幕与额外 wire 字段
+
+`TranscriptMeta` 携带 `language: Option<String>`、`emotion: Option<String>`、
+`segments: Option<Vec<TimedSpan>>`、`words: Option<Vec<TimedSpan>>`、
+`additional_annotations: Vec<serde_json::Value>`（serde `default`，空则跳过）与
+`additional_fields: BTreeMap<String, serde_json::Value>`（serde `default`，空则跳过）。
+`TimedSpan` 携带 `text: String`、`start_millis: Option<f64>`、`end_millis: Option<f64>`、
+`text_start: Option<u64>`、`text_end: Option<u64>`、`words: Option<Vec<TimedSpan>>` 与
+`additional_fields: BTreeMap<String, serde_json::Value>`；每个 `Option` 与 map 字段都有 serde
+`default`，并在 `None` 或空 map 时跳过。单位与缺席规则：
+
+- `start_millis` 与 `end_millis` 单位是毫秒。MiniMax 原值即毫秒；OpenAI verbose 转写按秒报告，
+  映射为 `seconds * 1000.0`，不取整。`None`（未报告）不等于 `Some(0.0)`。
+- `text_start` 与 `text_end` 是 MiniMax 提供的字符偏移：`text_start` 含端点、`text_end`
+  不含端点。流式中间条目可能只带 `text_start`：它保留 `Some(start)` 和 `text_end: None`，
+  而不是丢掉起点。与 `DocumentChars` 一样，编码未规定，所以只按原始 `u64` 携带，不切片。
+- `segments`、`words` 与 `Part::Audio.subtitles` 都是 `Option<Vec<TimedSpan>>`：`None` 表示
+  未报告，`Some(vec![])` 表示明确报告空列表，两者在 serde 与结构上都不同。
+  `Part::Audio.subtitles` 在未返回内嵌字幕时为 `None`——包括只给出 `subtitle_file` URL 的回答——
+  只在明确空列表时为 `Some(vec![])`；serde 为 `default` 并在 `None` 时跳过。流式
+  `Chunk.template` 仍携带 `subtitles: None`；最终字幕只出现在最终的 `Part::Audio` 上，不新增
+  实时字幕 `StreamEvent`。
+- wire 明确给出空字符串时，`language` 与 `emotion` 保留 `Some("")`；只有未报告时才是 `None`。
+
+`additional_fields` 与 `additional_annotations` 记录的是不同事实。`additional_fields` 是当前
+span 或 transcript 对象自身未建模的键值集合，按原始 wire 键名保存在有序的 `BTreeMap` 中——
+例如 transcript 上的 OpenAI `task`/`duration`，以及 segment 或 word 上的
+`id`/`seek`/`tokens`/`temperature`/`avg_logprob`/`compression_ratio`/`no_speech_prob`。
+`additional_annotations` 是未建模的供应商 annotation 对象的有序异构列表（DashScope 中除
+`audio_info` 外的 annotation），按到达顺序保留，允许重复。两者不能互相替代，也不会互相重复
+保存。驱动只写入未被 typed 字段消费的键：OpenAI segment 不重复 `text`/`start`/`end`，word
+不重复 `word`/`start`/`end`，transcript 不重复
+`text`/`language`/`segments`/`words`/`usage`；DashScope 的 `audio_info` annotation 被提取进
+`language`/`emotion`，即使更高优先级的来源已经给出这些 typed 字段，它也绝不再次进入
+`additional_annotations`。调用方手工构造的 map 里出现已知键不算错误：typed 字段始终权威，
+map 原样往返。消息类型不增加自定义校验，也不加 `deny_unknown_fields`。DashScope 转写元数据住在
+`Part::Text.transcript`，不再生成 `Part::Data` sidecar；MiniMax 的 `extra_info` 仍留在
+`Part::Data`，且不重复 `subtitles`。
+
+旧 JSON 保持可读：`{"kind":"text","text":"hi"}` 与旧的 `Part::Audio` 反序列化后得到默认的新
+字段，而被跳过的默认值重新序列化回旧形状。`Some(TranscriptMeta::default())` 序列化为
+`"transcript":{}`，不会被归一化成 `None`。`Content::text` 构造默认值，`Content::as_text()`
+仍只拼接 `Part::Text.text`，所以引用、转写元数据与字幕从不进入正文。不需要自定义
+`PartialEq`：由于 `None`、`Some(empty)` 与 `Some(default)` 保持可区分，派生实现与 serde 往返
+一致。
+
+### 引用回放
+
+OpenAI Responses 的 `input_text` 没有 `annotations` 字段，所以任何 `citations` 非空的
+`Part::Text` 只发送正文，并为每个这样的 part 产生一条
+`Warning { field: Field::Messages, code: "citations_not_replayable", .. }`——即使 `source`
+写的是 `openai`，覆盖 assistant 历史、user/system 输入、instructions 与工具结果正文。
+`citations` 为空时不告警，请求也不会被阻塞。`transcript` 与 `subtitles` 是响应侧元数据，从不
+上行，也不产生警告。assistant 媒体回放仍遵循上文的用户重发契约。
+
+Anthropic 把 `Part::Text.citations` 回放到 text block 的 `citations` 上；`transcript` 与
+`span` 不发送，也不产生警告。引用先按 `source` 过滤：`None` 或当前驱动的 vendor 可回放，
+来自其他厂商的引用被跳过并报告为 `citations_not_replayable`。`cited_text: Some` 存在时，
+`DocumentChars` 映射为 `char_location`，`DocumentPages` 映射为 `page_location`；同时有
+`encrypted_index: Some` 与 `cited_text: Some` 的 `Url` 映射为 `web_search_result_location`；
+缺少回放必填字段的引用被跳过并计入数量，而不是伪造；每个 `Part::Text` 汇总一条警告，携带被
+跳过的数量。`source` 通过过滤的 `Unknown` 原样回放其 `raw` 对象。`encrypted_index` 只往返
+citation 字段本身：完整的 hosted web search 回放还需要 `web_search_tool_result.encrypted_content`
+server block 与 hosted tool 请求选项，而驱动仍拒绝这些 server block 或尚未实现该请求能力，
+所以这不代表已经支持 hosted web search。
+
+Anthropic 响应的 `text` block citations 映射进 `Part::Text.citations`（旧的
+`citations_dropped` 警告被移除），流式 `citations_delta` 对象累积到最终的
+`GenerateResponse`，不新增 `StreamEvent`。
+
+DashScope 的消息 content 是字符串，没有 citations 字段，所以任何 `citations` 非空的
+`Part::Text` 只发送正文，并为每个这样的 part 产生一条
+`Warning { field: Field::Messages, code: "citations_not_replayable", .. }`，message 包含坐标与
+引用数量。该规则覆盖 instructions、system/user 内容、assistant 正文与工具结果正文；正文和
+`Data` 的 Paragraph 拼接逻辑不变。`citations` 为空时不告警，`transcript` 不上行也不产生警告。
+请求警告排在响应警告之前。
+
 ## 流式回答
 
 流式生成在同一个 part 索引空间里发出 `StreamEvent`：`Text`、`Reasoning`、`ToolCall`、`Part` 与
@@ -377,21 +610,21 @@ token，也不解析或下载 URL 来测量字节数；`max_input_bytes` 是调�
 
 实现自己的依赖单独一行，藏在 feature 后面；`dep:` 让没启用的实现根本不在依赖图里。
 
-| Feature                                                                                                                                       | Crate                | 为什么                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skill-directory`                                                                                                                             | `yaml_serde`         | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `openai`、`anthropic`、`dashscope`、`minimax`、`mcp`、`sandbox-remote`                                                                        | `reqwest`            | 一个供应商的 HTTP 面，是 MCP Streamable HTTP 传输下面的客户端，也是远端宿主说沙箱协议用的那个客户端。默认 features 关掉：默认那组会选 native-tls，而一个二进制链接哪套 TLS 是这个二进制的决定。它要的是 `rustls-no-provider`，所以 provider 由链接它的那一方决定——看下一行。`rmcp` 指名的是同一个 crate 而不是第二个 HTTP 客户端，所以一个构建里只有一份，不是两份。                                                                                                                                                                                                                |
-| `openai`、`anthropic`、`dashscope`、`minimax`、`mcp`、`sandbox-remote`                                                                        | `rustls`             | provider 由这里链接，而不是由 `reqwest` 挑。`reqwest` 0.13 没有 ring 这个 feature：它的 `rustls` feature 展开成 aws-lc-rs，一个 C + CMake 的构建，一个库会因此要求每台编译它的机器都有工具链——而 0.12 上这个 crate 用的是 ring，现在也是。所以 manifest 要 `rustls-no-provider`，只开一个 provider——ring——并在建客户端的地方安装它，因为 `reqwest` 读的是**已安装**的默认值，而不是从 crate features 推导一个。信任库仍然是平台的，经 `rustls-platform-verifier`，所以"不打包根证书列表"那条规则没有被碰。                                                                          |
-| `mcp`                                                                                                                                         | `rmcp`               | MCP 协议，以客户端身份。一个走线协议的来源需要那套协议的解码器，手写一个就是每个边角情形一个 bug。默认 features 关掉，因为里面有 `server`：一个连服务器的库不该编译进一个服务器。                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `openai`、`anthropic`、`dashscope`、`minimax`                                                                                                 | `eventsource-stream` | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片），手写解析就是每个边角一个 bug。                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `openai`、`anthropic`、`dashscope`、`minimax`                                                                                                 | `futures-util`       | 在 `eventsource-stream` 产出的流上取 `.next()`。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `openai`、`anthropic`、`dashscope`、`minimax`、`mcp`、`sandbox-remote`、`sandbox-serve`                                                       | `base64`             | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的，沙箱的一页也这样带着一块输出的字节——包括 MCP 一块里的载荷，那套协议上没有别的编码。                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                                          | `hyper`              | 出站代理的 HTTP/1.1 那一半，也是回答远端宿主的那个沙箱端点的 HTTP/1.1 那一半。手写一个解析器就是每个边角情形一个 bug，而守住边界的那几个判断——令牌先于规则、规则先于白名单、白名单先于拨号——本来就是这份代码自己的，与解析器无关。只开 `http1` 加上它需要的 `client` 与 `server`：沙箱的流量不说 HTTP/2，默认那组还带着这个 crate 的宿主不会跑的机器。藏在 `dep:` 后面，所以不启用代理的构建不背一套 HTTP 栈。                                                                                                                                                                      |
-| `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                                          | `hyper-util`         | `TokioIo`，hyper 的 IO trait 与 tokio 之间的适配器，正是它让同一份代理代码既能对 `bwrap` 桥接转发来的 `UnixStream` 说话，也能对 `seatbelt` 的环回端口或上游代理的 `TcpStream` 说话。只要了 `tokio` 这一块；hyper-util 另外带的客户端与服务端辅助是这个 crate 不用的。                                                                                                                                                                                                                                                                                                               |
-| `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                                          | `http-body-util`     | body 的适配器：`Limited` 在拨号之前就把请求体限制住，`Full` 是这个代理自己写的那页回答。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `openai`、`anthropic`、`dashscope`、`minimax`、`sandbox-local`、`sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp` | `tokio`              | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对远端客户端来说，`time` 是 `wait` 轮询时用的退避。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速，`net` 给让 `AllowList` 与 `Proxy` 真正成立的出站代理：`bwrap` 走 Unix socket，`seatbelt` 走环回端口。对 MCP 来源来说：`process` 启动服务器，`sync` 是它连接状态后面那把锁。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务十个 feature 的代价。 |
-| `router-lua`                                                                                                                                  | `mlua`               | `LuaPolicy` 后面的 Lua 5.4 VM。`vendored` 构建自带的 Lua，所以不需要系统 Lua；`lua54` 固定语言版本；`send` 让 VM 及其句柄满足 `Send + Sync`，这样 `Router` 可以跨线程共享。默认 feature 关掉，不会顺带引入 async 或 serde 桥接。                                                                                                                                                                                                                                                                                                                                                    |
-| `tracing`                                                                                                                                     | `tracing`            | 这个 crate 对自身工作发出的事件。默认特性关闭、只开 `std`：属性宏和 `log` 桥接是库不需要的东西，订阅者是应用的。`dep:` 让它不进入没有要求它的构建，核心因此仍是三个 crate。                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Feature                                                                                                                                       | Crate            | 为什么                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| --------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`                                                                                                                             | `yaml_serde`     | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `openai`、`anthropic`、`dashscope`、`minimax`、`mcp`、`sandbox-remote`                                                                        | `reqwest`        | 一个供应商的 HTTP 面，是 MCP Streamable HTTP 传输下面的客户端，也是远端宿主说沙箱协议用的那个客户端。默认 features 关掉：默认那组会选 native-tls，而一个二进制链接哪套 TLS 是这个二进制的决定。它要的是 `rustls-no-provider`，所以 provider 由链接它的那一方决定——看下一行。`rmcp` 指名的是同一个 crate 而不是第二个 HTTP 客户端，所以一个构建里只有一份，不是两份。                                                                                                                                                                                                                |
+| `openai`、`anthropic`、`dashscope`、`minimax`、`mcp`、`sandbox-remote`                                                                        | `rustls`         | provider 由这里链接，而不是由 `reqwest` 挑。`reqwest` 0.13 没有 ring 这个 feature：它的 `rustls` feature 展开成 aws-lc-rs，一个 C + CMake 的构建，一个库会因此要求每台编译它的机器都有工具链——而 0.12 上这个 crate 用的是 ring，现在也是。所以 manifest 要 `rustls-no-provider`，只开一个 provider——ring——并在建客户端的地方安装它，因为 `reqwest` 读的是**已安装**的默认值，而不是从 crate features 推导一个。信任库仍然是平台的，经 `rustls-platform-verifier`，所以"不打包根证书列表"那条规则没有被碰。                                                                          |
+| `mcp`                                                                                                                                         | `rmcp`           | MCP 协议，以客户端身份。一个走线协议的来源需要那套协议的解码器，手写一个就是每个边角情形一个 bug。默认 features 关掉，因为里面有 `server`：一个连服务器的库不该编译进一个服务器。                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `openai`、`anthropic`、`dashscope`、`minimax`                                                                                                 | `sse-stream`     | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片、跨读边界的前导 BOM），手写解析就是每个边角一个 bug。0.2.6 正是 `rmcp` 3.x 的 `^0.2.4` 已经解析到的版本，所以驱动与 MCP 来源在一个构建里共用同一份解析器；0.3 在 `rmcp` 4 之前只会多出第二份。它的解析器只在首行原生移除前导 BOM，字段解析也是严格的：未知字段、缺少 `:` 的行、重复的 `event`/`id`/`retry` 行以及无法解析的 `retry` 值都算错误而不是忽略。只带 metadata 的块没有 data，作为 keep-alive 跳过。0.2.6 的默认 feature 集为空，这个 crate 只用它解码。                                   |
+| `openai`、`anthropic`、`dashscope`、`minimax`                                                                                                 | `futures-util`   | 在 `sse-stream` 产出的流上取 `.next()`。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `openai`、`anthropic`、`dashscope`、`minimax`、`mcp`、`sandbox-remote`、`sandbox-serve`                                                       | `base64`         | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的，沙箱的一页也这样带着一块输出的字节——包括 MCP 一块里的载荷，那套协议上没有别的编码。                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                                          | `hyper`          | 出站代理的 HTTP/1.1 那一半，也是回答远端宿主的那个沙箱端点的 HTTP/1.1 那一半。手写一个解析器就是每个边角情形一个 bug，而守住边界的那几个判断——令牌先于规则、规则先于白名单、白名单先于拨号——本来就是这份代码自己的，与解析器无关。只开 `http1` 加上它需要的 `client` 与 `server`：沙箱的流量不说 HTTP/2，默认那组还带着这个 crate 的宿主不会跑的机器。藏在 `dep:` 后面，所以不启用代理的构建不背一套 HTTP 栈。                                                                                                                                                                      |
+| `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                                          | `hyper-util`     | `TokioIo`，hyper 的 IO trait 与 tokio 之间的适配器，正是它让同一份代理代码既能对 `bwrap` 桥接转发来的 `UnixStream` 说话，也能对 `seatbelt` 的环回端口或上游代理的 `TcpStream` 说话。只要了 `tokio` 这一块；hyper-util 另外带的客户端与服务端辅助是这个 crate 不用的。                                                                                                                                                                                                                                                                                                               |
+| `sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-serve`                                                                                          | `http-body-util` | body 的适配器：`Limited` 在拨号之前就把请求体限制住，`Full` 是这个代理自己写的那页回答。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `openai`、`anthropic`、`dashscope`、`minimax`、`sandbox-local`、`sandbox-bwrap`、`sandbox-seatbelt`、`sandbox-remote`、`sandbox-serve`、`mcp` | `tokio`          | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对远端客户端来说，`time` 是 `wait` 轮询时用的退避。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速，`net` 给让 `AllowList` 与 `Proxy` 真正成立的出站代理：`bwrap` 走 Unix socket，`seatbelt` 走环回端口。对 MCP 来源来说：`process` 启动服务器，`sync` 是它连接状态后面那把锁。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务十个 feature 的代价。 |
+| `router-lua`                                                                                                                                  | `mlua`           | `LuaPolicy` 后面的 Lua 5.4 VM。`vendored` 构建自带的 Lua，所以不需要系统 Lua；`lua54` 固定语言版本；`send` 让 VM 及其句柄满足 `Send + Sync`，这样 `Router` 可以跨线程共享。默认 feature 关掉，不会顺带引入 async 或 serde 桥接。                                                                                                                                                                                                                                                                                                                                                    |
+| `tracing`                                                                                                                                     | `tracing`        | 这个 crate 对自身工作发出的事件。默认特性关闭、只开 `std`：属性宏和 `log` 桥接是库不需要的东西，订阅者是应用的。`dep:` 让它不进入没有要求它的构建，核心因此仍是三个 crate。                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 `tests/core_dependencies.rs` 同时守住这两半：必需依赖就是上面那三个，而每个可选依赖都必须被某个
 feature 以 `dep:` 指名，这样就没有哪个能躺在 manifest 里无人可达。
@@ -447,3 +680,10 @@ macOS 上编译，它把边界交给 `sandbox-exec` 和一份由边界生成的�
 兼容。破坏性变化留到 `0.2.0` 并在 changelog 中明确写出。安全修复仍可以拒绝本来就不该接受的输入。沙箱协议有独立的显式版本，会拒绝版本
 不匹配的两端，而不是重新解释它们的数据。这些是兼容承诺，不代表 crate 冻结：新能力与新实现仍可以
 以兼容方式进入 `0.1.x`。
+
+给公开 enum 的 struct variant 加字段（`Part::Text` 增加 `citations` 与 `transcript`，
+`Part::Audio` 增加 `subtitles`）是 Rust 源码破坏性变更，属于 `0.2.0`。构造变体或不带 `..`
+地解构其字段会编译失败（模式中是 `E0027`），而 `Part::Text { text, .. }`、`Part::Audio { .. }`
+以及对九个 `PartKind` 变体的穷举匹配仍可编译。旧 JSON 保持可读，因为新字段有默认值并在默认时
+跳过；`0.1.0` 读取新 JSON 时没有 `deny_unknown_fields`，会忽略新增字段，如果经它往返就会丢失
+引用、转写元数据与字幕。
